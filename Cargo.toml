@@ -26,7 +26,7 @@ zstd = { version = "0.14.3", default-features = false }
 path = "src/lib.rs"
 
 [[bin]]
-name = "mem"
+name = "mememory"
 path = "src/main.rs"
 
 [profile.release]

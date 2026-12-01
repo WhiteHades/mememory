@@ -1,5 +1,6 @@
-//! mem: local agent memory. One SQLite file holds a signed, append-only event log;
-//! memories, links and two full-text indexes are derived from it and can be rebuilt.
+//! mememory: local agent memory. One SQLite file holds a signed, append only event log;
+//! memories, links and two full text indexes are derived from it and can be rebuilt.
+#![forbid(unsafe_code)]
 
 pub mod semantic;
 
@@ -18,8 +19,8 @@ const SCHEMA: &str = r#"
 CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE events(seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL,
   op TEXT NOT NULL, body BLOB NOT NULL, mac BLOB NOT NULL);
-CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
-CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'events are append only'); END;
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'events are append only'); END;
 CREATE TABLE memories(id INTEGER PRIMARY KEY, name TEXT, kind TEXT NOT NULL, title TEXT NOT NULL,
   tags TEXT NOT NULL DEFAULT '', valid_from INTEGER NOT NULL, valid_to INTEGER, superseded_by INTEGER, seq INTEGER NOT NULL);
 CREATE UNIQUE INDEX memories_name ON memories(name) WHERE name IS NOT NULL AND valid_to IS NULL;
@@ -35,11 +36,11 @@ const SECRET_MARKERS: &[&str] = &[
     "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "sk-ant-", "sk-proj-", "xoxb-", "xoxp-", "hf_", "AKIA", "-----BEGIN",
 ];
 const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "bearer"];
-const EXPORT_KINDS: &[&str] = &["user", "feedback", "project", "reference"];
+const EXPORT_KINDS: &[&str] = &["feedback", "user", "project", "reference"];
 const COMPRESS_OVER: usize = 192;
 
 /// Text that looks like a credential: a known token prefix, `password=x`-style
-/// assignments, or a long mixed-case alphanumeric run.
+/// assignments, or a long mixed case alphanumeric run.
 pub fn looks_secret(text: &str) -> bool {
     if SECRET_MARKERS.iter().any(|m| text.contains(m)) { return true }
     let lower = text.to_lowercase();
@@ -106,8 +107,45 @@ pub fn hex_id(id: i64) -> String { format!("{id:012x}") }
 fn home() -> PathBuf { PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())) }
 /// An XDG base directory: the variable when set, else the fallback under HOME.
 pub fn xdg(var: &str, fallback: &str) -> PathBuf { std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| home().join(fallback)) }
-pub fn db_path() -> PathBuf { std::env::var_os("MEM_DB").map(PathBuf::from).unwrap_or_else(|| xdg("XDG_STATE_HOME", ".local/state").join("mememory/memory.db")) }
-fn key_path() -> PathBuf { std::env::var_os("MEM_KEY").map(PathBuf::from).unwrap_or_else(|| xdg("XDG_CONFIG_HOME", ".config").join("mememory/key")) }
+
+/// A setting: the environment variable, else the same key in $XDG_CONFIG_HOME/mememory/config.toml
+/// (`MEM_KEY` reads `key`; `~/` expands to HOME). A store chosen through MEM_DB, as in tests, ignores the file.
+pub fn setting(name: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(name) { return Some(v) }
+    if std::env::var_os("MEM_DB").is_some() { return None }
+    static CONFIG: std::sync::OnceLock<Option<toml_edit::DocumentMut>> = std::sync::OnceLock::new();
+    let doc = CONFIG.get_or_init(|| fs::read_to_string(xdg("XDG_CONFIG_HOME", ".config").join("mememory/config.toml")).ok()?.parse().ok());
+    let v = doc.as_ref()?.get(&name.strip_prefix("MEM_").unwrap_or(name).to_lowercase())?;
+    let home = format!("{}/", home().display());
+    v.as_str().map(|s| s.replace("~/", &home)).or_else(|| v.as_integer().map(|n| n.to_string())).or_else(|| v.as_bool().map(|b| b.to_string()))
+}
+
+pub fn db_path() -> PathBuf { setting("MEM_DB").map(PathBuf::from).unwrap_or_else(|| xdg("XDG_STATE_HOME", ".local/state").join("mememory/memory.db")) }
+fn key_path() -> PathBuf { setting("MEM_KEY").map(PathBuf::from).unwrap_or_else(|| xdg("XDG_CONFIG_HOME", ".config").join("mememory/key")) }
+
+/// Fit `(group, line, name)` items into about `tokens` tokens (4 bytes each), keeping their order. Items that
+/// do not fit fold into one line per group that counts them and names as many as fit, so the output stays the
+/// same size at any number of memories and every memory is still reachable by name.
+pub fn fit(items: Vec<(String, String, String)>, tokens: usize) -> Vec<String> {
+    let budget = tokens.saturating_mul(4);
+    let mut groups: Vec<String> = Vec::new();
+    for (g, _, _) in &items { if !groups.contains(g) { groups.push(g.clone()) } }
+    let reserve = 80 * groups.len();
+    let (mut out, mut used) = (Vec::new(), 0);
+    let mut folded: Vec<(String, Vec<String>)> = Vec::new();
+    for (g, line, name) in items {
+        if used + line.len() + 1 + reserve <= budget { used += line.len() + 1; out.push(line); continue }
+        match folded.iter_mut().find(|(k, _)| *k == g) { Some((_, v)) => v.push(name), None => folded.push((g, vec![name])) }
+    }
+    for (g, names) in folded {
+        let room = budget.saturating_sub(used).min(320);
+        let mut line = format!("+{} more {g}:", names.len());
+        for n in &names { if line.len() + n.len() + 3 > room.max(40) { line.push_str(" …"); break } line.push(' '); line.push_str(n) }
+        used += line.len() + 1;
+        out.push(line);
+    }
+    out
+}
 
 /// Create a directory as private only when this call creates it.
 fn private_dir(dir: &Path) -> Result<()> {
@@ -303,7 +341,7 @@ impl Store {
         let scopes = self.scopes.clone();
         let visible = |h: &Hit| scopes.as_deref().is_none_or(|s| in_scope(&h.tags, s));
         let wide = if scopes.is_some() { limit.saturating_mul(8).max(80) } else { limit };
-        let meaning = !query.trim().is_empty() && as_of.is_none() && !all && kind != Some("event") && std::env::var_os("MEM_NO_VECTORS").is_none();
+        let meaning = !query.trim().is_empty() && as_of.is_none() && !all && kind != Some("event") && setting("MEM_NO_VECTORS").is_none();
         if !meaning || self.embedder().is_none() {
             return Ok(self.keyword_search(query, kind, tag, as_of, all, wide)?.into_iter().filter(visible).take(limit).collect());
         }
@@ -368,14 +406,14 @@ impl Store {
         if rows.is_empty() { return Ok(0) }
         let texts = rows.iter().map(|(id, title, seq)| Ok(format!("{title}\n{}", memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or(""))))
             .collect::<Result<Vec<String>>>()?;
-        let vecs = self.embedder().context("the meaning-search model is not installed; run mem doctor --fix")?.documents(&texts)?;
+        let vecs = self.embedder().context("the meaning search model is not installed; run mem doctor --fix")?.documents(&texts)?;
         let tx = self.conn.transaction()?;
         for ((id, _, _), v) in rows.iter().zip(vecs) { tx.execute("INSERT OR REPLACE INTO vectors(id, v) VALUES (?1, ?2)", params![id, semantic::to_blob(&v)])?; }
         tx.commit()?;
         Ok(rows.len())
     }
 
-    /// Keyword search: BM25 over the full-text index, then a typo-tolerant pass when nothing matches.
+    /// Keyword search: BM25 over the full text index, then a typo tolerant pass when nothing matches.
     pub fn keyword_search(&self, query: &str, kind: Option<&str>, tag: Option<&str>, as_of: Option<&str>, all: bool, limit: usize) -> Result<Vec<Hit>> {
         let mut filters = Vec::new();
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
@@ -385,7 +423,7 @@ impl Store {
             None => {}
         }
         match kind {
-            // The extra condition lets SQLite use the small facts index for any non-event kind.
+            // The extra condition lets SQLite use the small facts index for any other than event kind.
             Some(k) => { filters.push(if k == "event" { "m.kind = ?" } else { "m.kind = ? AND m.kind != 'event'" }); args.push(Box::new(k.to_string())); }
             None => filters.push("m.kind != 'event'"),
         }
@@ -408,7 +446,7 @@ impl Store {
         let t = if kind == Some("event") { "fts_events" } else { "fts" };
         let hits = run(&format!("SELECT {cols} FROM {t} JOIN memories m ON m.id = {t}.rowid WHERE {t} MATCH ? AND {filter} ORDER BY bm25({t}, 4.0, 1.0, 2.0, 3.0) LIMIT ?"), Some(words.join(" ")))?;
         if !hits.is_empty() || kind == Some("event") { return Ok(hits) }
-        // Nothing matched exactly: typo-tolerant pass with neo_frizbee, the matcher fff uses, over eligible facts.
+        // Nothing matched exactly: typo tolerant pass with neo_frizbee, the matcher fff uses, over eligible facts.
         let mut stmt = self.conn.prepare_cached(&format!("SELECT {cols}, coalesce(m.name,'') || ' ' || m.title || ' ' || m.tags FROM memories m WHERE {filter}"))?;
         let rows: Vec<(Hit, String)> = stmt.query_map(params_from_iter(args.iter().map(|b| b.as_ref())), |r| Ok((hit(r)?, r.get(6)?)))?.collect::<rusqlite::Result<_>>()?;
         let hay: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
@@ -418,23 +456,49 @@ impl Store {
         Ok(order.into_iter().filter_map(|i| rows[i].take()).collect())
     }
 
-    /// What an agent needs first: current tasks, decisions, rules, facts and the latest audits, one line each.
-    /// With a tag, only memories carrying it.
-    pub fn brief(&self, tag: Option<&str>) -> Result<String> {
+    /// What an agent needs first, one line each: tasks, decisions, rules, facts, then the three newest audits.
+    /// With a tag, only memories carrying it. With a budget, about that many tokens: whatever does not fit
+    /// is named in one line per kind (see `fit`), so the size stays fixed as memories grow.
+    pub fn brief(&self, tag: Option<&str>, budget: Option<usize>) -> Result<String> {
         let t = format!(" {} ", tag.unwrap_or_default());
         let scopes = self.scopes.clone();
         let visible = |tags: &str| scopes.as_deref().is_none_or(|s| in_scope(tags, s));
         let mut stmt = self.conn.prepare_cached(
-            "SELECT kind, coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories WHERE valid_to IS NULL AND kind != 'event' AND kind != 'audit' AND (?1 = '  ' OR instr(' ' || tags || ' ', ?1) > 0)
-             ORDER BY CASE kind WHEN 'task' THEN 0 WHEN 'decision' THEN 1 WHEN 'feedback' THEN 2 ELSE 3 END, +seq DESC")?;
-        let rows: Vec<(String, String)> = stmt.query_map([&t], |r| Ok((format!("{} {} ({}): {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?, &fmt_time(r.get(3)?)[..10], r.get::<_, String>(2)?), r.get::<_, String>(4)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut out: Vec<String> = rows.into_iter().filter(|(_, tags)| visible(tags)).map(|(l, _)| l).collect();
-        let mut stmt = self.conn.prepare_cached("SELECT coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories WHERE valid_to IS NULL AND kind != 'event' AND kind = 'audit' AND (?1 = '  ' OR instr(' ' || tags || ' ', ?1) > 0) ORDER BY +seq DESC")?;
-        let audits: Vec<(String, String)> = stmt.query_map([&t], |r| Ok((format!("audit {} ({}): {}", r.get::<_, String>(0)?, &fmt_time(r.get(2)?)[..10], r.get::<_, String>(1)?), r.get::<_, String>(3)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        out.extend(audits.into_iter().filter(|(_, tags)| visible(tags)).map(|(l, _)| l).take(3));
-        Ok(out.join("\n"))
+            "SELECT kind, coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories WHERE valid_to IS NULL AND kind != 'event' AND (?1 = '  ' OR instr(' ' || tags || ' ', ?1) > 0)
+             ORDER BY CASE kind WHEN 'task' THEN 0 WHEN 'decision' THEN 1 WHEN 'feedback' THEN 2 WHEN 'audit' THEN 4 ELSE 3 END, +seq DESC")?;
+        let rows: Vec<(String, String, String, String)> = stmt.query_map([&t], |r| {
+            let (kind, name): (String, String) = (r.get(0)?, r.get(1)?);
+            Ok((kind.clone(), format!("{kind} {name} ({}): {}", &fmt_time(r.get(3)?)[..10], clip(&r.get::<_, String>(2)?, 100)), name, r.get(4)?))
+        })?.collect::<rusqlite::Result<_>>()?;
+        let mut audits = 0;
+        let items: Vec<(String, String, String)> = rows.into_iter().filter(|(k, _, _, tags)| visible(tags) && (k != "audit" || { audits += 1; audits <= 3 }))
+            .map(|(k, l, n, _)| (k, l, n)).collect();
+        Ok(match budget { Some(b) => fit(items, b), None => items.into_iter().map(|i| i.1).collect() }.join("\n"))
+    }
+
+    /// Memories whose meaning is close to `query` (cosine at least `min`), best first, within the store's scope.
+    /// Empty when the meaning model is not installed: recall never guesses from keywords.
+    pub fn recall(&mut self, query: &str, limit: usize, min: f32) -> Result<Vec<(Hit, f32)>> {
+        if query.trim().is_empty() || setting("MEM_NO_VECTORS").is_some() || self.embedder().is_none() { return Ok(Vec::new()) }
+        self.sync_vectors()?;
+        let q = self.embedder().context("model unloaded")?.query(query)?;
+        let scopes = self.scopes.clone();
+        let mut eligible: std::collections::HashMap<i64, Hit> = self.keyword_search("", None, None, None, false, usize::MAX >> 1)?.into_iter()
+            .filter(|h| scopes.as_deref().is_none_or(|s| in_scope(&h.tags, s))).map(|h| (h.id, h)).collect();
+        let mut hits: Vec<(Hit, f32)> = Vec::new();
+        let mut stmt = self.conn.prepare_cached("SELECT id, v FROM vectors")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            if !eligible.contains_key(&id) { continue }
+            let s = semantic::cosine_bytes(&q, r.get_ref(1)?.as_blob()?);
+            if s >= min { hits.push((eligible.remove(&id).unwrap(), s)) }
+        }
+        drop(rows);
+        drop(stmt);
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+        hits.truncate(limit);
+        Ok(hits)
     }
 
     pub fn show(&self, target: &str) -> Result<Value> {
@@ -581,7 +645,7 @@ impl Store {
         fs::create_dir_all(dir)?;
         let mut stmt = self.conn.prepare("SELECT id, name, kind, title, seq, tags FROM memories WHERE valid_to IS NULL AND name IS NOT NULL ORDER BY seq")?;
         let rows: Vec<(i64, String, String, String, i64, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<rusqlite::Result<_>>()?;
-        let (mut index, mut n) = (String::new(), 0);
+        let (mut index, mut n) = (Vec::new(), 0);
         let mut written = std::collections::HashSet::new();
         for (id, name, kind, title, seq, tags) in rows {
             if !EXPORT_KINDS.contains(&kind.as_str()) { continue }
@@ -593,10 +657,15 @@ impl Store {
             ensure!(valid_word(&name) && !name.eq_ignore_ascii_case("memory"), "memory name {name:?} is not a safe file name");
             let body = memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
             write_if_changed(&dir.join(format!("{name}.md")), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(&title)))?;
-            index += &format!("- [{name}]({name}.md) — {title}\n");
+            index.push((EXPORT_KINDS.iter().position(|k| *k == kind).unwrap_or(9), seq, kind, format!("* [{name}]({name}.md): {}", clip(&title, 100)), name));
             n += 1;
         }
-        write_if_changed(&dir.join("MEMORY.md"), &index)?;
+        // Rules first, then the person, projects and references; newest first within each; kept to a token budget.
+        index.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        let budget = setting("MEM_INDEX_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(500);
+        let mut lines = fit(index.into_iter().map(|(_, _, k, l, name)| (k, l, name)).collect(), budget);
+        lines.push("Every memory is a file here; open one by name. More: mememory search WORDS.".into());
+        write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
             let Some(stem) = file.strip_suffix(".md") else { continue };
@@ -877,7 +946,7 @@ fn write_if_changed(path: &Path, text: &str) -> Result<()> {
 
 /// Version 1 to 3: verify the old chain with the existing key and, while holding the old
 /// file's exclusive lock, replay it into a new file in one transaction, verify that, keep a
-/// hard-linked backup and atomically rename the new file into place.
+/// hard linked backup and atomically rename the new file into place.
 fn migrate_v1(path: &Path) -> Result<()> {
     let tmp = path.with_extension("migrating.db");
     fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
@@ -939,4 +1008,23 @@ fn migrate_v1_into(path: &Path, tmp: &Path) -> Result<()> {
         write_private(&Store::open_at(path.to_path_buf())?.anchor_path(), format!("{seq} {}\n", hex(&head)).as_bytes())?;
     }
     Ok(())
+}
+
+/// At most `max` characters, cut at a word and marked with an ellipsis.
+pub fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { return s.to_string() }
+    let cut: String = s.chars().take(max).collect();
+    format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(a, _)| a).trim_end_matches([',', ';', ':']))
+}
+
+impl Store {
+    /// Recall only when one memory clearly stands out: the best score must beat the mean of the next nine by
+    /// `gap`. Small talk scores flat, a real question peaks. Returns the best match and any within 0.03 of it.
+    pub fn recall_peak(&mut self, query: &str, limit: usize, gap: f32) -> Result<Vec<(Hit, f32)>> {
+        let hits = self.recall(query, 10, f32::MIN)?;
+        let Some(top) = hits.first().map(|h| h.1) else { return Ok(hits) };
+        let rest: Vec<f32> = hits.iter().skip(1).map(|h| h.1).collect();
+        if rest.is_empty() || top - rest.iter().sum::<f32>() / (rest.len() as f32) < gap { return Ok(Vec::new()) }
+        Ok(hits.into_iter().filter(|h| h.1 >= top - 0.03).take(limit).collect())
+    }
 }

@@ -12,7 +12,7 @@ const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passa
 pub const KEYWORD_WEIGHT: f64 = 0.35;
 
 pub fn cache_dir() -> PathBuf {
-    std::env::var_os("MEM_MODELS").map(PathBuf::from).unwrap_or_else(|| {
+    crate::setting("MEM_MODELS").map(PathBuf::from).unwrap_or_else(|| {
         crate::xdg("XDG_DATA_HOME", ".local/share").join("mememory/models")
     })
 }
@@ -57,5 +57,12 @@ pub fn from_blob(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     let (mut d, mut na, mut nb) = (0f32, 0f32, 0f32);
     for (x, y) in a.iter().zip(b) { d += x * y; na += x * x; nb += y * y; }
+    d / (na.sqrt() * nb.sqrt() + 1e-9)
+}
+
+/// Cosine against a stored little endian vector, read in place: no decoded copy per row.
+pub fn cosine_bytes(a: &[f32], b: &[u8]) -> f32 {
+    let (mut d, mut na, mut nb) = (0f32, 0f32, 0f32);
+    for (x, c) in a.iter().zip(b.chunks_exact(4)) { let y = f32::from_le_bytes([c[0], c[1], c[2], c[3]]); d += x * y; na += x * x; nb += y * y; }
     d / (na.sqrt() * nb.sqrt() + 1e-9)
 }

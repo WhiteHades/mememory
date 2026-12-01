@@ -1,0 +1,942 @@
+//! mem: local agent memory. One SQLite file holds a signed, append-only event log;
+//! memories, links and two full-text indexes are derived from it and can be rebuilt.
+
+pub mod semantic;
+
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, ToSql, TransactionBehavior, params, params_from_iter};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const VERSION: i64 = 3;
+const SCHEMA: &str = r#"
+CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE events(seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL,
+  op TEXT NOT NULL, body BLOB NOT NULL, mac BLOB NOT NULL);
+CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TABLE memories(id INTEGER PRIMARY KEY, name TEXT, kind TEXT NOT NULL, title TEXT NOT NULL,
+  tags TEXT NOT NULL DEFAULT '', valid_from INTEGER NOT NULL, valid_to INTEGER, superseded_by INTEGER, seq INTEGER NOT NULL);
+CREATE UNIQUE INDEX memories_name ON memories(name) WHERE name IS NOT NULL AND valid_to IS NULL;
+CREATE INDEX memories_sup ON memories(superseded_by) WHERE superseded_by IS NOT NULL;
+CREATE INDEX memories_facts ON memories(kind) WHERE valid_to IS NULL AND kind != 'event';
+CREATE INDEX memories_seq ON memories(seq);
+CREATE TABLE links(src INTEGER NOT NULL, rel TEXT NOT NULL, dst INTEGER NOT NULL, PRIMARY KEY(src, rel, dst)) WITHOUT ROWID;
+CREATE INDEX links_dst ON links(dst, rel, src);
+CREATE VIRTUAL TABLE fts USING fts5(title, body, tags, name, content='', contentless_delete=1, detail=column, tokenize='porter unicode61');
+CREATE VIRTUAL TABLE fts_events USING fts5(title, body, tags, name, content='', contentless_delete=1, detail=column, tokenize='porter unicode61');
+"#;
+const SECRET_MARKERS: &[&str] = &[
+    "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "sk-ant-", "sk-proj-", "xoxb-", "xoxp-", "hf_", "AKIA", "-----BEGIN",
+];
+const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "bearer"];
+const EXPORT_KINDS: &[&str] = &["user", "feedback", "project", "reference"];
+const COMPRESS_OVER: usize = 192;
+
+/// Text that looks like a credential: a known token prefix, `password=x`-style
+/// assignments, or a long mixed-case alphanumeric run.
+pub fn looks_secret(text: &str) -> bool {
+    if SECRET_MARKERS.iter().any(|m| text.contains(m)) { return true }
+    let lower = text.to_lowercase();
+    for w in SECRET_WORDS {
+        for (i, _) in lower.match_indices(w) {
+            let rest = lower[i + w.len()..].trim_start_matches(['"', '\'', ' ']);
+            if let Some(v) = rest.strip_prefix(['=', ':']) {
+                if v.trim_start().chars().take_while(|c| !c.is_whitespace()).count() >= 6 { return true }
+            }
+        }
+    }
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
+        t.len() >= 32 && t.chars().any(|c| c.is_ascii_uppercase()) && t.chars().any(|c| c.is_ascii_lowercase()) && t.chars().any(|c| c.is_ascii_digit())
+    })
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct Fields {
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub name: Option<String>,
+    pub source: Option<String>,
+    pub tags: Vec<String>,
+    pub links: Vec<String>,
+    pub valid_from: Option<String>,
+}
+
+pub struct Hit {
+    pub id: i64,
+    pub name: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub tags: String,
+    pub valid_to: Option<i64>,
+}
+
+pub struct Fact {
+    pub id: i64,
+    pub name: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub tags: String,
+    pub seq: i64,
+}
+
+pub struct Store {
+    conn: Connection,
+    pub path: PathBuf,
+    key_path: PathBuf,
+    /// Loaded on first meaning search; None inside when the model is not installed.
+    embedder: Option<Option<semantic::Embedder>>,
+    /// When set, search and brief show only global memories and those tagged `in-<scope>` for one of these.
+    pub scopes: Option<Vec<String>>,
+}
+
+/// A memory is global unless it has `in-` tags; then it belongs to those scopes only.
+pub fn in_scope(tags: &str, scopes: &[String]) -> bool {
+    let own: Vec<String> = tags.split(' ').filter_map(|t| t.strip_prefix("in-")).map(str::to_lowercase).collect();
+    own.is_empty() || own.iter().any(|o| scopes.contains(o))
+}
+
+pub fn hex_id(id: i64) -> String { format!("{id:012x}") }
+fn home() -> PathBuf { PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())) }
+/// An XDG base directory: the variable when set, else the fallback under HOME.
+pub fn xdg(var: &str, fallback: &str) -> PathBuf { std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| home().join(fallback)) }
+pub fn db_path() -> PathBuf { std::env::var_os("MEM_DB").map(PathBuf::from).unwrap_or_else(|| xdg("XDG_STATE_HOME", ".local/state").join("mememory/memory.db")) }
+fn key_path() -> PathBuf { std::env::var_os("MEM_KEY").map(PathBuf::from).unwrap_or_else(|| xdg("XDG_CONFIG_HOME", ".config").join("mememory/key")) }
+
+/// Create a directory as private only when this call creates it.
+fn private_dir(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        fs::create_dir_all(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Write a private file atomically: a freshly created, unpredictable temp file
+/// (mode 0600, never an existing path or symlink), fsync, then rename over the target.
+fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    let mut nonce = [0u8; 8];
+    fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let tmp = path.with_file_name(format!(".{}.{}", path.file_name().unwrap_or_default().to_string_lossy(), hex(&nonce)));
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// Read the anchor: None only when it has never been written.
+fn read_anchor(path: &Path) -> Result<Option<(i64, String)>> {
+    match fs::read_to_string(path) {
+        Ok(t) => {
+            let (seq, head) = t.trim().split_once(' ').context("malformed anchor")?;
+            Ok(Some((seq.parse()?, head.to_string())))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl Store {
+    pub fn open() -> Result<Self> { Self::open_at(db_path()) }
+
+    pub fn open_at(path: PathBuf) -> Result<Self> {
+        if let Some(dir) = path.parent() { private_dir(dir)? }
+        if !path.exists() {
+            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let conn = Connection::open(&path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let tables: i64 = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+        let legacy = conn.query_row("SELECT 1 FROM pragma_table_info('events') WHERE name='prev'", [], |_| Ok(())).optional()?.is_some();
+        match (version, tables) {
+            (VERSION, _) => {}
+            (0, 0) => conn.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;"))?,
+            (0, _) if legacy => {
+                drop(conn);
+                migrate_v1(&path)?;
+                return Self::open_at(path);
+            }
+            (v, _) => bail!("{}: unsupported schema version {v}", path.display()),
+        }
+        // Meaning-search vectors: a cache outside the signed log, rebuilt from current memories.
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS vectors(id INTEGER PRIMARY KEY, v BLOB NOT NULL);")?;
+        Ok(Store { conn, path, key_path: key_path(), embedder: None, scopes: None })
+    }
+
+    /// The signing key. Created atomically on first use of an empty log; never regenerated for an existing one.
+    fn key(&self) -> Result<Vec<u8>> {
+        match fs::read_to_string(&self.key_path) {
+            Ok(t) => {
+                let t = t.trim();
+                ensure!(t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()), "{} is not a 64 hex digit key", self.key_path.display());
+                Ok(t.as_bytes().to_vec())
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let events: i64 = self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
+                ensure!(events == 0, "signing key {} is missing for a log with {events} events", self.key_path.display());
+                if let Some(dir) = self.key_path.parent() { private_dir(dir)? }
+                let mut raw = [0u8; 32];
+                fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
+                match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.key_path) {
+                    Ok(mut f) => { f.write_all(hex(&raw).as_bytes())?; f.sync_all()?; }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
+                }
+                self.key()
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The latest (seq, head) is also kept outside the database, so swapping the
+    /// file for an older copy is detected.
+    fn anchor_path(&self) -> PathBuf {
+        let full = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        self.key_path.with_file_name(format!("anchor-{}", hex(&Sha256::digest(full.to_string_lossy().as_bytes())[..6])))
+    }
+
+    /// Run `plan` under the write lock; when it returns an event, sign, append and apply it.
+    /// A file lock spans commit and anchor publication, so anchors are written in order, and
+    /// a database older than the anchor (restored from a copy) refuses further writes.
+    fn commit(&mut self, actor: &str, plan: impl FnOnce(&Connection) -> Result<Option<(&'static str, Value)>>) -> Result<Option<i64>> {
+        ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
+        let key = self.key()?;
+        let anchor = self.anchor_path();
+        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(anchor.with_extension("lock"))?;
+        lock.lock()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((seq, head)) = read_anchor(&anchor)? {
+            let (last, cur): (i64, Option<Vec<u8>>) = tx.query_row("SELECT (SELECT coalesce(max(seq), 0) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            ensure!(last > seq || (last == seq && cur.map(|c| hex(&c)) == Some(head)), "the log is older than the last write recorded outside it (rolled back or truncated); run `mem verify`");
+        }
+        let Some((op, body)) = plan(&tx)? else { return Ok(None) };
+        let at = now();
+        let (seq, head) = append(&tx, &key, actor, op, &body, at)?;
+        apply(&tx, seq, at, op, &body)?;
+        tx.commit()?;
+        write_private(&anchor, format!("{seq} {}\n", hex(&head)).as_bytes())?;
+        Ok(Some(seq))
+    }
+
+    pub fn add(&mut self, actor: &str, f: Fields) -> Result<(i64, bool)> {
+        let mut id = 0;
+        let seq = self.commit(actor, |tx| {
+            let rec = record(tx, f)?;
+            id = rec["id"].as_i64().unwrap();
+            if let Some((kind, title, seq)) = tx.query_row("SELECT kind, title, seq FROM memories WHERE id=?1", [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))).optional()? {
+                let old = memory_record(tx, id, seq)?;
+                ensure!(kind == rec["kind"] && title == rec["title"] && old["body"] == rec["body"], "id {} collides with a different memory", hex_id(id));
+                return Ok(None);
+            }
+            Ok(Some(("add", rec)))
+        })?;
+        Ok((id, seq.is_some()))
+    }
+
+    pub fn update(&mut self, actor: &str, target: &str, f: Fields) -> Result<i64> {
+        let mut id = 0;
+        let meta = f.name.is_some() || f.source.is_some() || !f.tags.is_empty() || !f.links.is_empty() || f.valid_from.is_some();
+        self.commit(actor, |tx| {
+            let old = resolve(tx, target)?;
+            let (kind, name, title, tags, _, seq): (String, Option<String>, String, String, i64, i64) = tx.query_row(
+                "SELECT kind, name, title, tags, valid_from, seq FROM memories WHERE id=?1 AND valid_to IS NULL", [old],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).optional()?.context("only a current memory can be updated")?;
+            let prev = memory_record(tx, old, seq)?;
+            let mut all_tags: Vec<String> = tags.split(' ').filter(|t| !t.is_empty()).map(str::to_string).collect();
+            all_tags.extend(f.tags.iter().cloned());
+            let rec = record(tx, Fields {
+                kind: f.kind.or(Some(kind)), name: f.name.or(name), title: f.title.or(Some(title)),
+                body: f.body.or_else(|| prev["body"].as_str().map(str::to_string)),
+                source: f.source.or_else(|| prev["source"].as_str().map(str::to_string)),
+                tags: all_tags, links: f.links, valid_from: f.valid_from,
+            })?;
+            id = rec["id"].as_i64().unwrap();
+            if id == old {
+                ensure!(!meta, "title, body and kind are unchanged; a new version needs one of them to change (tags: `mem tag`, links: `mem link`)");
+                return Ok(None);
+            }
+            ensure!(tx.query_row("SELECT 1 FROM memories WHERE id=?1", [id], |_| Ok(())).optional()?.is_none(), "an identical memory {} already exists", hex_id(id));
+            Ok(Some(("supersede", json!({"old": old, "new": rec}))))
+        })?;
+        Ok(id)
+    }
+
+    pub fn retire(&mut self, actor: &str, target: &str, reason: &str) -> Result<i64> {
+        ensure!(!reason.trim().is_empty(), "a reason is required");
+        ensure!(!looks_secret(reason), "refusing to store text that looks like a secret");
+        let mut id = 0;
+        self.commit(actor, |tx| { id = resolve(tx, target)?; Ok(Some(("retire", json!({"id": id, "reason": reason})))) })?;
+        Ok(id)
+    }
+
+    pub fn link(&mut self, actor: &str, src: &str, rel: &str, dst: &str, remove: bool) -> Result<()> {
+        ensure!(valid_word(rel), "link names use letters, digits, dot, dash or underscore");
+        self.commit(actor, |tx| Ok(Some((if remove { "unlink" } else { "link" }, json!({"src": resolve(tx, src)?, "rel": rel, "dst": resolve(tx, dst)?})))))?;
+        Ok(())
+    }
+
+    pub fn tag(&mut self, actor: &str, target: &str, tag: &str) -> Result<()> {
+        ensure!(valid_word(tag), "tags use letters, digits, dot, dash or underscore");
+        self.commit(actor, |tx| Ok(Some(("tag", json!({"id": resolve(tx, target)?, "tag": tag})))))?;
+        Ok(())
+    }
+
+    pub fn resolve(&self, s: &str) -> Result<i64> { resolve(&self.conn, s) }
+
+    /// Search current memories by meaning and keywords together (reciprocal rank fusion).
+    /// History searches, event searches and a missing model use keywords alone, so search always answers.
+    pub fn search(&mut self, query: &str, kind: Option<&str>, tag: Option<&str>, as_of: Option<&str>, all: bool, limit: usize) -> Result<Vec<Hit>> {
+        let scopes = self.scopes.clone();
+        let visible = |h: &Hit| scopes.as_deref().is_none_or(|s| in_scope(&h.tags, s));
+        let wide = if scopes.is_some() { limit.saturating_mul(8).max(80) } else { limit };
+        let meaning = !query.trim().is_empty() && as_of.is_none() && !all && kind != Some("event") && std::env::var_os("MEM_NO_VECTORS").is_none();
+        if !meaning || self.embedder().is_none() {
+            return Ok(self.keyword_search(query, kind, tag, as_of, all, wide)?.into_iter().filter(visible).take(limit).collect());
+        }
+        let keyword: Vec<Hit> = self.keyword_search(query, kind, tag, None, false, wide.max(20))?.into_iter().filter(visible).take(limit.max(20)).collect();
+        let Ok(q) = self.sync_vectors().and_then(|_| self.embedder().context("model unloaded")?.query(query)) else {
+            return Ok(keyword.into_iter().take(limit).collect());
+        };
+        let vectors: std::collections::HashMap<i64, Vec<f32>> = self.conn.prepare_cached("SELECT id, v FROM vectors")?
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, semantic::from_blob(&r.get::<_, Vec<u8>>(1)?))))?.collect::<rusqlite::Result<_>>()?;
+        let mut eligible: Vec<(Hit, f32)> = self.keyword_search("", kind, tag, None, false, usize::MAX >> 1)?.into_iter().filter(visible)
+            .filter_map(|h| { let s = semantic::cosine(&q, vectors.get(&h.id)?); Some((h, s)) }).collect();
+        eligible.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut fused: std::collections::HashMap<i64, (f64, Hit)> = std::collections::HashMap::new();
+        for (rank, h) in keyword.into_iter().enumerate() { fused.entry(h.id).or_insert((0.0, h)).0 += semantic::KEYWORD_WEIGHT / (61.0 + rank as f64) }
+        for (rank, (h, _)) in eligible.into_iter().take(20).enumerate() { fused.entry(h.id).or_insert((0.0, h)).0 += 1.0 / (61.0 + rank as f64) }
+        let mut out: Vec<(f64, Hit)> = fused.into_values().collect();
+        out.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
+        Ok(out.into_iter().take(limit).map(|x| x.1).collect())
+    }
+
+    fn embedder(&mut self) -> Option<&mut semantic::Embedder> {
+        if self.embedder.is_none() { self.embedder = Some(semantic::Embedder::load(false).ok().flatten()) }
+        self.embedder.as_mut().and_then(Option::as_mut)
+    }
+
+    pub fn max_seq(&self) -> Result<i64> { Ok(self.conn.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))?) }
+
+    /// Current memories other than events, newest first.
+    pub fn current_facts(&self) -> Result<Vec<Fact>> {
+        Ok(self.conn.prepare_cached("SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' ORDER BY +seq DESC")?
+            .query_map([], |r| Ok(Fact { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, seq: r.get(5)? }))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Names (or titles) of memories retired after event `seq`.
+    pub fn retired_since(&self, seq: i64) -> Result<Vec<String>> {
+        let bodies: Vec<Vec<u8>> = self.conn.prepare_cached("SELECT body FROM events WHERE seq > ?1 AND op = 'retire' ORDER BY seq")?
+            .query_map([seq], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        bodies.iter().map(|b| {
+            let id = serde_json::from_slice::<Value>(&unpack(b)?)?["id"].as_i64().unwrap_or(0);
+            Ok(self.conn.query_row("SELECT coalesce(name, title) FROM memories WHERE id=?1", [id], |r| r.get(0)).optional()?.unwrap_or_else(|| hex_id(id)))
+        }).collect()
+    }
+
+    /// Fast structural check of the database file, for routine health checks.
+    pub fn quick_check(&self) -> Result<()> {
+        let ok: String = self.conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        ensure!(ok == "ok", "sqlite quick_check: {ok}");
+        Ok(())
+    }
+
+    /// Whether meaning search can run now (the model is installed and loads).
+    pub fn meaning_ready(&mut self) -> bool { self.embedder().is_some() }
+
+    /// Embed current memories that have no vector yet and drop vectors of memories that ended.
+    /// Returns how many were embedded. Safe to call any time; it only touches the cache.
+    pub fn sync_vectors(&mut self) -> Result<usize> {
+        self.conn.execute("DELETE FROM vectors WHERE id NOT IN (SELECT id FROM memories WHERE valid_to IS NULL AND kind != 'event')", [])?;
+        let rows: Vec<(i64, String, i64)> = self.conn.prepare_cached(
+            "SELECT id, title, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND id NOT IN (SELECT id FROM vectors)")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        if rows.is_empty() { return Ok(0) }
+        let texts = rows.iter().map(|(id, title, seq)| Ok(format!("{title}\n{}", memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or(""))))
+            .collect::<Result<Vec<String>>>()?;
+        let vecs = self.embedder().context("the meaning-search model is not installed; run mem doctor --fix")?.documents(&texts)?;
+        let tx = self.conn.transaction()?;
+        for ((id, _, _), v) in rows.iter().zip(vecs) { tx.execute("INSERT OR REPLACE INTO vectors(id, v) VALUES (?1, ?2)", params![id, semantic::to_blob(&v)])?; }
+        tx.commit()?;
+        Ok(rows.len())
+    }
+
+    /// Keyword search: BM25 over the full-text index, then a typo-tolerant pass when nothing matches.
+    pub fn keyword_search(&self, query: &str, kind: Option<&str>, tag: Option<&str>, as_of: Option<&str>, all: bool, limit: usize) -> Result<Vec<Hit>> {
+        let mut filters = Vec::new();
+        let mut args: Vec<Box<dyn ToSql>> = Vec::new();
+        match as_of.map(parse_time).transpose()? {
+            Some(d) => { filters.push("m.valid_from <= ? AND (m.valid_to IS NULL OR m.valid_to > ?)"); args.push(Box::new(d)); args.push(Box::new(d)); }
+            None if !all => filters.push("m.valid_to IS NULL"),
+            None => {}
+        }
+        match kind {
+            // The extra condition lets SQLite use the small facts index for any non-event kind.
+            Some(k) => { filters.push(if k == "event" { "m.kind = ?" } else { "m.kind = ? AND m.kind != 'event'" }); args.push(Box::new(k.to_string())); }
+            None => filters.push("m.kind != 'event'"),
+        }
+        if let Some(t) = tag { filters.push("instr(' ' || m.tags || ' ', ?) > 0"); args.push(Box::new(format!(" {t} "))); }
+        let filter = filters.join(" AND ");
+        let cols = "m.id, m.name, m.kind, m.title, m.tags, m.valid_to";
+        let hit = |r: &rusqlite::Row| Ok(Hit { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, valid_to: r.get(5)? });
+        let run = |sql: &str, first: Option<String>| -> Result<Vec<Hit>> {
+            let lim = limit as i64;
+            let all_args = first.iter().map(|q| q as &dyn ToSql).chain(args.iter().map(|b| b.as_ref())).chain(std::iter::once(&lim as &dyn ToSql));
+            Ok(self.conn.prepare_cached(sql)?.query_map(params_from_iter(all_args), hit)?.collect::<rusqlite::Result<_>>()?)
+        };
+        let words: Vec<String> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| format!("\"{w}\"*")).collect();
+        if words.is_empty() {
+            // Facts: read the small partial index, then sort; events: walk the seq index newest first.
+            let order = if kind == Some("event") { "m.seq" } else { "+m.seq" };
+            return run(&format!("SELECT {cols} FROM memories m WHERE {filter} ORDER BY {order} DESC LIMIT ?"), None);
+        }
+        // Auto-logged events have their own index, so a growing log never slows fact search.
+        let t = if kind == Some("event") { "fts_events" } else { "fts" };
+        let hits = run(&format!("SELECT {cols} FROM {t} JOIN memories m ON m.id = {t}.rowid WHERE {t} MATCH ? AND {filter} ORDER BY bm25({t}, 4.0, 1.0, 2.0, 3.0) LIMIT ?"), Some(words.join(" ")))?;
+        if !hits.is_empty() || kind == Some("event") { return Ok(hits) }
+        // Nothing matched exactly: typo-tolerant pass with neo_frizbee, the matcher fff uses, over eligible facts.
+        let mut stmt = self.conn.prepare_cached(&format!("SELECT {cols}, coalesce(m.name,'') || ' ' || m.title || ' ' || m.tags FROM memories m WHERE {filter}"))?;
+        let rows: Vec<(Hit, String)> = stmt.query_map(params_from_iter(args.iter().map(|b| b.as_ref())), |r| Ok((hit(r)?, r.get(6)?)))?.collect::<rusqlite::Result<_>>()?;
+        let hay: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+        let config = neo_frizbee::Config { max_typos: Some((query.chars().count() / 4).min(3) as u16), ..Default::default() };
+        let order: Vec<usize> = neo_frizbee::Matcher::from_query(query, &config).match_list(&hay).into_iter().take(limit).map(|m| m.index as usize).collect();
+        let mut rows: Vec<Option<Hit>> = rows.into_iter().map(|r| Some(r.0)).collect();
+        Ok(order.into_iter().filter_map(|i| rows[i].take()).collect())
+    }
+
+    /// What an agent needs first: current tasks, decisions, rules, facts and the latest audits, one line each.
+    /// With a tag, only memories carrying it.
+    pub fn brief(&self, tag: Option<&str>) -> Result<String> {
+        let t = format!(" {} ", tag.unwrap_or_default());
+        let scopes = self.scopes.clone();
+        let visible = |tags: &str| scopes.as_deref().is_none_or(|s| in_scope(tags, s));
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT kind, coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories WHERE valid_to IS NULL AND kind != 'event' AND kind != 'audit' AND (?1 = '  ' OR instr(' ' || tags || ' ', ?1) > 0)
+             ORDER BY CASE kind WHEN 'task' THEN 0 WHEN 'decision' THEN 1 WHEN 'feedback' THEN 2 ELSE 3 END, +seq DESC")?;
+        let rows: Vec<(String, String)> = stmt.query_map([&t], |r| Ok((format!("{} {} ({}): {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?, &fmt_time(r.get(3)?)[..10], r.get::<_, String>(2)?), r.get::<_, String>(4)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out: Vec<String> = rows.into_iter().filter(|(_, tags)| visible(tags)).map(|(l, _)| l).collect();
+        let mut stmt = self.conn.prepare_cached("SELECT coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories WHERE valid_to IS NULL AND kind != 'event' AND kind = 'audit' AND (?1 = '  ' OR instr(' ' || tags || ' ', ?1) > 0) ORDER BY +seq DESC")?;
+        let audits: Vec<(String, String)> = stmt.query_map([&t], |r| Ok((format!("audit {} ({}): {}", r.get::<_, String>(0)?, &fmt_time(r.get(2)?)[..10], r.get::<_, String>(1)?), r.get::<_, String>(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        out.extend(audits.into_iter().filter(|(_, tags)| visible(tags)).map(|(l, _)| l).take(3));
+        Ok(out.join("\n"))
+    }
+
+    pub fn show(&self, target: &str) -> Result<Value> {
+        let id = self.resolve(target)?;
+        let (name, kind, title, tags, vf, vt, sup, seq): (Option<String>, String, String, String, i64, Option<i64>, Option<i64>, i64) =
+            self.conn.query_row("SELECT name, kind, title, tags, valid_from, valid_to, superseded_by, seq FROM memories WHERE id=?1", [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?;
+        let rec = memory_record(&self.conn, id, seq)?;
+        let (actor, at): (String, i64) = self.conn.query_row("SELECT actor, at FROM events WHERE seq=?1", [seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 'out', l.rel, l.dst, m.title FROM links l LEFT JOIN memories m ON m.id=l.dst WHERE l.src=?1
+             UNION ALL SELECT 'in', l.rel, l.src, m.title FROM links l LEFT JOIN memories m ON m.id=l.src WHERE l.dst=?1")?;
+        let links: Vec<Value> = stmt.query_map([id], |r| Ok(json!({"dir": r.get::<_, String>(0)?, "rel": r.get::<_, String>(1)?, "id": hex_id(r.get(2)?), "title": r.get::<_, Option<String>>(3)?})))?
+            .collect::<rusqlite::Result<_>>()?;
+        let (mut history, mut cur) = (Vec::new(), id);
+        while let Some((p, pvf, pvt)) = self.conn.prepare_cached("SELECT id, valid_from, valid_to FROM memories WHERE superseded_by=?1")?
+            .query_row([cur], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))).optional()? {
+            history.push(json!({"id": hex_id(p), "valid_from": fmt_time(pvf), "valid_to": pvt.map(fmt_time)}));
+            cur = p;
+        }
+        Ok(json!({"id": hex_id(id), "name": name, "kind": kind, "title": title, "tags": tags, "body": rec["body"], "source": rec["source"],
+            "actor": actor, "created_at": fmt_time(at), "valid_from": fmt_time(vf), "valid_to": vt.map(fmt_time), "superseded_by": sup.map(hex_id),
+            "links": links, "history": history}))
+    }
+
+    pub fn log(&self, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT seq, at, actor, op, body FROM events ORDER BY seq DESC LIMIT ?1")?;
+        let rows = stmt.query_map([limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Vec<u8>>(4)?)))?;
+        rows.map(|r| {
+            let (seq, at, actor, op, body) = r?;
+            let v: Value = serde_json::from_slice(&unpack(&body)?)?;
+            let what = v.get("title").or_else(|| v.get("new").and_then(|n| n.get("title"))).and_then(Value::as_str).map(str::to_string)
+                .unwrap_or_else(|| v.to_string().chars().take(80).collect());
+            Ok(format!("{seq:>6}  {}  {actor:<7} {op:<9} {what}", fmt_time(at)))
+        }).collect()
+    }
+
+    /// Check every signature and the chain, the outside anchor, and that the derived
+    /// tables equal a fresh replay of the log, all against one consistent snapshot.
+    pub fn verify(&mut self) -> Result<String> { self.check(true) }
+
+    fn check(&mut self, anchor_required: bool) -> Result<String> {
+        let key = self.key()?;
+        let anchor = read_anchor(&self.anchor_path())?.map(|(s, h)| format!("{s} {h}\n"));
+        let tx = self.conn.transaction()?;
+        let replay = Connection::open_in_memory()?;
+        replay.execute_batch(SCHEMA)?;
+        let (mut head, mut seen, mut anchored) = ([0u8; 32], 0i64, false);
+        {
+            let mut stmt = tx.prepare("SELECT seq, at, actor, op, body, mac FROM events ORDER BY seq")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let (seq, at, actor, op, stored, mac): (i64, i64, String, String, Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
+                ensure!(seq == seen + 1, "event {} is missing", seen + 1);
+                let raw = unpack(&stored)?;
+                let (next, sig) = chain(&key, &head, seq, at, &actor, &op, &raw);
+                ensure!(sig[..] == mac[..], "event {seq}: content, order or signature changed after it was written");
+                (head, seen) = (next, seq);
+                if let Some(a) = &anchor { anchored |= *a == format!("{seq} {}\n", hex(&head)) }
+                replay.execute("INSERT INTO events(seq, at, actor, op, body, mac) VALUES (?1,?2,?3,?4,?5,?6)", params![seq, at, actor, op, stored, mac])?;
+                apply(&replay, seq, at, &op, &serde_json::from_slice(&raw)?)?;
+            }
+        }
+        ensure!(anchored || (anchor.is_none() && (seen == 0 || !anchor_required)), "the anchor is missing for a log with events, or the log is older than the last write recorded outside it (rolled back or truncated)");
+        let stored: Option<Vec<u8>> = tx.query_row("SELECT v FROM meta WHERE k='head'", [], |r| r.get(0)).optional()?;
+        ensure!(seen == 0 || stored.as_deref() == Some(&head[..]), "log head does not match its events");
+        for q in ["SELECT * FROM memories ORDER BY id", "SELECT * FROM links ORDER BY src, rel, dst", "SELECT rowid FROM fts ORDER BY rowid", "SELECT rowid FROM fts_events ORDER BY rowid"] {
+            ensure!(digest(&tx, q)? == digest(&replay, q)?, "derived data differs from a replay of the log ({q})");
+        }
+        let ok: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        ensure!(ok == "ok", "sqlite integrity_check: {ok}");
+        drop(tx);
+        for t in ["fts", "fts_events"] { self.conn.execute(&format!("INSERT INTO {t}({t}) VALUES('integrity-check')"), [])?; }
+        Ok(format!("ok: {seen} events, chain, signatures and anchor valid, replay matches"))
+    }
+
+    /// Two-way sync of one agent memory folder. Files still matching what this store last wrote
+    /// (recorded in `.mem-export.json`) are refreshed from the store; any other file is an edit or a
+    /// new memory written by an agent or a person, and is stored first: an edit becomes a new version,
+    /// a new name becomes a memory tagged `in-<scope_tag>`. Then the scoped export is written.
+    /// Returns (stored from files, exported).
+    pub fn sync_dir(&mut self, actor: &str, dir: &Path, scopes: Option<&[String]>, scope_tag: Option<&str>) -> Result<(usize, usize)> {
+        fs::create_dir_all(dir)?;
+        let manifest: std::collections::HashMap<String, String> = fs::read_to_string(dir.join(".mem-export.json")).ok()
+            .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut entries: Vec<PathBuf> = fs::read_dir(dir)?.flatten().map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md") && p.is_file()).collect();
+        entries.sort();
+        let mut stored = 0;
+        for path in entries {
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = fs::read_to_string(&path)?;
+            if manifest.get(&file).is_some_and(|h| *h == hex(&Sha256::digest(text.as_bytes()))) { continue }
+            let Some((front, body)) = split_frontmatter(&text) else { continue };
+            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(|v| v.trim().trim_matches('"').replace("\\\"", "\"")));
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let name = get("name").filter(|n| valid_word(n)).unwrap_or(stem);
+            let (title, body) = (get("description").unwrap_or_else(|| name.clone()), body.trim().to_string());
+            if looks_secret(&title) || looks_secret(&body) { continue }
+            let current = self.conn.prepare_cached("SELECT id, title, seq, tags FROM memories WHERE name=?1 AND valid_to IS NULL")?
+                .query_row([&name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))).optional()?;
+            match current {
+                Some((id, old_title, seq, tags)) => {
+                    let own: Vec<String> = tags.split(' ').filter_map(|t| t.strip_prefix("in-")).map(str::to_lowercase).collect();
+                    let visible = scopes.is_none_or(|s| own.is_empty() || own.iter().any(|o| s.contains(o)));
+                    if visible {
+                        if old_title == title && memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim() == body { continue }
+                        self.update(actor, &name, Fields { title: Some(title), body: Some(body), ..Default::default() })?;
+                    } else {
+                        // Same name as another project's memory: keep both under a scoped name.
+                        let Some(tag) = scope_tag else { continue };
+                        let renamed = format!("{tag}-{name}");
+                        if self.resolve(&renamed).is_ok() { continue }
+                        let kind = get("type").unwrap_or_else(|| "reference".into());
+                        self.add(actor, Fields { kind: Some(kind.clone()), title: Some(title), body: Some(body), name: Some(renamed), tags: vec![kind, format!("in-{tag}")], ..Default::default() })?;
+                    }
+                }
+                None => {
+                    let kind = get("type").filter(|k| valid_word(k)).unwrap_or_else(|| "reference".into());
+                    let mut tags = vec![kind.clone()];
+                    if let Some(t) = scope_tag { tags.push(format!("in-{t}")) }
+                    self.add(actor, Fields { kind: Some(kind), title: Some(title), body: Some(body), name: Some(name), tags, ..Default::default() })?;
+                }
+            }
+            stored += 1;
+        }
+        let n = self.export_scoped(dir, scopes)?;
+        let mut hashes = serde_json::Map::new();
+        for e in fs::read_dir(dir)?.flatten() {
+            let file = e.file_name().to_string_lossy().into_owned();
+            if file.ends_with(".md") && e.file_type()?.is_file() { hashes.insert(file, json!(hex(&Sha256::digest(&fs::read(e.path())?)))); }
+        }
+        write_if_changed(&dir.join(".mem-export.json"), &serde_json::to_string(&hashes)?)?;
+        Ok((stored, n))
+    }
+
+    /// Export every current memory of the exported kinds, whatever its scope.
+    pub fn export(&self, dir: &Path) -> Result<usize> { self.export_scoped(dir, None) }
+
+    /// Export the memories one project should see: global ones (no `in-` tag) plus those tagged
+    /// `in-<scope>` for one of its scopes. Files this store generated earlier and no longer
+    /// exports are removed; files it does not know are left for `import_md`.
+    pub fn export_scoped(&self, dir: &Path, scopes: Option<&[String]>) -> Result<usize> {
+        fs::create_dir_all(dir)?;
+        let mut stmt = self.conn.prepare("SELECT id, name, kind, title, seq, tags FROM memories WHERE valid_to IS NULL AND name IS NOT NULL ORDER BY seq")?;
+        let rows: Vec<(i64, String, String, String, i64, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<rusqlite::Result<_>>()?;
+        let (mut index, mut n) = (String::new(), 0);
+        let mut written = std::collections::HashSet::new();
+        for (id, name, kind, title, seq, tags) in rows {
+            if !EXPORT_KINDS.contains(&kind.as_str()) { continue }
+            if let Some(scopes) = scopes {
+                let own: Vec<String> = tags.split(' ').filter_map(|t| t.strip_prefix("in-")).map(str::to_lowercase).collect();
+                if !own.is_empty() && !own.iter().any(|s| scopes.contains(s)) { continue }
+            }
+            written.insert(format!("{name}.md"));
+            ensure!(valid_word(&name) && !name.eq_ignore_ascii_case("memory"), "memory name {name:?} is not a safe file name");
+            let body = memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
+            write_if_changed(&dir.join(format!("{name}.md")), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(&title)))?;
+            index += &format!("- [{name}]({name}.md) — {title}\n");
+            n += 1;
+        }
+        write_if_changed(&dir.join("MEMORY.md"), &index)?;
+        for e in fs::read_dir(dir)?.flatten() {
+            let file = e.file_name().to_string_lossy().into_owned();
+            let Some(stem) = file.strip_suffix(".md") else { continue };
+            if file == "MEMORY.md" || written.contains(&file) || !e.file_type()?.is_file() { continue }
+            let known = self.conn.prepare_cached("SELECT 1 FROM memories WHERE name=?1 LIMIT 1")?.query_row([stem], |_| Ok(())).optional()?.is_some();
+            if known { fs::remove_file(e.path())? }
+        }
+        Ok(n)
+    }
+
+    pub fn import_md(&mut self, actor: &str, dir: &Path) -> Result<usize> {
+        let mut entries: Vec<PathBuf> = fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md")).collect();
+        entries.sort();
+        let (mut n, mut pending) = (0, Vec::new());
+        for path in &entries {
+            let text = fs::read_to_string(path)?;
+            let Some((front, body)) = split_frontmatter(&text) else { continue };
+            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(|v| v.trim().trim_matches('"').replace("\\\"", "\"")));
+            let name = get("name").unwrap_or_else(|| path.file_stem().unwrap().to_string_lossy().into_owned());
+            if self.resolve(&name).is_ok() { continue }
+            let kind = get("type").unwrap_or_else(|| "reference".into());
+            let (_, created) = self.add(actor, Fields { kind: Some(kind.clone()), title: get("description").or(Some(name.clone())), body: Some(body.trim().to_string()),
+                name: Some(name.clone()), source: Some(format!("~/{}", path.strip_prefix(home()).unwrap_or(path).display())), tags: vec![kind], ..Default::default() })?;
+            n += usize::from(created);
+            pending.extend(wiki_links(body).into_iter().map(|t| (name.clone(), t)));
+        }
+        for (src, dst) in pending {
+            if self.resolve(&src).is_ok() && self.resolve(&dst).is_ok() { self.link(actor, &src, "relates", &dst, false)? }
+        }
+        Ok(n)
+    }
+
+    pub fn stats(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT kind, sum(valid_to IS NULL), count(*) FROM memories GROUP BY kind ORDER BY kind")?;
+        let mut out: Vec<String> = stmt.query_map([], |r| Ok(format!("{:<10} {:>7} current {:>9} total", r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let (events, links, bytes): (i64, i64, i64) = self.conn.query_row(
+            "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM links), (SELECT page_count * page_size FROM pragma_page_count, pragma_page_size)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        out.push(format!("events {events}, links {links}, {} KB, {}", bytes / 1024, self.path.display()));
+        Ok(out)
+    }
+
+}
+
+/// Order-sensitive SHA-256 over every value a query returns.
+fn digest(conn: &Connection, sql: &str) -> Result<[u8; 32]> {
+    let mut h = Sha256::new();
+    let mut stmt = conn.prepare(sql)?;
+    let n = stmt.column_count();
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        for i in 0..n { h.update(format!("{:?}\u{1f}", r.get_ref(i)?).as_bytes()) }
+        h.update([0x1e]);
+    }
+    Ok(h.finalize().into())
+}
+
+fn valid_word(s: &str) -> bool { !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && !looks_secret(s) }
+
+/// Accept a name of a current memory, a 12-digit id, or a unique id prefix.
+fn resolve(conn: &Connection, s: &str) -> Result<i64> {
+    if let Some(id) = conn.prepare_cached("SELECT id FROM memories WHERE name=?1 AND valid_to IS NULL")?.query_row([s], |r| r.get::<_, i64>(0)).optional()? {
+        return Ok(id);
+    }
+    ensure!((4..=12).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()), "no memory named {s}");
+    let pad = 12 - s.len();
+    let lo = i64::from_str_radix(&format!("{s}{}", "0".repeat(pad)), 16)?;
+    let hi = i64::from_str_radix(&format!("{s}{}", "f".repeat(pad)), 16)?;
+    let ids: Vec<i64> = conn.prepare_cached("SELECT id FROM memories WHERE id BETWEEN ?1 AND ?2 LIMIT 2")?.query_map([lo, hi], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    match ids.as_slice() {
+        [one] => Ok(*one),
+        [] => bail!("no memory matches {s}"),
+        _ => bail!("{s} matches more than one memory"),
+    }
+}
+
+/// The stored record of a memory, read from the event that created it.
+fn memory_record(conn: &Connection, id: i64, seq: i64) -> Result<Value> {
+    let (op, body): (String, Vec<u8>) = conn.prepare_cached("SELECT op, body FROM events WHERE seq=?1")?.query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let v: Value = serde_json::from_slice(&unpack(&body)?)?;
+    let rec = if op == "supersede" { v["new"].clone() } else { v };
+    ensure!(rec["id"].as_i64() == Some(id), "event {seq} does not hold memory {}", hex_id(id));
+    Ok(rec)
+}
+
+/// Sign and insert one event; returns its sequence number and the new head.
+fn append(conn: &Connection, key: &[u8], actor: &str, op: &str, body: &Value, at: i64) -> Result<(i64, [u8; 32])> {
+    let raw = body.to_string();
+    let head: Vec<u8> = conn.query_row("SELECT v FROM meta WHERE k='head'", [], |r| r.get(0)).optional()?.unwrap_or_else(|| vec![0u8; 32]);
+    let seq: i64 = conn.query_row("SELECT coalesce(max(seq), 0) + 1 FROM events", [], |r| r.get(0))?;
+    let (next, mac) = chain(key, &head, seq, at, actor, op, raw.as_bytes());
+    conn.prepare_cached("INSERT INTO events(seq, at, actor, op, body, mac) VALUES (?1,?2,?3,?4,?5,?6)")?.execute(params![seq, at, actor, op, pack(raw.as_bytes())?, &mac[..]])?;
+    conn.prepare_cached("INSERT INTO meta(k, v) VALUES ('head', ?1) ON CONFLICT(k) DO UPDATE SET v=excluded.v")?.execute([&next[..]])?;
+    Ok((seq, next))
+}
+
+/// Apply one event to the derived tables. Used by writes and by replay.
+fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value) -> Result<()> {
+    let i = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64);
+    match op {
+        "add" => insert_memory(conn, seq, at, b)?,
+        "supersede" => {
+            let (old, new) = (i(b, "old").context("supersede without old")?, &b["new"]);
+            let new_id = i(new, "id").context("supersede without new id")?;
+            let ends = i(new, "valid_from").unwrap_or(at);
+            let n = conn.prepare_cached("UPDATE memories SET valid_to=?2, superseded_by=?3 WHERE id=?1 AND valid_to IS NULL AND valid_from <= ?2")?.execute(params![old, ends, new_id])?;
+            ensure!(n == 1, "event {seq}: {} is not a current memory, or the new version would start before it", hex_id(old));
+            insert_memory(conn, seq, at, new)?;
+            conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) SELECT src, rel, ?2 FROM links WHERE dst=?1 AND rel != 'supersedes'")?.execute([old, new_id])?;
+            conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) SELECT ?2, rel, dst FROM links WHERE src=?1 AND rel != 'supersedes'")?.execute([old, new_id])?;
+            conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) VALUES (?1, 'supersedes', ?2)")?.execute([new_id, old])?;
+        }
+        "retire" => { conn.prepare_cached("UPDATE memories SET valid_to=?2 WHERE id=?1 AND valid_to IS NULL")?.execute(params![i(b, "id"), at])?; }
+        "link" => { conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) VALUES (?1,?2,?3)")?.execute(params![i(b, "src"), b["rel"].as_str(), i(b, "dst")])?; }
+        "unlink" => { conn.prepare_cached("DELETE FROM links WHERE src=?1 AND rel=?2 AND dst=?3")?.execute(params![i(b, "src"), b["rel"].as_str(), i(b, "dst")])?; }
+        "tag" => {
+            let id = i(b, "id").context("tag without id")?;
+            let (kind, title, name, tags, mseq): (String, String, Option<String>, String, i64) = conn.query_row(
+                "SELECT kind, title, name, tags, seq FROM memories WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+            let mut all: Vec<&str> = tags.split(' ').filter(|t| !t.is_empty()).chain(b["tag"].as_str()).collect();
+            all.sort();
+            all.dedup();
+            conn.prepare_cached("UPDATE memories SET tags=?2 WHERE id=?1")?.execute(params![id, all.join(" ")])?;
+            let body = memory_record(conn, id, mseq)?["body"].as_str().unwrap_or("").to_string();
+            index(conn, id, &kind, &title, &body, &all.join(" "), name.as_deref(), true)?;
+        }
+        other => bail!("unknown event op {other}"),
+    }
+    Ok(())
+}
+
+fn insert_memory(conn: &Connection, seq: i64, at: i64, r: &Value) -> Result<()> {
+    let id = r["id"].as_i64().context("memory without id")?;
+    let tags = r["tags"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let (kind, title, name) = (r["kind"].as_str().unwrap_or(""), r["title"].as_str().unwrap_or(""), r["name"].as_str());
+    conn.prepare_cached("INSERT INTO memories(id, name, kind, title, tags, valid_from, seq) VALUES (?1,?2,?3,?4,?5,?6,?7)")?
+        .execute(params![id, name, kind, title, tags, r["valid_from"].as_i64().unwrap_or(at), seq])?;
+    for l in r["links"].as_array().into_iter().flatten() {
+        conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) VALUES (?1,?2,?3)")?.execute(params![id, l[0].as_str(), l[1].as_i64()])?;
+    }
+    index(conn, id, kind, title, r["body"].as_str().unwrap_or(""), &tags, name, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn index(conn: &Connection, id: i64, kind: &str, title: &str, body: &str, tags: &str, name: Option<&str>, replace: bool) -> Result<()> {
+    let table = if kind == "event" { "fts_events" } else { "fts" };
+    if replace { conn.prepare_cached(&format!("DELETE FROM {table} WHERE rowid=?1"))?.execute([id])?; }
+    conn.prepare_cached(&format!("INSERT INTO {table}(rowid, title, body, tags, name) VALUES (?1,?2,?3,?4,?5)"))?.execute(params![id, title, body, tags, name.unwrap_or("")])?;
+    Ok(())
+}
+
+/// Validate fields and build the stored record, with an id derived from kind, title and body.
+fn record(conn: &Connection, f: Fields) -> Result<Value> {
+    let kind = f.kind.context("--kind is required")?;
+    let title = f.title.context("--title is required")?;
+    let body = f.body.unwrap_or_default();
+    ensure!(valid_word(&kind), "kind uses letters, digits, dot, dash or underscore");
+    let mut tags = f.tags;
+    tags.retain(|t| !t.is_empty());
+    ensure!(tags.iter().all(|t| valid_word(t)), "tags use letters, digits, dot, dash or underscore");
+    if let Some(n) = &f.name { ensure!(valid_word(n) && !n.eq_ignore_ascii_case("memory"), "names use letters, digits, dot, dash or underscore, and MEMORY is reserved") }
+    for text in [Some(&title), Some(&body), f.source.as_ref(), f.name.as_ref()].into_iter().flatten() {
+        ensure!(!looks_secret(text), "refusing to store text that looks like a secret");
+    }
+    let mut seed = format!("{kind}\0{title}\0{body}");
+    if kind == "event" { seed += &format!("\0{}\0{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(), std::process::id()) }
+    let d = Sha256::digest(seed.as_bytes());
+    tags.sort();
+    tags.dedup();
+    let mut v = json!({"id": i64::from_be_bytes([0, 0, d[0], d[1], d[2], d[3], d[4], d[5]]), "kind": kind, "title": title, "body": body, "tags": tags});
+    if let Some(n) = f.name { v["name"] = json!(n) }
+    if let Some(s) = f.source { v["source"] = json!(s) }
+    if let Some(t) = f.valid_from { v["valid_from"] = json!(parse_time(&t)?) }
+    if !f.links.is_empty() {
+        let links = f.links.iter().map(|l| {
+            let (rel, dst) = l.split_once(':').context("--link takes REL:TARGET")?;
+            ensure!(valid_word(rel), "link names use letters, digits, dot, dash or underscore");
+            Ok(json!([rel, resolve(conn, dst)?]))
+        }).collect::<Result<Vec<_>>>()?;
+        v["links"] = json!(links);
+    }
+    Ok(v)
+}
+
+/// Next head hash and the 16-byte HMAC-SHA256 signature for an event.
+fn chain(key: &[u8], head: &[u8], seq: i64, at: i64, actor: &str, op: &str, raw: &[u8]) -> ([u8; 32], [u8; 16]) {
+    let mut h = Sha256::new();
+    for part in [head, &seq.to_be_bytes(), &at.to_be_bytes(), actor.as_bytes(), &[0], op.as_bytes(), &[0], raw] { h.update(part) }
+    let next: [u8; 32] = h.finalize().into();
+    let mut mac = [0u8; 16];
+    mac.copy_from_slice(&hmac(key, &next)[..16]);
+    (next, mac)
+}
+
+fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 { k[..32].copy_from_slice(&Sha256::digest(key)) } else { k[..key.len()].copy_from_slice(key) }
+    let mut inner = Sha256::new();
+    inner.update(k.map(|b| b ^ 0x36));
+    inner.update(msg);
+    let mut outer = Sha256::new();
+    outer.update(k.map(|b| b ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+fn pack(raw: &[u8]) -> Result<Vec<u8>> {
+    if raw.len() <= COMPRESS_OVER { return Ok([&[0u8][..], raw].concat()) }
+    Ok([&[1u8][..], &zstd::bulk::compress(raw, 9)?].concat())
+}
+
+fn unpack(stored: &[u8]) -> Result<Vec<u8>> {
+    match stored.split_first() {
+        Some((0, rest)) => Ok(rest.to_vec()),
+        Some((1, rest)) => Ok(zstd::stream::decode_all(rest)?),
+        _ => bail!("unknown body encoding"),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+pub fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * ((m + 9) % 12) + 2) / 5 + d - 1 - 719_468
+}
+
+/// Unix seconds to YYYY-MM-DDTHH:MM:SSZ (Howard Hinnant's civil date algorithm).
+pub fn fmt_time(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", yoe + era * 400 + i64::from(m <= 2), rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ to Unix seconds; impossible dates are rejected.
+pub fn parse_time(s: &str) -> Result<i64> {
+    let b = s.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b.get(r).is_some_and(|x| x.iter().all(u8::is_ascii_digit));
+    ensure!((s.len() == 10 || (s.len() == 20 && b[10] == b'T' && b[13] == b':' && b[16] == b':' && b[19] == b'Z' && digits(11..13) && digits(14..16) && digits(17..19))) && b[4] == b'-' && b[7] == b'-' && digits(0..4) && digits(5..7) && digits(8..10),
+        "dates are YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ, got {s}");
+    let n = |a: usize, e: usize| -> Result<i64> { Ok(s[a..e].parse::<i64>()?) };
+    let (y, m, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
+    let (hh, mm, ss) = if s.len() == 20 { (n(11, 13)?, n(14, 16)?, n(17, 19)?) } else { (0, 0, 0) };
+    let days = days_from_civil(y, m, d);
+    ensure!((1..=12).contains(&m) && d >= 1 && fmt_time(days * 86_400)[..10] == s[..10] && hh < 24 && mm < 60 && ss < 60, "{s} is not a real date");
+    Ok(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix("---\n")?;
+    let end = rest.find("\n---")?;
+    Some((&rest[..end], rest[end + 4..].trim_start_matches('\n')))
+}
+
+fn wiki_links(body: &str) -> Vec<String> {
+    body.split("[[").skip(1).filter_map(|s| s.split_once("]]").map(|(t, _)| t.trim().to_string())).collect()
+}
+
+fn yaml_str(s: &str) -> String {
+    if s.contains(['"', ':', '#']) || s.starts_with(['-', '[', '{', '*', '&', '!', '|', '>', '\'']) { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")) } else { s.to_string() }
+}
+
+/// Atomic replace; a symlink at the destination is replaced, never followed.
+fn write_if_changed(path: &Path, text: &str) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) && fs::read_to_string(path).ok().as_deref() == Some(text) { return Ok(()) }
+    write_private(path, text.as_bytes())
+}
+
+/// Version 1 to 3: verify the old chain with the existing key and, while holding the old
+/// file's exclusive lock, replay it into a new file in one transaction, verify that, keep a
+/// hard-linked backup and atomically rename the new file into place.
+fn migrate_v1(path: &Path) -> Result<()> {
+    let tmp = path.with_extension("migrating.db");
+    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
+        .with_context(|| format!("{} exists: another migration is running, or remove it after a crash", tmp.display()))?;
+    let result = migrate_v1_into(path, &tmp);
+    if result.is_err() { for s in ["", "-wal", "-shm"] { let _ = fs::remove_file(format!("{}{s}", tmp.display())); } }
+    result
+}
+
+fn migrate_v1_into(path: &Path, tmp: &Path) -> Result<()> {
+    let old = Connection::open(path)?;
+    old.busy_timeout(std::time::Duration::from_secs(10))?;
+    old.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); BEGIN EXCLUSIVE;")?;
+    let key = fs::read_to_string(key_path()).context("the signing key is needed to verify the old log")?.trim().as_bytes().to_vec();
+    let mut store = Store::open_at(tmp.to_path_buf())?;
+    let id = |v: &Value| -> Result<i64> { Ok(i64::from_str_radix(v.as_str().context("v1 id")?, 16)?) };
+    let fix = |tx: &Connection, r: &Value| -> Result<Value> {
+        let mut v = json!({"id": id(&r["id"])?, "kind": r["kind"], "title": r["title"], "body": r["body"], "tags": r["tags"]});
+        for k in ["name", "source"] { if r[k].is_string() { v[k] = r[k].clone() } }
+        if let Some(t) = r["valid_from"].as_str() { v["valid_from"] = json!(parse_time(t)?) }
+        // v1 links hold a name or an id; resolve them the same way the CLI does.
+        let links = r["links"].as_array().into_iter().flatten().map(|l| Ok(json!([l[0], resolve(tx, l[1].as_str().context("v1 link")?)?]))).collect::<Result<Vec<_>>>()?;
+        if !links.is_empty() { v["links"] = json!(links) }
+        Ok(v)
+    };
+    {
+        let tx = store.conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        let mut stmt = old.prepare("SELECT seq, at, actor, op, body, prev, hash, mac FROM events ORDER BY seq")?;
+        let mut rows = stmt.query([])?;
+        let mut prev = "0".repeat(64);
+        while let Some(r) = rows.next()? {
+            let (seq, at, actor, op, body, p, h, m): (i64, String, String, String, String, String, String, String) =
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?);
+            ensure!(p == prev && hex(&Sha256::digest(format!("{p}\n{at}\n{actor}\n{op}\n{body}").as_bytes())) == h && hex(&hmac(&key, h.as_bytes())) == m,
+                "v1 event {seq} fails verification; migration stopped and nothing was changed");
+            prev = h;
+            let b: Value = serde_json::from_str(&body)?;
+            let nb = match op.as_str() {
+                "add" => fix(&tx, &b)?,
+                "supersede" => json!({"old": id(&b["old"])?, "new": fix(&tx, &b["new"])?}),
+                "retire" => json!({"id": id(&b["id"])?, "reason": b["reason"]}),
+                "link" | "unlink" => json!({"src": id(&b["src"])?, "rel": b["rel"], "dst": id(&b["dst"])?}),
+                "tag" => json!({"id": id(&b["id"])?, "tag": b["tag"]}),
+                other => bail!("unknown v1 op {other}"),
+            };
+            let at = parse_time(&at)?;
+            let (s, _) = append(&tx, &key, &actor, &op, &nb, at)?;
+            apply(&tx, s, at, &op, &nb)?;
+        }
+        tx.commit()?;
+    }
+    store.check(false)?;
+    let (seq, head): (Option<i64>, Option<Vec<u8>>) = store.conn.query_row("SELECT max(seq), (SELECT v FROM meta WHERE k='head') FROM events", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    drop(store);
+    fs::hard_link(path, path.with_extension(format!("v1-{}.db", now())))?;
+    fs::rename(tmp, path)?;
+    drop(old);
+    if let (Some(seq), Some(head)) = (seq, head) {
+        write_private(&Store::open_at(path.to_path_buf())?.anchor_path(), format!("{seq} {}\n", hex(&head)).as_bytes())?;
+    }
+    Ok(())
+}

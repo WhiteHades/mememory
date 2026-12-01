@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-labelledby="title desc">
+  <title id="title">mememory</title>
+  <desc id="desc">Three interlocked links of a chain, with a point at its head.</desc>
+  <defs>
+    <clipPath id="top"><rect x="0" y="-48" width="96" height="96"/></clipPath>
+    <clipPath id="bottom"><rect x="0" y="48" width="96" height="96"/></clipPath>
+    <mask id="ma" maskUnits="userSpaceOnUse" x="-48" y="-48" width="192" height="192"><rect x="-48" y="-48" width="192" height="192" fill="#fff"/><rect x="30" y="38" width="36" height="20" rx="10" fill="none" stroke="#000" stroke-width="12" clip-path="url(#top)"/></mask>
+    <mask id="mb" maskUnits="userSpaceOnUse" x="-48" y="-48" width="192" height="192"><rect x="-48" y="-48" width="192" height="192" fill="#fff"/><rect x="10" y="38" width="32" height="20" rx="10" fill="none" stroke="#000" stroke-width="12" clip-path="url(#bottom)"/><rect x="54" y="38" width="32" height="20" rx="10" fill="none" stroke="#000" stroke-width="12" clip-path="url(#top)"/></mask>
+    <mask id="mc" maskUnits="userSpaceOnUse" x="-48" y="-48" width="192" height="192"><rect x="-48" y="-48" width="192" height="192" fill="#fff"/><rect x="30" y="38" width="36" height="20" rx="10" fill="none" stroke="#000" stroke-width="12" clip-path="url(#bottom)"/></mask>
+  </defs>
+  <g transform="translate(48 48) scale(1.06) rotate(-30) translate(-48 -48)" fill="none" stroke-width="8">
+    <rect x="10" y="38" width="32" height="20" rx="10" stroke="#75659a" mask="url(#ma)"/>
+    <rect x="30" y="38" width="36" height="20" rx="10" stroke="#b4befe" mask="url(#mb)"/>
+    <rect x="54" y="38" width="32" height="20" rx="10" stroke="#ff8338" mask="url(#mc)"/>
+    <circle cx="76" cy="48" r="4" fill="#ff8338" stroke="none"/>
+  </g>
+</svg>

@@ -1236,6 +1236,7 @@ dependencies = [
  "fastembed",
  "neo_frizbee",
  "rusqlite",
+ "rustix",
  "serde_json",
  "sha2",
  "toml_edit",

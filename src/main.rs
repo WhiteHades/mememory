@@ -424,8 +424,11 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     // once never both show it.
     if mememory::flag("MEM_RECALL") {
         let seen = session_file(session).with_extension("seen");
-        // Before 0.2 the marker was a file; a session that started then gets a folder now.
-        if seen.is_file() { let _ = std::fs::remove_file(&seen); }
+        // Before 0.2 the marker was a file of shown ids, one per line; they move into the folder.
+        if let Ok(old) = std::fs::read_to_string(&seen).map(|t| t.lines().map(str::to_string).collect::<Vec<_>>()).inspect(|_| { let _ = std::fs::remove_file(&seen); }) {
+            let _ = std::fs::create_dir_all(&seen);
+            for id in old.iter().filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_hexdigit())) { let _ = std::fs::write(seen.join(id), ""); }
+        }
         let _ = std::fs::create_dir_all(&seen);
         store.scopes = Some(scopes);
         let gap = mememory::setting("MEM_RECALL_GAP").and_then(|v| v.parse().ok()).unwrap_or(RECALL_GAP);
@@ -513,12 +516,18 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
         let good = canon(&link).is_some() && canon(&link) == canon(&target);
         // Only a link or nothing may be replaced; a real file there belongs to someone else.
         let free = link.is_symlink() || !link.exists();
-        // A link is swapped by renaming a new one over it; a missing one is created, which fails rather than
-        // replace a file another installer wrote in the meantime.
+        // A missing link is created, which fails rather than replace a file another installer wrote meanwhile. An
+        // existing link is exchanged atomically with a new one; if what came out is not a link, it goes back.
         let fixed = !good && fix && free && target.exists() && link.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && if link.is_symlink() {
-            let tmp = link.with_file_name(format!(".mememory-{}", std::process::id()));
-            let _ = std::fs::remove_file(&tmp);
-            std::os::unix::fs::symlink(&target, &tmp).is_ok() && std::fs::rename(&tmp, &link).is_ok()
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+            let tmp = link.with_file_name(format!(".mememory-{}-{nanos}", std::process::id()));
+            let swap = || rustix::fs::renameat_with(rustix::fs::CWD, &tmp, rustix::fs::CWD, &link, rustix::fs::RenameFlags::EXCHANGE).is_ok();
+            std::os::unix::fs::symlink(&target, &tmp).is_ok() && swap() && {
+                let was_link = tmp.is_symlink();
+                if !was_link { swap(); }
+                let _ = std::fs::remove_file(&tmp);
+                was_link
+            }
         } else { std::os::unix::fs::symlink(&target, &link).is_ok() };
         say(good, fixed, "command", if free { link.display().to_string() } else { format!("{} is another file; left as is", link.display()) });
         // The command was called mem before 0.2; drop that link once nothing it points to exists.
@@ -653,11 +662,13 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
         }
         // Old session markers: only names `session_file` makes, a file per session and a `.seen` folder;
         // anything else in the folder is left alone, and links are never followed.
-        if let Ok(rd) = std::fs::read_dir(state_dir().join("sessions")) {
+        let sessions = state_dir().join("sessions");
+        let real_dir = std::fs::symlink_metadata(&sessions).is_ok_and(|m| m.is_dir());
+        if let Some(rd) = real_dir.then(|| std::fs::read_dir(&sessions).ok()).flatten() {
             for e in rd.flatten() {
                 let (Ok(t), name) = (e.file_type(), e.file_name().to_string_lossy().into_owned()) else { continue };
                 let stem = name.strip_suffix(".seen").unwrap_or(&name);
-                let marker = !stem.is_empty() && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && (t.is_file() || (t.is_dir() && stem != name));
+                let marker = !stem.is_empty() && stem.len() <= 80 && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && (t.is_file() || (t.is_dir() && stem != name));
                 let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 14 * 86_400);
                 if marker && old { let _ = if t.is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) }; }
             }

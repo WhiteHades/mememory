@@ -740,8 +740,11 @@ impl Store {
         let budget: usize = setting("MEM_INDEX_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(500);
         let line = |_: &str, name: &str, title: String| format!("* [{name}]({name}.md): {}", clip(&title, 100));
         let items = index.into_iter().map(|(_, _, k, name, title)| (k, name, title));
-        let mut lines = if budget == 0 { items.map(|(k, n, t)| line(&k, &n, t)).collect() } else { fit(items, budget.saturating_mul(4).saturating_sub(FOOTER.len() + 1), line) };
-        if budget == 0 || FOOTER.len() < budget.saturating_mul(4) { lines.push(FOOTER.into()) }
+        // The footer is kept only when it fits; otherwise the whole budget goes to memories.
+        let max = budget.saturating_mul(4);
+        let footer = budget == 0 || FOOTER.len() < max;
+        let mut lines = if budget == 0 { items.map(|(k, n, t)| line(&k, &n, t)).collect() } else { fit(items, if footer { max - FOOTER.len() - 1 } else { max }, line) };
+        if footer { lines.push(FOOTER.into()) }
         write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();

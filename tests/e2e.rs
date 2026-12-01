@@ -130,14 +130,23 @@ fn shared_folders() {
     assert!(std::fs::read_to_string(claude.join("settings.json")).unwrap().contains("SessionStart"), "session start heals itself the hooks");
     let bin = format!("{}/.local/bin", std::env::var("HOME").unwrap());
     std::fs::write(claude.join("settings.json"), r#"{"model": "x", "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "membership hook"}]}]}}"#).unwrap();
-    std::fs::write(claude.join(".claude.json"), "{\"numStartups\": 3}").unwrap();
+    std::fs::write(claude.join(".claude.json"), format!("{{\"numStartups\": 3, \"mcpServers\": {{\"mem\": {{\"command\": \"{bin}/mem\", \"args\": [\"--everywhere\", \"serve\"]}}}}}}")).unwrap();
     std::fs::write(dir.join("codex.toml"), format!("notify = [\"{bin}/mem\", \"codex-notify\"]\n\n[mcp_servers.mem]\ncommand = \"{bin}/mem\"\nargs = [\"serve\"]\nenabled = false\n")).unwrap();
     std::fs::write(dir.join("opencode.json"), r#"{"mcp": {"mem": {"type": "remote", "url": "https://example.com/mcp"}}}"#).unwrap();
+    // Old session markers go; another folder in the same place, however old, stays.
+    let sessions = dir.join("sessions");
+    for d in ["archived-work", "olds.seen"] { std::fs::create_dir_all(sessions.join(d)).unwrap(); }
+    std::fs::write(sessions.join("archived-work/note"), "keep").unwrap();
+    std::fs::write(sessions.join("olds"), "1").unwrap();
+    let month_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+    for p in ["archived-work", "olds.seen", "olds"] { std::fs::File::open(sessions.join(p)).unwrap().set_modified(month_ago).unwrap(); }
     let fixed = run(&["doctor", "--fix"], None);
     assert!(fixed.contains("fixed  claude hooks") && fixed.contains("fixed  claude mcp") && fixed.contains("fixed  codex"), "doctor repairs: {fixed}");
     let settings = std::fs::read_to_string(claude.join("settings.json")).unwrap();
     assert!(settings.contains("UserPromptSubmit") && settings.contains("membership hook") && settings.contains("\"model\": \"x\""), "hooks added, others kept: {settings}");
-    assert!(std::fs::read_to_string(claude.join(".claude.json")).unwrap().contains("numStartups"), "other keys kept");
+    let cj = std::fs::read_to_string(claude.join(".claude.json")).unwrap();
+    assert!(cj.contains("numStartups") && cj.contains(&format!("{bin}/mememory")) && cj.contains("--everywhere"), "other keys kept, own server moved with its options: {cj}");
+    assert!(sessions.join("archived-work/note").exists() && !sessions.join("olds.seen").exists() && !sessions.join("olds").exists(), "only old markers removed");
     let codex = std::fs::read_to_string(dir.join("codex.toml")).unwrap();
     assert!(codex.contains(&format!("\"{bin}/mememory\", \"codex-notify\"")) && codex.contains(&format!("command = \"{bin}/mememory\"")) && codex.contains("enabled = false"), "codex command moved, options kept: {codex}");
     assert!(fixed.contains("another mem server") && std::fs::read_to_string(dir.join("opencode.json")).unwrap().contains("remote"), "a remote server is left alone: {fixed}");

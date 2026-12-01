@@ -424,6 +424,8 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     // once never both show it.
     if mememory::flag("MEM_RECALL") {
         let seen = session_file(session).with_extension("seen");
+        // Before 0.2 the marker was a file; a session that started then gets a folder now.
+        if seen.is_file() { let _ = std::fs::remove_file(&seen); }
         let _ = std::fs::create_dir_all(&seen);
         store.scopes = Some(scopes);
         let gap = mememory::setting("MEM_RECALL_GAP").and_then(|v| v.parse().ok()).unwrap_or(RECALL_GAP);
@@ -511,10 +513,13 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
         let good = canon(&link).is_some() && canon(&link) == canon(&target);
         // Only a link or nothing may be replaced; a real file there belongs to someone else.
         let free = link.is_symlink() || !link.exists();
-        let fixed = !good && fix && free && target.exists() && {
-            let _ = std::fs::remove_file(&link);
-            link.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::os::unix::fs::symlink(&target, &link).is_ok()
-        };
+        // A link is swapped by renaming a new one over it; a missing one is created, which fails rather than
+        // replace a file another installer wrote in the meantime.
+        let fixed = !good && fix && free && target.exists() && link.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && if link.is_symlink() {
+            let tmp = link.with_file_name(format!(".mememory-{}", std::process::id()));
+            let _ = std::fs::remove_file(&tmp);
+            std::os::unix::fs::symlink(&target, &tmp).is_ok() && std::fs::rename(&tmp, &link).is_ok()
+        } else { std::os::unix::fs::symlink(&target, &link).is_ok() };
         say(good, fixed, "command", if free { link.display().to_string() } else { format!("{} is another file; left as is", link.display()) });
         // The command was called mem before 0.2; drop that link once nothing it points to exists.
         let old = home().join(".local/bin/mem");
@@ -564,7 +569,7 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
         match edit_json(&cj, fix, |v| {
             let m = &v["mcpServers"]["mem"];
             if !m.is_null() {
-                let mine = m["command"].as_str().is_some_and(ours) && m["args"] == json!(["serve"]);
+                let mine = m["command"].as_str().is_some_and(ours) && m["args"].as_array().and_then(|a| a.last()).is_some_and(|a| a == "serve");
                 other.set(!mine);
                 if !mine || m["command"] == bin.as_str() { return false }
                 v["mcpServers"]["mem"]["command"] = json!(bin);
@@ -646,6 +651,17 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
         if let Ok(mut store) = Store::open() {
             for line in sync_all(&mut store, "doctor") { say(!line.contains("failed"), false, "memory folder", line) }
         }
+        // Old session markers: only names `session_file` makes, a file per session and a `.seen` folder;
+        // anything else in the folder is left alone, and links are never followed.
+        if let Ok(rd) = std::fs::read_dir(state_dir().join("sessions")) {
+            for e in rd.flatten() {
+                let (Ok(t), name) = (e.file_type(), e.file_name().to_string_lossy().into_owned()) else { continue };
+                let stem = name.strip_suffix(".seen").unwrap_or(&name);
+                let marker = !stem.is_empty() && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && (t.is_file() || (t.is_dir() && stem != name));
+                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 14 * 86_400);
+                if marker && old { let _ = if t.is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) }; }
+            }
+        }
     }
     // Meaning search: the model and the vector cache. MEM_NO_VECTORS turns meaning search off entirely.
     if !quick && !mememory::flag("MEM_NO_VECTORS") {
@@ -656,12 +672,6 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
             match Store::open().and_then(|mut s| s.sync_vectors(true)) {
                 Ok(n) => say(true, n > 0, "vectors", format!("{n} embedded now")),
                 Err(e) => say(false, false, "vectors", format!("{e:#}")),
-            }
-        }
-        // Old session markers.
-        if let Ok(rd) = std::fs::read_dir(state_dir().join("sessions")) {
-            for e in rd.flatten() {
-                if e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 14 * 86_400) { let p = e.path(); let _ = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }; }
             }
         }
     }

@@ -433,8 +433,14 @@ impl Store {
             }
         }
         cut(&mut best);
-        let mut stmt = self.conn.prepare_cached("SELECT id, name, kind, title, tags, valid_to FROM memories WHERE id = ?1")?;
-        best.into_iter().map(|(s, id)| Ok((stmt.query_row([id], |r| Ok(Hit { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, valid_to: r.get(5)? }))?, s))).collect()
+        // The scan's read has ended, so each winner is checked again: one retired or moved out of scope since is dropped.
+        let mut stmt = self.conn.prepare_cached("SELECT id, name, kind, title, tags, valid_to FROM memories WHERE id = ?1 AND valid_to IS NULL")?;
+        let mut hits = Vec::new();
+        for (s, id) in best {
+            let Some(h) = stmt.query_row([id], |r| Ok(Hit { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, valid_to: r.get(5)? })).optional()? else { continue };
+            if self.scopes.as_deref().is_none_or(|sc| in_scope(&h.tags, sc)) { hits.push((h, s)) }
+        }
+        Ok(hits)
     }
 
     /// Names (or titles) of memories retired after event `seq`.
@@ -470,13 +476,17 @@ impl Store {
         let rows: Vec<(i64, String, i64)> = self.conn.prepare_cached(
             "SELECT id, title, seq FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors)")?
             .query_map([done], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-        let texts = rows.iter().map(|(id, title, seq)| Ok(format!("{title}\n{}", memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or(""))))
-            .collect::<Result<Vec<String>>>()?;
-        let vecs = if rows.is_empty() { Vec::new() } else { self.embedder().context("the meaning search model is not installed; run mememory doctor --fix")?.documents(&texts)? };
-        let tx = self.conn.transaction()?;
-        for ((id, _, _), v) in rows.iter().zip(vecs) { tx.execute("INSERT OR REPLACE INTO vectors(id, v) VALUES (?1, ?2)", params![id, semantic::to_blob(&v)])?; }
-        tx.execute("INSERT OR REPLACE INTO vector_state(k, v) VALUES ('seq', ?1)", [head])?;
-        tx.commit()?;
+        // Batches of 256 keep a cold cache from holding every text and vector at once.
+        for batch in rows.chunks(256) {
+            let texts = batch.iter().map(|(id, title, seq)| Ok(format!("{title}\n{}", memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or(""))))
+                .collect::<Result<Vec<String>>>()?;
+            let vecs = self.embedder().context("the meaning search model is not installed; run mememory doctor --fix")?.documents(&texts)?;
+            let tx = self.conn.transaction()?;
+            for ((id, _, _), v) in batch.iter().zip(vecs) { tx.execute("INSERT OR REPLACE INTO vectors(id, v) VALUES (?1, ?2)", params![id, semantic::to_blob(&v)])?; }
+            tx.commit()?;
+        }
+        // The checkpoint only moves forward, so a slow sync that ends late cannot undo a newer one.
+        self.conn.execute("INSERT INTO vector_state(k, v) VALUES ('seq', ?1) ON CONFLICT(k) DO UPDATE SET v = max(v, excluded.v)", [head])?;
         Ok(rows.len())
     }
 
@@ -731,7 +741,7 @@ impl Store {
         let line = |_: &str, name: &str, title: String| format!("* [{name}]({name}.md): {}", clip(&title, 100));
         let items = index.into_iter().map(|(_, _, k, name, title)| (k, name, title));
         let mut lines = if budget == 0 { items.map(|(k, n, t)| line(&k, &n, t)).collect() } else { fit(items, budget.saturating_mul(4).saturating_sub(FOOTER.len() + 1), line) };
-        lines.push(FOOTER.into());
+        if budget == 0 || FOOTER.len() < budget.saturating_mul(4) { lines.push(FOOTER.into()) }
         write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();

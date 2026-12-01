@@ -57,12 +57,12 @@ Agents get memory without being asked:
 2. **One source of truth.** Every write is an event in an append only log. Each event carries an HMAC SHA256 signature over a hash chain of all earlier events, and triggers refuse edits and deletes. Memories, links and search indexes are derived from the log, and `mememory verify` rebuilds and compares them.
 3. **Tamper and rollback evident.** The newest chain head is also kept beside the key, so an older copy of the database put in its place is detected.
 4. **Time aware.** A new version closes the old one at its start date, so `--as-of` answers what was true then.
-5. **Fast and small.** About 0.1 ms to add and under 1 ms to search through the MCP server, about 460 bytes per memory, and fact search stays fast with a million logged events.
+5. **Fast and small.** About 0.1 ms to add and under 1 ms to search through the MCP server, about 460 bytes per memory. Memory use stays flat as the store grows: with a million memories the brief holds 16 MB and the prompt hook 4 MB.
 6. **Safe by default.** Text that looks like a credential is refused, memory shown to an agent is marked as data, files are private to your user, and nothing listens on the network.
 
 ## Settings
 
-Each setting is an environment variable, or the same key in lower case in `~/.config/mememory/config.toml`, for example `path_tags = "work=/src/work"`.
+Each setting is an environment variable, or the same key in lower case in `~/.config/mememory/config.toml`, for example `path_tags = "work=/src/work"`. On and off settings take `true` or `false`.
 
 | Setting | Default |
 | --- | --- |

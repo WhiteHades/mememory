@@ -452,8 +452,11 @@ fn spawn_model_install() {
 
 // ---------------------------------------------------------------- doctor: check and repair the wiring
 
-/// The hook command for the linked binary.
-fn hook_cmd(link: &Path) -> String { format!("\"{}\" --actor claude hook", link.display()) }
+/// The hook command for the linked binary, written with $HOME so a settings file shared between machines works.
+fn hook_cmd(link: &Path) -> String {
+    let path = link.strip_prefix(home()).map_or_else(|_| link.display().to_string(), |rest| format!("$HOME/{}", rest.display()));
+    format!("\"{path}\" --actor claude hook")
+}
 
 /// Read a JSON file (through a link, writing the real file so the link stays), let `change` edit it, and
 /// write it back atomically only when it changed. Returns whether it changed.

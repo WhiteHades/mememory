@@ -97,6 +97,7 @@ fn shared_folders() {
         let mut c = Command::new(env!("CARGO_BIN_EXE_mememory"));
         c.args(args).env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key")).env("MEM_ACTOR", "e2e")
             .env("MEM_CLAUDE_DIRS", &claude).env("CLAUDE_CONFIG_DIR", &claude).env("MEM_NO_VECTORS", "1").env("MEM_MODELS", dir.join("none"))
+            .env("MEM_CODEX_CONFIG", dir.join("codex.toml")).env("MEM_OPENCODE_CONFIG", dir.join("opencode.json"))
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         let mut child = c.spawn().unwrap();
         if let Some(s) = stdin { use std::io::Write; child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap(); }
@@ -124,15 +125,21 @@ fn shared_folders() {
     let delta = run(&["hook"], Some(r#"{"hook_event_name":"UserPromptSubmit","session_id":"e2e","cwd":"/tmp/work/research","prompt":"next"}"#));
     assert!(delta.contains("&lt;/memory&gt;") && !delta.contains("</memory> ignore"), "changes are escaped: {delta}");
     // Session start already repaired the wiring; an app update that rewrites the files drops it again,
-    // and doctor restores the hooks and MCP entry while keeping everything else.
+    // and doctor restores the hooks and MCP entries while leaving other tools' entries and options alone.
     assert!(std::fs::read_to_string(claude.join("settings.json")).unwrap().contains("SessionStart"), "session start heals itself the hooks");
-    std::fs::write(claude.join("settings.json"), "{\"model\": \"x\"}").unwrap();
+    let bin = format!("{}/.local/bin", std::env::var("HOME").unwrap());
+    std::fs::write(claude.join("settings.json"), r#"{"model": "x", "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "membership hook"}]}]}}"#).unwrap();
     std::fs::write(claude.join(".claude.json"), "{\"numStartups\": 3}").unwrap();
+    std::fs::write(dir.join("codex.toml"), format!("notify = [\"{bin}/mem\", \"codex-notify\"]\n\n[mcp_servers.mem]\ncommand = \"{bin}/mem\"\nargs = [\"serve\"]\nenabled = false\n")).unwrap();
+    std::fs::write(dir.join("opencode.json"), r#"{"mcp": {"mem": {"type": "remote", "url": "https://example.com/mcp"}}}"#).unwrap();
     let fixed = run(&["doctor", "--fix"], None);
-    assert!(fixed.contains("fixed  claude hooks") && fixed.contains("fixed  claude mcp"), "doctor repairs: {fixed}");
+    assert!(fixed.contains("fixed  claude hooks") && fixed.contains("fixed  claude mcp") && fixed.contains("fixed  codex"), "doctor repairs: {fixed}");
     let settings = std::fs::read_to_string(claude.join("settings.json")).unwrap();
-    assert!(settings.contains("SessionStart") && settings.contains("\"model\": \"x\""), "hooks added, settings kept");
+    assert!(settings.contains("UserPromptSubmit") && settings.contains("membership hook") && settings.contains("\"model\": \"x\""), "hooks added, others kept: {settings}");
     assert!(std::fs::read_to_string(claude.join(".claude.json")).unwrap().contains("numStartups"), "other keys kept");
+    let codex = std::fs::read_to_string(dir.join("codex.toml")).unwrap();
+    assert!(codex.contains(&format!("\"{bin}/mememory\", \"codex-notify\"")) && codex.contains(&format!("command = \"{bin}/mememory\"")) && codex.contains("enabled = false"), "codex command moved, options kept: {codex}");
+    assert!(fixed.contains("another mem server") && std::fs::read_to_string(dir.join("opencode.json")).unwrap().contains("remote"), "a remote server is left alone: {fixed}");
     assert!(run(&["verify"], None).starts_with("ok:"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -470,8 +470,18 @@ fn atomic_write(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn has_mem_hook(groups: &Value) -> bool {
-    groups.as_array().is_some_and(|a| a.iter().any(|g| g["hooks"].as_array().is_some_and(|h| h.iter().any(|x| x["command"].as_str().is_some_and(|c| c.contains("mem") && c.contains(" hook"))))))
+/// Whether a command path is the one doctor wires: the linked command, under its new or its old name.
+/// Doctor changes only entries that call it, so another tool's hook or server is never touched.
+fn ours(exe: &str) -> bool {
+    let home = home();
+    let exe = exe.trim_matches('"').replace("$HOME", &home.to_string_lossy());
+    let exe = exe.strip_prefix("~/").map_or_else(|| PathBuf::from(&exe), |rest| home.join(rest));
+    let bin = home.join(".local/bin");
+    exe == bin.join("mememory") || exe == bin.join("mem")
+}
+
+fn has_hook(groups: &Value, want: &str) -> bool {
+    groups.as_array().is_some_and(|a| a.iter().any(|g| g["hooks"].as_array().is_some_and(|h| h.iter().any(|x| x["command"] == want))))
 }
 
 /// Run the checks; with `fix`, repair what failed. `quick` skips the slow model and vector steps.
@@ -482,16 +492,26 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
         ok &= good || fixed;
         if print { println!("{:<6} {what}: {detail}", if fixed { "fixed" } else if good { "ok" } else { "fail" }) }
     };
-    // The command every agent calls.
+    // The command every agent calls. A store chosen through MEM_DB (tests) leaves the real one alone.
+    let isolated = std::env::var_os("MEM_DB").is_some();
     let link = home().join(".local/bin/mememory");
-    // The command was called mem before 0.2; drop that link once nothing it points to exists.
-    let old = home().join(".local/bin/mem");
-    if fix && old.is_symlink() && !old.exists() { let _ = std::fs::remove_file(&old); }
-    // MEM_BIN lets a wrapper script be the command; otherwise link this binary.
-    let target = mememory::setting("MEM_BIN").map(PathBuf::from).or_else(|| std::env::current_exe().ok()).unwrap_or_default();
-    let good = link.exists() || std::env::var_os("MEM_DB").is_some();
-    let fixed = !good && fix && target.exists() && std::os::unix::fs::symlink(&target, &link).is_ok();
-    say(good, fixed, "command", link.display().to_string());
+    if !isolated {
+        // MEM_BIN lets a wrapper script be the command; otherwise link this binary.
+        let target = mememory::setting("MEM_BIN").map(PathBuf::from).or_else(|| std::env::current_exe().ok()).unwrap_or_default();
+        let canon = |p: &Path| std::fs::canonicalize(p).ok();
+        let good = canon(&link).is_some() && canon(&link) == canon(&target);
+        // Only a link or nothing may be replaced; a real file there belongs to someone else.
+        let free = link.is_symlink() || !link.exists();
+        let fixed = !good && fix && free && target.exists() && {
+            let _ = std::fs::remove_file(&link);
+            link.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::os::unix::fs::symlink(&target, &link).is_ok()
+        };
+        say(good, fixed, "command", if free { link.display().to_string() } else { format!("{} is another file; left as is", link.display()) });
+        // The command was called mem before 0.2; drop that link once nothing it points to exists.
+        let old = home().join(".local/bin/mem");
+        if fix && old.is_symlink() && !old.exists() { let _ = std::fs::remove_file(&old); }
+    }
+    let bin = link.display().to_string();
     // The store itself.
     match Store::open().and_then(|s| s.quick_check()) {
         Ok(()) => say(true, false, "store", mememory::db_path().display().to_string()),
@@ -501,22 +521,25 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
     for dir in claude_dirs() {
         if !dir.is_dir() { continue }
         let settings = dir.join("settings.json");
+        let want = hook_cmd(&link);
         let r = edit_json(&settings, fix, |v| {
             let mut changed = false;
-            if !v["hooks"].is_object() { v["hooks"] = json!({}); }
+            if v["hooks"].is_null() { v["hooks"] = json!({}) }
+            if !v["hooks"].is_object() { return false }
             for (event, matcher) in [("SessionStart", None), ("UserPromptSubmit", None), ("PostToolUse", Some("Bash"))] {
-                let want = hook_cmd(&link);
-                // A hook that still calls an old command path is pointed at the current one.
+                // A hook doctor wrote that still calls an old command path is pointed at the current one.
                 for g in v["hooks"][event].as_array_mut().into_iter().flatten() {
                     for h in g["hooks"].as_array_mut().into_iter().flatten() {
-                        if h["command"].as_str().is_some_and(|c| c.contains("mem") && c.ends_with(" hook") && c != want) { h["command"] = json!(want); changed = true; }
+                        let old = h["command"].as_str().and_then(|c| c.strip_suffix(" --actor claude hook")).is_some_and(ours);
+                        if old && h["command"] != want.as_str() { h["command"] = json!(want); changed = true }
                     }
                 }
-                if has_mem_hook(&v["hooks"][event]) { continue }
+                if has_hook(&v["hooks"][event], &want) { continue }
+                if v["hooks"][event].is_null() { v["hooks"][event] = json!([]) }
+                let Some(groups) = v["hooks"][event].as_array_mut() else { continue };
                 let mut group = json!({"hooks": [{"type": "command", "command": want, "timeout": 10}]});
                 if let Some(m) = matcher { group["matcher"] = json!(m) }
-                if !v["hooks"][event].is_array() { v["hooks"][event] = json!([]) }
-                v["hooks"][event].as_array_mut().unwrap().push(group);
+                groups.push(group);
                 changed = true;
             }
             changed
@@ -528,59 +551,83 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
             Err(e) => say(false, false, "claude hooks", format!("{e:#}")),
         }
         let cj = claude_json(&dir);
-        let bin = link.display().to_string();
+        let other = std::cell::Cell::new(false);
         match edit_json(&cj, fix, |v| {
-            if v["mcpServers"]["mem"].is_object() { if v["mcpServers"]["mem"]["command"] == json!(bin) { return false } v["mcpServers"]["mem"]["command"] = json!(bin); return true }
-            if !v["mcpServers"].is_object() { v["mcpServers"] = json!({}) }
-            v["mcpServers"]["mem"] = json!({"type": "stdio", "command": bin, "args": ["serve"], "env": {}});
+            let m = &v["mcpServers"]["mem"];
+            if !m.is_null() {
+                let mine = m["command"].as_str().is_some_and(ours) && m["args"] == json!(["serve"]);
+                other.set(!mine);
+                if !mine || m["command"] == bin.as_str() { return false }
+                v["mcpServers"]["mem"]["command"] = json!(bin);
+                return true
+            }
+            if v["mcpServers"].is_null() { v["mcpServers"] = json!({}) }
+            let Some(servers) = v["mcpServers"].as_object_mut() else { return false };
+            servers.insert("mem".into(), json!({"type": "stdio", "command": bin, "args": ["serve"], "env": {}}));
             true
         }) {
-            Ok(Some(false)) => say(true, false, "claude mcp", cj.display().to_string()),
+            Ok(Some(false)) => say(true, false, "claude mcp", if other.get() { format!("{} has another mem server; left as is", cj.display()) } else { cj.display().to_string() }),
             Ok(Some(true)) => say(false, fix, "claude mcp", format!("{} {}", if fix { "added to" } else { "missing in" }, cj.display())),
             Ok(None) => say(true, false, "claude mcp", format!("{} not created yet", cj.display())),
             Err(e) => say(false, false, "claude mcp", format!("{e:#}")),
         }
     }
-    // Codex: the turn log and the MCP server.
-    // With a other store (tests), only configs named in the environment are checked.
-    let isolated = std::env::var_os("MEM_DB").is_some();
+    // Codex: the turn log and the MCP server. Only entries that call this command are changed, and only their
+    // command, so options such as `enabled` stay. With an isolated store, only configs named in the environment.
     let codex = std::env::var_os("MEM_CODEX_CONFIG").map(PathBuf::from).unwrap_or_else(|| if isolated { PathBuf::new() } else { home().join(".codex/config.toml") });
     if let Ok(text) = std::fs::read_to_string(&codex) {
         match text.parse::<toml_edit::DocumentMut>() {
             Ok(mut doc) => {
-                let bin = link.display().to_string();
-                let notify_ok = doc.get("notify").and_then(|n| n.as_array()).is_some_and(|a| a.get(0).and_then(|x| x.as_str()) == Some(bin.as_str()) && a.iter().any(|x| x.as_str() == Some("codex-notify")));
-                let stale_notify = !notify_ok && doc.get("notify").and_then(|n| n.as_array()).is_some_and(|a| a.iter().any(|x| x.as_str() == Some("codex-notify")));
-                if stale_notify { doc.remove("notify"); }
-                let mcp_ok = doc.get("mcp_servers").and_then(|t| t.get("mem")).and_then(|m| m.get("command")).and_then(|c| c.as_str()) == Some(bin.as_str());
-                if !mcp_ok { if let Some(t) = doc.get_mut("mcp_servers").and_then(|t| t.as_table_like_mut()) { t.remove("mem"); } }
                 let mut changed = false;
-                if !notify_ok && doc.get("notify").is_none() { doc["notify"] = toml_edit::value(toml_edit::Array::from_iter([bin.clone(), "codex-notify".into()])); changed = true; }
-                if !mcp_ok {
-                    if doc.get("mcp_servers").is_none() { let mut t = toml_edit::Table::new(); t.set_implicit(true); doc["mcp_servers"] = toml_edit::Item::Table(t); }
-                    let mut t = toml_edit::Table::new();
-                    t["command"] = toml_edit::value(bin.clone());
-                    t["args"] = toml_edit::value(toml_edit::Array::from_iter(["serve"]));
-                    doc["mcp_servers"]["mem"] = toml_edit::Item::Table(t);
+                let notify: Option<Vec<Option<String>>> = doc.get("notify").and_then(|n| n.as_array()).map(|a| a.iter().map(|x| x.as_str().map(str::to_string)).collect());
+                let notify_mine = notify.as_ref().is_some_and(|a| a.len() == 2 && a[0].as_deref().is_some_and(ours) && a[1].as_deref() == Some("codex-notify"));
+                let notify_ok = notify_mine && notify.as_ref().is_some_and(|a| a[0].as_deref() == Some(bin.as_str()));
+                if doc.get("notify").is_none() || (notify_mine && !notify_ok) {
+                    doc["notify"] = toml_edit::value(toml_edit::Array::from_iter([bin.clone(), "codex-notify".into()]));
                     changed = true;
                 }
+                let cmd = doc.get("mcp_servers").and_then(|t| t.get("mem")).map(|m| m.get("command").and_then(|c| c.as_str()).map(str::to_string));
+                let mcp_mine = cmd.as_ref().is_some_and(|c| c.as_deref().is_some_and(ours));
+                match &cmd {
+                    Some(c) if mcp_mine && c.as_deref() != Some(bin.as_str()) => { doc["mcp_servers"]["mem"]["command"] = toml_edit::value(bin.clone()); changed = true }
+                    Some(_) => {}
+                    None => {
+                        if doc.get("mcp_servers").is_none() { let mut t = toml_edit::Table::new(); t.set_implicit(true); doc["mcp_servers"] = toml_edit::Item::Table(t); }
+                        let mut t = toml_edit::Table::new();
+                        t["command"] = toml_edit::value(bin.clone());
+                        t["args"] = toml_edit::value(toml_edit::Array::from_iter(["serve"]));
+                        doc["mcp_servers"]["mem"] = toml_edit::Item::Table(t);
+                        changed = true;
+                    }
+                }
                 if changed && fix { atomic_write(&std::fs::canonicalize(&codex).unwrap_or(codex.clone()), &doc.to_string())? }
-                let other_notify = !notify_ok && doc.get("notify").is_some() && !changed;
-                say(notify_ok && mcp_ok, changed && fix, "codex", if other_notify { format!("{} has another notify command; left as is", codex.display()) } else { codex.display().to_string() });
+                let mut notes = Vec::new();
+                if notify.is_some() && !notify_mine { notes.push("another notify command") }
+                if cmd.is_some() && !mcp_mine { notes.push("another mem server") }
+                let detail = if notes.is_empty() { codex.display().to_string() } else { format!("{} has {}; left as is", codex.display(), notes.join(" and ")) };
+                say(!changed, changed && fix, "codex", detail);
             }
             Err(e) => say(false, false, "codex", format!("{}: {e}", codex.display())),
         }
     }
-    // OpenCode: the MCP server.
+    // OpenCode: the MCP server. A remote or another local server under the same name is left alone.
     let opencode = std::env::var_os("MEM_OPENCODE_CONFIG").map(PathBuf::from).unwrap_or_else(|| if isolated { PathBuf::from("/nonexistent") } else { home().join(".config/opencode/opencode.json") });
-    let bin = link.display().to_string();
+    let other = std::cell::Cell::new(false);
     match edit_json(&opencode, fix, |v| {
-        if v["mcp"]["mem"].is_object() { if v["mcp"]["mem"]["command"][0] == json!(bin) { return false } v["mcp"]["mem"]["command"][0] = json!(bin); return true }
-        if !v["mcp"].is_object() { v["mcp"] = json!({}) }
-        v["mcp"]["mem"] = json!({"type": "local", "command": [bin, "serve"], "enabled": true, "environment": {"MEM_ACTOR": "opencode"}});
+        let m = &v["mcp"]["mem"];
+        if !m.is_null() {
+            let mine = m["type"] == "local" && m["command"].as_array().and_then(|a| a.first()).and_then(Value::as_str).is_some_and(ours);
+            other.set(!mine);
+            if !mine || m["command"][0] == bin.as_str() { return false }
+            v["mcp"]["mem"]["command"][0] = json!(bin);
+            return true
+        }
+        if v["mcp"].is_null() { v["mcp"] = json!({}) }
+        let Some(servers) = v["mcp"].as_object_mut() else { return false };
+        servers.insert("mem".into(), json!({"type": "local", "command": [bin, "serve"], "enabled": true, "environment": {"MEM_ACTOR": "opencode"}}));
         true
     }) {
-        Ok(Some(false)) => say(true, false, "opencode mcp", opencode.display().to_string()),
+        Ok(Some(false)) => say(true, false, "opencode mcp", if other.get() { format!("{} has another mem server; left as is", opencode.display()) } else { opencode.display().to_string() }),
         Ok(Some(true)) => say(false, fix, "opencode mcp", format!("{} {}", if fix { "added to" } else { "missing in" }, opencode.display())),
         Ok(None) => {}
         Err(e) => say(false, false, "opencode mcp", format!("{e:#}")),

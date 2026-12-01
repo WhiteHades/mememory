@@ -78,7 +78,8 @@ fn budget_holds() {
     std::fs::create_dir_all(&dir).unwrap();
     for i in 0..300 { ok(&dir, &["add", "--kind", "feedback", "--name", &format!("rule-{i}"), "--title", &format!("rule number {i} about deploys and reviews")]); }
     let brief = ok(&dir, &["brief", "--budget", "150"]);
-    assert!(brief.len() <= 150 * 4 + 400, "brief stays near its budget: {} bytes", brief.len());
+    assert!(brief.trim_end().len() <= 150 * 4, "brief stays within its budget: {} bytes", brief.len());
+    assert_eq!(ok(&dir, &["brief", "--budget", "3"]).trim_end(), "+300 more", "a tiny budget keeps only the count");
     assert!(brief.contains("more feedback"), "folded memories are named: {brief}");
     assert!(ok(&dir, &["brief", "--budget", "0"]).lines().count() == 300, "budget 0 prints everything");
     std::fs::remove_dir_all(&dir).unwrap();

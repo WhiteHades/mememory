@@ -349,10 +349,15 @@ impl Store {
         let Ok(q) = self.sync_vectors().and_then(|_| self.embedder().context("model unloaded")?.query(query)) else {
             return Ok(keyword.into_iter().take(limit).collect());
         };
-        let vectors: std::collections::HashMap<i64, Vec<f32>> = self.conn.prepare_cached("SELECT id, v FROM vectors")?
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, semantic::from_blob(&r.get::<_, Vec<u8>>(1)?))))?.collect::<rusqlite::Result<_>>()?;
-        let mut eligible: Vec<(Hit, f32)> = self.keyword_search("", kind, tag, None, false, usize::MAX >> 1)?.into_iter().filter(visible)
-            .filter_map(|h| { let s = semantic::cosine(&q, vectors.get(&h.id)?); Some((h, s)) }).collect();
+        let mut pool: std::collections::HashMap<i64, Hit> = self.keyword_search("", kind, tag, None, false, usize::MAX >> 1)?.into_iter().filter(visible).map(|h| (h.id, h)).collect();
+        let mut eligible: Vec<(Hit, f32)> = Vec::with_capacity(pool.len());
+        {
+            let mut stmt = self.conn.prepare_cached("SELECT id, v FROM vectors")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                if let Some(h) = pool.remove(&r.get(0)?) { eligible.push((h, semantic::cosine_bytes(&q, r.get_ref(1)?.as_blob()?))) }
+            }
+        }
         eligible.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut fused: std::collections::HashMap<i64, (f64, Hit)> = std::collections::HashMap::new();
         for (rank, h) in keyword.into_iter().enumerate() { fused.entry(h.id).or_insert((0.0, h)).0 += semantic::KEYWORD_WEIGHT / (61.0 + rank as f64) }
@@ -1023,8 +1028,8 @@ impl Store {
     pub fn recall_peak(&mut self, query: &str, limit: usize, gap: f32) -> Result<Vec<(Hit, f32)>> {
         let hits = self.recall(query, 10, f32::MIN)?;
         let Some(top) = hits.first().map(|h| h.1) else { return Ok(hits) };
-        let rest: Vec<f32> = hits.iter().skip(1).map(|h| h.1).collect();
-        if rest.is_empty() || top - rest.iter().sum::<f32>() / (rest.len() as f32) < gap { return Ok(Vec::new()) }
+        let rest = &hits[1..];
+        if rest.is_empty() || top - rest.iter().map(|h| h.1).sum::<f32>() / (rest.len() as f32) < gap { return Ok(Vec::new()) }
         Ok(hits.into_iter().filter(|h| h.1 >= top - 0.03).take(limit).collect())
     }
 }

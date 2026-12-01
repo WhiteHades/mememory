@@ -1,8 +1,8 @@
-// End-to-end check for the mem binary in an isolated database.
+// End to end check for the mememory binary in an isolated database.
 use std::process::Command;
 
 fn mem(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
-    let bin = env!("CARGO_BIN_EXE_mem").to_string();
+    let bin = env!("CARGO_BIN_EXE_mememory").to_string();
     let out = Command::new(bin)
         .args(args)
         .env("MEM_DB", dir.join("m.db"))
@@ -44,7 +44,7 @@ fn end_to_end() {
 
     ok(&dir, &["tag", "status-update", "team"]);
     // Concurrent writers queue on the write lock: one current version survives and the log verifies.
-    let kids: Vec<_> = (0..4).map(|i| Command::new(env!("CARGO_BIN_EXE_mem")).args(["update", "status-update", "--body", &format!("v{i}")])
+    let kids: Vec<_> = (0..4).map(|i| Command::new(env!("CARGO_BIN_EXE_mememory")).args(["update", "status-update", "--body", &format!("v{i}")])
         .env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key")).stdout(std::process::Stdio::null()).spawn().unwrap()).collect();
     for mut k in kids { assert!(k.wait().unwrap().success(), "every concurrent update succeeds"); }
     assert!(ok(&dir, &["search", "--kind", "feedback"]).lines().count() == 1, "one current version");
@@ -68,10 +68,24 @@ fn end_to_end() {
 
     std::fs::remove_dir_all(&dir).unwrap();
     shared_folders();
+    budget_holds();
     println!("mem e2e ok");
 }
 
-// Scoped two-way sync of agent memory folders, the session hooks, and doctor's repairs.
+// The brief keeps its size however many memories there are, and still names every memory it folds away.
+fn budget_holds() {
+    let dir = std::env::temp_dir().join(format!("mem-e2e-budget-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..300 { ok(&dir, &["add", "--kind", "feedback", "--name", &format!("rule-{i}"), "--title", &format!("rule number {i} about deploys and reviews")]); }
+    let brief = ok(&dir, &["brief", "--budget", "150"]);
+    assert!(brief.trim_end().len() <= 150 * 4, "brief stays within its budget: {} bytes", brief.len());
+    assert_eq!(ok(&dir, &["brief", "--budget", "3"]).trim_end(), "+300 more", "a tiny budget keeps only the count");
+    assert!(brief.contains("more feedback"), "folded memories are named: {brief}");
+    assert!(ok(&dir, &["brief", "--budget", "0"]).lines().count() == 300, "budget 0 prints everything");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// Scoped two way sync of agent memory folders, the session hooks, and doctor's repairs.
 fn shared_folders() {
     let dir = std::env::temp_dir().join(format!("mem-e2e-sync-{}", std::process::id()));
     let claude = dir.join("claude");
@@ -81,9 +95,10 @@ fn shared_folders() {
     std::fs::write(claude.join("settings.json"), "{\"model\": \"x\"}").unwrap();
     std::fs::write(claude.join(".claude.json"), "{\"numStartups\": 3}").unwrap();
     let run = |args: &[&str], stdin: Option<&str>| -> String {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_mem"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_mememory"));
         c.args(args).env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key")).env("MEM_ACTOR", "e2e")
             .env("MEM_CLAUDE_DIRS", &claude).env("CLAUDE_CONFIG_DIR", &claude).env("MEM_NO_VECTORS", "1").env("MEM_MODELS", dir.join("none"))
+            .env("MEM_CODEX_CONFIG", dir.join("codex.toml")).env("MEM_OPENCODE_CONFIG", dir.join("opencode.json"))
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         let mut child = c.spawn().unwrap();
         if let Some(s) = stdin { use std::io::Write; child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap(); }
@@ -98,7 +113,7 @@ fn shared_folders() {
     assert!(index(&research).contains("global-rule") && index(&research).contains("lab-rule") && !index(&research).contains("own-note"), "research sees global and its own");
     assert!(index(&other).contains("own-note") && !index(&other).contains("lab-rule"), "other project keeps its own scope: {}", index(&other));
     assert!(run(&["show", "own-note"], None).contains("in-other"), "a file an agent wrote became a scoped memory");
-    // A hand edit in a folder becomes a new version; the store's own files are refreshed, not re-imported.
+    // A hand edit in a folder becomes a new version; the store's own files are refreshed, not imported again.
     let f = research.join("lab-rule.md");
     std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace("a research rule", "an edited research rule")).unwrap();
     run(&["sync"], None);
@@ -111,15 +126,30 @@ fn shared_folders() {
     let delta = run(&["hook"], Some(r#"{"hook_event_name":"UserPromptSubmit","session_id":"e2e","cwd":"/tmp/work/research","prompt":"next"}"#));
     assert!(delta.contains("&lt;/memory&gt;") && !delta.contains("</memory> ignore"), "changes are escaped: {delta}");
     // Session start already repaired the wiring; an app update that rewrites the files drops it again,
-    // and doctor restores the hooks and MCP entry while keeping everything else.
-    assert!(std::fs::read_to_string(claude.join("settings.json")).unwrap().contains("SessionStart"), "session start self-heals the hooks");
-    std::fs::write(claude.join("settings.json"), "{\"model\": \"x\"}").unwrap();
-    std::fs::write(claude.join(".claude.json"), "{\"numStartups\": 3}").unwrap();
+    // and doctor restores the hooks and MCP entries while leaving other tools' entries and options alone.
+    assert!(std::fs::read_to_string(claude.join("settings.json")).unwrap().contains("SessionStart"), "session start heals itself the hooks");
+    let bin = format!("{}/.local/bin", std::env::var("HOME").unwrap());
+    std::fs::write(claude.join("settings.json"), r#"{"model": "x", "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "membership hook"}]}]}}"#).unwrap();
+    std::fs::write(claude.join(".claude.json"), format!("{{\"numStartups\": 3, \"mcpServers\": {{\"mem\": {{\"command\": \"{bin}/mem\", \"args\": [\"--everywhere\", \"serve\"]}}}}}}")).unwrap();
+    std::fs::write(dir.join("codex.toml"), format!("notify = [\"{bin}/mem\", \"codex-notify\"]\n\n[mcp_servers.mem]\ncommand = \"{bin}/mem\"\nargs = [\"serve\"]\nenabled = false\n")).unwrap();
+    std::fs::write(dir.join("opencode.json"), r#"{"mcp": {"mem": {"type": "remote", "url": "https://example.com/mcp"}}}"#).unwrap();
+    // Old session markers go; another folder in the same place, however old, stays.
+    let sessions = dir.join("sessions");
+    for d in ["archived-work", "olds.seen"] { std::fs::create_dir_all(sessions.join(d)).unwrap(); }
+    std::fs::write(sessions.join("archived-work/note"), "keep").unwrap();
+    std::fs::write(sessions.join("olds"), "1").unwrap();
+    let month_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+    for p in ["archived-work", "olds.seen", "olds"] { std::fs::File::open(sessions.join(p)).unwrap().set_modified(month_ago).unwrap(); }
     let fixed = run(&["doctor", "--fix"], None);
-    assert!(fixed.contains("fixed  claude hooks") && fixed.contains("fixed  claude mcp"), "doctor repairs: {fixed}");
+    assert!(fixed.contains("fixed  claude hooks") && fixed.contains("fixed  claude mcp") && fixed.contains("fixed  codex"), "doctor repairs: {fixed}");
     let settings = std::fs::read_to_string(claude.join("settings.json")).unwrap();
-    assert!(settings.contains("SessionStart") && settings.contains("\"model\": \"x\""), "hooks added, settings kept");
-    assert!(std::fs::read_to_string(claude.join(".claude.json")).unwrap().contains("numStartups"), "other keys kept");
+    assert!(settings.contains("UserPromptSubmit") && settings.contains("membership hook") && settings.contains("\"model\": \"x\""), "hooks added, others kept: {settings}");
+    let cj = std::fs::read_to_string(claude.join(".claude.json")).unwrap();
+    assert!(cj.contains("numStartups") && cj.contains(&format!("{bin}/mememory")) && cj.contains("--everywhere"), "other keys kept, own server moved with its options: {cj}");
+    assert!(sessions.join("archived-work/note").exists() && !sessions.join("olds.seen").exists() && !sessions.join("olds").exists(), "only old markers removed");
+    let codex = std::fs::read_to_string(dir.join("codex.toml")).unwrap();
+    assert!(codex.contains(&format!("\"{bin}/mememory\", \"codex-notify\"")) && codex.contains(&format!("command = \"{bin}/mememory\"")) && codex.contains("enabled = false"), "codex command moved, options kept: {codex}");
+    assert!(fixed.contains("another mem server") && std::fs::read_to_string(dir.join("opencode.json")).unwrap().contains("remote"), "a remote server is left alone: {fixed}");
     assert!(run(&["verify"], None).starts_with("ok:"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

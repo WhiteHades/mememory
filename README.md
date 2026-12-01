@@ -11,7 +11,7 @@
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-server-ff8338?style=flat-square" alt="MCP server"></a>
 </p>
 
-<p align="center"><a href="assets/demo.png"><img src="assets/demo.png" alt="mem brief, a paraphrased search, a memory with its earlier version, and mem verify" width="900"></a></p>
+<p align="center"><a href="assets/demo.png"><img src="assets/demo.png" alt="A brief, a search by meaning, a memory with its earlier version, and a verified history" width="900"></a></p>
 
 ## Install
 
@@ -19,55 +19,71 @@ Requires Rust 1.89 or newer.
 
 ```sh
 cargo install --locked --git https://github.com/WhiteHades/mememory
-mem doctor --fix
+mememory doctor --fix
 ```
 
-`mem doctor --fix` links the command, creates the store and signing key, adds the hooks and MCP server to Claude Code, Codex and OpenCode, and downloads the 87 MB meaning model once. Everything runs offline after that.
+`mememory doctor --fix` links the command, creates the store and signing key, adds the hooks and MCP server to Claude Code, Codex and OpenCode, and downloads the 87 MB meaning model once. After that everything runs offline. Run it again after an update; it also repairs paths that changed.
 
 ## Use
 
 | Command | Action |
 | --- | --- |
-| `mem brief` | One line per current task, decision, rule and fact. Agents read this first. |
-| `mem search <words>` | Find memories by keywords and meaning, with typo tolerance. |
-| `mem search <words> --as-of 2026-11-15` | What was true on that date. |
-| `mem show <name>` | Body, source, valid dates, tags, links and earlier versions. |
-| `mem add --kind feedback --name <name> --title <line> --body <text>` | Store a memory. The same memory twice is a no-op. |
-| `mem update <name> --body <text>` | Store a new version. The old one stays in history. |
-| `mem retire <name> --reason <text>` | Mark a memory as no longer true. Nothing is deleted. |
-| `mem link <a> relates <b>` | Link two memories. |
-| `mem verify` | Check every signature, the hash chain and the derived tables. |
-| `mem serve` | Run the MCP server: `mem_brief`, `mem_search`, `mem_show`, `mem_add`, `mem_update`, `mem_retire`, `mem_link`, `mem_log`. |
-| `mem doctor` | Check the wiring. `--fix` repairs it. |
+| `mememory brief` | One line per current task, decision, rule and fact, within a token budget. Agents read this first. |
+| `mememory search <words>` | Find memories by keywords and meaning, with typo tolerance. |
+| `mememory search <words> --as-of 2026-11-15` | What was true on that date. |
+| `mememory recall <words>` | Memories close in meaning, with their scores. |
+| `mememory show <name>` | Body, source, valid dates, tags, links and earlier versions. |
+| `mememory add --kind feedback --name <name> --title <line> --body <text>` | Store a memory. The same memory twice does nothing. |
+| `mememory update <name> --body <text>` | Store a new version. The old one stays in history. |
+| `mememory retire <name> --reason <text>` | Mark a memory as no longer true. Nothing is deleted. |
+| `mememory link <a> relates <b>` | Link two memories. |
+| `mememory verify` | Check every signature, the hash chain and the derived tables. |
+| `mememory serve` | Run the MCP server: `mem_brief`, `mem_search`, `mem_show`, `mem_add`, `mem_update`, `mem_retire`, `mem_link`, `mem_log`. |
+| `mememory doctor` | Check the wiring. `--fix` repairs it. |
 
 Kinds are `user`, `feedback`, `project`, `reference`, `decision`, `audit`, `task` and `event`.
 Search and the brief cover the current folder's project and global memories; add `--everywhere` for all projects.
 
-Agents get memory without being asked. At session start the hook adds the brief to the context, and each prompt adds what changed since. Prompts and notable commands, such as pushes and pull request actions, are logged as `event` memories. Each Claude Code project folder gets a `MEMORY.md` kept in sync both ways, so an edit there becomes a new version.
+Agents get memory without being asked:
+
+1. At session start, a hook adds the open tasks, decisions and newest audit, and Claude Code reads the project's `MEMORY.md` index.
+2. On each prompt, the hook adds what changed since the last turn. With `recall = true` it also adds up to three memories that clearly match the prompt, each once per session.
+3. Prompts and notable commands, such as pushes and pull request actions, are logged as `event` memories.
+4. Each Claude Code project folder keeps a memory file per memory, synced both ways, so an edit there becomes a new version.
 
 ## Design
 
-- **One source of truth.** Every write is an event in an append-only log. Each event carries an HMAC-SHA256 signature over a hash chain of all earlier events, and triggers refuse edits and deletes. Memories, links and search indexes are derived from the log and rebuilt from it by `mem verify`.
-- **Tamper and rollback evident.** The newest chain head is also kept beside the key, so an older copy of the database swapped in is detected.
-- **Time aware.** A new version closes the old one at its start date, so `--as-of` answers what was true then.
-- **Fast and small.** About 0.1 ms to add and under 1 ms to search through the MCP server, about 460 bytes per memory, and fact search stays fast with a million logged events.
-- **Safe by default.** Text that looks like a credential is refused, files are private to your user, and nothing listens on the network.
+1. **Fixed context size.** The brief, the session start context and the `MEMORY.md` index each fit a token budget. Whatever does not fit is folded into one line per kind that names it, so every memory stays reachable while the context stays the same size at any number of memories. With 3,000 memories the index is 517 tokens instead of 68,800.
+2. **One source of truth.** Every write is an event in an append only log. Each event carries an HMAC SHA256 signature over a hash chain of all earlier events, and triggers refuse edits and deletes. Memories, links and search indexes are derived from the log, and `mememory verify` rebuilds and compares them.
+3. **Tamper and rollback evident.** The newest chain head is also kept beside the key, so an older copy of the database put in its place is detected.
+4. **Time aware.** A new version closes the old one at its start date, so `--as-of` answers what was true then.
+5. **Fast and small.** About 0.1 ms to add and under 1 ms to search through the MCP server, about 460 bytes per memory. Memory use stays flat as the store grows: with a million memories the brief holds 16 MB and the prompt hook 4 MB.
+6. **Safe by default.** Text that looks like a credential is refused, memory shown to an agent is marked as data, files are private to your user, and nothing listens on the network.
 
 ## Settings
 
-| Variable | Default |
+Each setting is an environment variable, or the same key in lower case in `~/.config/mememory/config.toml`, for example `path_tags = "work=/src/work"`. On and off settings take `true` or `false`.
+
+| Setting | Default |
 | --- | --- |
 | `MEM_DB` | `$XDG_STATE_HOME/mememory/memory.db` |
 | `MEM_KEY` | `$XDG_CONFIG_HOME/mememory/key` |
 | `MEM_MODELS` | `$XDG_DATA_HOME/mememory/models` |
-| `MEM_ACTOR` | `claude`; the name stored with each write |
+| `MEM_INDEX_TOKENS` | 500, the budget of each `MEMORY.md` index |
+| `MEM_START_TOKENS` | 250, the budget of the session start context |
+| `MEM_BRIEF_TOKENS` | 400, the budget of `brief`; 0 means no limit |
+| `MEM_RECALL` | off; `true` adds matching memories to prompts |
+| `MEM_RECALL_GAP` | 0.06, how far the best match must stand out |
 | `MEM_PATH_TAGS` | none; `tag=text,...` tags work in any path containing that text |
 | `MEM_CLAUDE_ACCOUNTS` | none; a folder whose subfolders are extra Claude Code config folders |
 | `MEM_BIN` | this binary; the command `doctor` links and wires |
-| `MEM_NO_VECTORS` | unset; set it to skip the meaning model and search by keywords only |
+| `MEM_ACTOR` | `claude`; the name stored with each write |
+| `MEM_NO_VECTORS` | unset; set it to search by keywords only |
 | `MEM_TOOLS` | all tools; `read` lists only the read tools in the MCP server |
 
 ## Help
 
-Run `mem doctor` to check setup or `mem doctor --fix` to repair it, and `mem verify` to check the store.
-See [credits](CREDITS.md), [security](SECURITY.md), or [report an issue](https://github.com/WhiteHades/mememory/issues).
+Run `mememory doctor` to check setup or `mememory doctor --fix` to repair it, and `mememory verify` to check the store.
+See [security](SECURITY.md) or [report an issue](https://github.com/WhiteHades/mememory/issues).
+
+mememory thanks [OptMem](https://github.com/VictorTaelin/OptMem) for the fixed reading budget, [Graphiti](https://github.com/getzep/graphiti) for facts with valid and invalid times, [A-MEM](https://github.com/agiresearch/A-mem) for linked notes, [Mem0](https://github.com/mem0ai/mem0) for memories that are only added, [agentmemory](https://github.com/rohitg00/agentmemory) for recall on each prompt, [SQLite](https://sqlite.org) and [rusqlite](https://github.com/rusqlite/rusqlite), [fastembed](https://github.com/Anush008/fastembed-rs) with [Snowflake Arctic Embed XS](https://huggingface.co/Snowflake/snowflake-arctic-embed-xs), [neo_frizbee](https://github.com/saghen/frizbee) as used by [fff](https://github.com/dmtrKovalenko/fff), and [zstd](https://github.com/gyscos/zstd-rs). Licensed under [MIT](LICENSE).

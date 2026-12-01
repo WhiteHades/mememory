@@ -424,7 +424,7 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     // once never both show it.
     if mememory::flag("MEM_RECALL") {
         let seen = session_file(session).with_extension("seen");
-        // Before 0.2 the marker was a file of shown ids, one per line; they move into the folder.
+        // An earlier build kept the marker as a file of shown ids, one per line; they move into the folder.
         if let Ok(old) = std::fs::read_to_string(&seen).map(|t| t.lines().map(str::to_string).collect::<Vec<_>>()).inspect(|_| { let _ = std::fs::remove_file(&seen); }) {
             let _ = std::fs::create_dir_all(&seen);
             for id in old.iter().filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_hexdigit())) { let _ = std::fs::write(seen.join(id), ""); }

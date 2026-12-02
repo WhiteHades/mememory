@@ -31,11 +31,12 @@ fn end_to_end() {
     ok(&dir, &["add", "--kind", "feedback", "--name", "status-update", "--title", "Status update as a dashboard", "--body", "compact and consistent", "--link", &format!("relates:{a}")]);
 
     let new = ok(&dir, &["update", "deploy-notes", "--body", "run migrations, then restart the api, then check the health page", "--valid-from", "2026-12-01"]);
+    assert!(ok(&dir, &["search", "health"]).contains(new.trim()));
+    assert!(ok(&dir, &["search", "dashbord"]).contains("status-update"), "typo search");
+    // Opened after both searches, so each open follows the search that offered it at any timing.
     let shown = ok(&dir, &["show", "deploy-notes"]);
     assert!(shown.contains(&format!("earlier: {a}")), "history kept: {shown}");
     assert!(shown.contains("relates from"), "incoming link kept: {shown}");
-    assert!(ok(&dir, &["search", "health"]).contains(new.trim()));
-    assert!(ok(&dir, &["search", "dashbord"]).contains("status-update"), "typo search");
     ok(&dir, &["show", "status-update"]);
     let stats = ok(&dir, &["stats"]);
     assert!(stats.contains("last 7 days: ") && stats.contains("search 2 (4 memories)") && stats.contains("search 4 of 4 opened"), "every search counted: {stats}");

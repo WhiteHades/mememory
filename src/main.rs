@@ -677,8 +677,9 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
     }
     // Meaning search: the model and the vector cache. MEM_NO_VECTORS turns meaning search off entirely.
     if !quick && !mememory::flag("MEM_NO_VECTORS") {
-        let installed = mememory::semantic::installed();
-        let got = !installed && fix && mememory::semantic::Embedder::load(true).is_ok_and(|e| e.is_some());
+        // The model counts as installed only when it loads, so a damaged file is replaced, not trusted.
+        let installed = mememory::semantic::Embedder::load(false).is_ok_and(|e| e.is_some());
+        let got = !installed && fix && mememory::semantic::install().is_ok() && mememory::semantic::Embedder::load(false).is_ok_and(|e| e.is_some());
         say(installed, got, "meaning model", mememory::semantic::cache_dir().display().to_string());
         if installed || got {
             match Store::open().and_then(|mut s| s.sync_vectors(true, usize::MAX)) {

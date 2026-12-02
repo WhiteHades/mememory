@@ -327,7 +327,7 @@ fn is_cjk(c: char) -> bool {
 
 /// Fetch the pinned files, check their hashes, convert them to the int8 model file, then drop the
 /// downloads and the model folder earlier versions kept.
-fn install() -> Result<()> {
+pub fn install() -> Result<()> {
     let dir = cache_dir();
     std::fs::create_dir_all(&dir)?;
     let tmp = dir.join(format!(".download-{}", std::process::id()));

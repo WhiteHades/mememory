@@ -87,8 +87,8 @@ pub struct Fact {
     pub seq: i64,
 }
 
-/// How many new memories a search embeds itself; more wait for doctor, which session start runs in the
-/// background. Prompt recall embeds none, so a large unembedded store never blocks a prompt.
+/// How many new memories a search or recall embeds itself; more wait for doctor, which session start runs in
+/// the background. The prompt hook embeds none, so a large unembedded store never blocks a prompt.
 const QUICK_EMBED: usize = 8;
 
 pub struct Store {
@@ -583,7 +583,13 @@ impl Store {
     /// Empty when the meaning model is not installed: recall never guesses from keywords.
     pub fn recall(&mut self, query: &str, limit: usize, min: f32) -> Result<Vec<(Hit, f32)>> {
         if query.trim().is_empty() || flag("MEM_NO_VECTORS") || self.embedder().is_none() { return Ok(Vec::new()) }
-        // Recall runs inside a prompt hook, so it uses the vectors already made and embeds nothing itself.
+        self.sync_vectors(false, QUICK_EMBED)?;
+        self.recall_made(query, limit, min)
+    }
+
+    /// Recall over the vectors already made, embedding nothing: what a prompt hook can afford.
+    fn recall_made(&mut self, query: &str, limit: usize, min: f32) -> Result<Vec<(Hit, f32)>> {
+        if query.trim().is_empty() || flag("MEM_NO_VECTORS") || self.embedder().is_none() { return Ok(Vec::new()) }
         let q = self.embedder().context("model unloaded")?.query(query)?;
         self.nearest(&q, None, None, limit, min)
     }
@@ -1114,7 +1120,7 @@ impl Store {
     /// Recall only when one memory clearly stands out: the best score must beat the mean of the next nine by
     /// `gap`, so fewer than ten memories never recall. Small talk scores flat, a real question peaks. Returns the best match and any within 0.03 of it.
     pub fn recall_peak(&mut self, query: &str, limit: usize, gap: f32) -> Result<Vec<(Hit, f32)>> {
-        let hits = self.recall(query, 10, f32::MIN)?;
+        let hits = self.recall_made(query, 10, f32::MIN)?;
         let Some(top) = hits.first().map(|h| h.1) else { return Ok(hits) };
         let rest = &hits[1..];
         if rest.len() < 9 || top - rest.iter().map(|h| h.1).sum::<f32>() / (rest.len() as f32) < gap { return Ok(Vec::new()) }

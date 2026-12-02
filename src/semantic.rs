@@ -3,7 +3,6 @@
 //! milliseconds. Vectors are a cache derived from current memories; without the model, search uses keywords.
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -16,7 +15,7 @@ const SOURCES: [(&str, &str); 2] = [
 ];
 /// The converted model: vocabulary, then int8 rows with one scale each.
 const FILE: &str = "arctic-embed-xs.i8";
-const MAGIC: &[u8; 8] = b"mememo1\n";
+const MAGIC: &[u8; 8] = b"mememo2\n";
 /// The model was trained with this prefix on queries and none on documents.
 const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
 /// Weight of the keyword ranking against the meaning ranking in the fusion.
@@ -37,15 +36,19 @@ pub fn cache_dir() -> PathBuf {
     crate::setting("MEM_MODELS").map(PathBuf::from).unwrap_or_else(|| crate::xdg("XDG_DATA_HOME", ".local/share").join("mememory/models"))
 }
 
-/// True when the converted model is on disk, so loading needs no network.
-pub fn installed() -> bool { cache_dir().join(FILE).is_file() }
+/// True when the converted model, in this version's format, is on disk, so loading needs no network.
+pub fn installed() -> bool {
+    let mut m = [0u8; 8];
+    File::open(cache_dir().join(FILE)).and_then(|f| f.read_exact_at(&mut m, 0)).is_ok() && &m == MAGIC
+}
 
 /// A linear layer: `rows` outputs over `cols` inputs, int8 weights at `off` in the shared buffer.
 struct Linear { off: usize, cols: usize, scale: Vec<f32>, bias: Vec<f32> }
 
 struct Layer { q: Linear, k: Linear, v: Linear, out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
 
-pub struct Embedder { vocab: HashMap<String, u32>, file: File, words: u64, buf: Vec<u8>, pos: Linear, kind: Vec<f32>, ln: [Vec<f32>; 2], layers: Vec<Layer> }
+/// `voc` holds the vocabulary sorted by bytes: `count + 1` offsets, `count` ids, then the text, searched in place.
+pub struct Embedder { voc: Vec<u8>, count: usize, file: File, words: u64, buf: Vec<u8>, pos: Linear, kind: Vec<f32>, ln: [Vec<f32>; 2], layers: Vec<Layer> }
 
 impl Embedder {
     /// Load the model; downloads and converts it first only when `download` is set.
@@ -56,17 +59,16 @@ impl Embedder {
         }
         let path = cache_dir().join(FILE);
         let file = File::open(&path)?;
-        let mut head = [0u8; 12];
+        let mut head = [0u8; 16];
         file.read_exact_at(&mut head, 0)?;
         ensure!(&head[..8] == MAGIC, "{} is not a mememory model; run mememory doctor --fix", path.display());
-        let n = u32::from_le_bytes(head[8..12].try_into()?) as usize;
-        let mut text = vec![0u8; n];
-        file.read_exact_at(&mut text, 12)?;
-        let vocab: HashMap<String, u32> = String::from_utf8(text)?.split('\n').zip(0u32..).map(|(t, i)| (t.to_string(), i)).collect();
+        let count = u32::from_le_bytes(head[8..12].try_into()?) as usize;
+        let mut voc = vec![0u8; 8 * count + 4 + u32::from_le_bytes(head[12..16].try_into()?) as usize];
+        file.read_exact_at(&mut voc, 16)?;
         // Word rows are read one at a time when a text needs them; everything after them is read once.
-        let words = 12 + n as u64;
+        let words = 16 + voc.len() as u64;
         let mut buf = Vec::new();
-        let dense = words + (vocab.len() * ROW) as u64;
+        let dense = words + (count * ROW) as u64;
         buf.resize((file.metadata()?.len() - dense) as usize, 0);
         file.read_exact_at(&mut buf, dense)?;
         let mut at = 0;
@@ -80,7 +82,7 @@ impl Embedder {
             ln2: [floats(&buf, &mut at, D), floats(&buf, &mut at, D)],
         }).collect();
         ensure!(at == buf.len(), "{} is damaged; delete it and run mememory doctor --fix", path.display());
-        Ok(Some(Embedder { vocab, file, words, buf, pos, kind, ln, layers }))
+        Ok(Some(Embedder { voc, count, file, words, buf, pos, kind, ln, layers }))
     }
 
     /// Embed documents, one thread per core.
@@ -168,6 +170,22 @@ impl Embedder {
         ids
     }
 
+    /// Binary search over the sorted vocabulary, reading the file bytes in place.
+    fn id(&self, piece: &[u8]) -> Option<u32> {
+        let u = |i: usize| u32::from_le_bytes([self.voc[4 * i], self.voc[4 * i + 1], self.voc[4 * i + 2], self.voc[4 * i + 3]]) as usize;
+        let text = 8 * self.count + 4;
+        let (mut lo, mut hi) = (0, self.count);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match self.voc[text + u(mid)..text + u(mid + 1)].cmp(piece) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(u(self.count + 1 + mid) as u32),
+            }
+        }
+        None
+    }
+
     fn pieces(&self, word: &str, ids: &mut Vec<u32>) {
         if word.is_empty() { return }
         if word.chars().count() > 100 { return ids.push(UNK) }
@@ -176,7 +194,7 @@ impl Embedder {
         while start < word.len() {
             let found = word[start..].char_indices().map(|(i, c)| start + i + c.len_utf8()).rev().find_map(|end| {
                 let piece = if start == 0 { word[..end].to_string() } else { format!("##{}", &word[start..end]) };
-                self.vocab.get(&piece).map(|&id| (id, end))
+                self.id(piece.as_bytes()).map(|id| (id, end))
             });
             let Some((id, end)) = found else { ids.truncate(mark); return ids.push(UNK) };
             ids.push(id);
@@ -264,8 +282,9 @@ fn install() -> Result<()> {
     let result = (|| {
         for (name, sum) in SOURCES {
             let path = tmp.join(name);
-            let ok = std::process::Command::new("curl").args(["--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--retry", "2", "--output"])
-                .arg(&path).arg(format!("{REPO}/{name}")).status().context("downloading the model needs curl")?.success();
+            // MEM_MODEL_FILES names a folder that already holds the pinned files, for machines without network.
+            let ok = if let Some(dir) = crate::setting("MEM_MODEL_FILES") { std::fs::copy(Path::new(&dir).join(name), &path).is_ok() } else { std::process::Command::new("curl").args(["--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--retry", "2", "--output"])
+                .arg(&path).arg(format!("{REPO}/{name}")).status().context("downloading the model needs curl")?.success() };
             ensure!(ok, "could not download {name}");
             let got = hex(&Sha256::digest(std::fs::read(&path)?));
             ensure!(got == sum, "{name} does not match its pinned hash");
@@ -282,7 +301,7 @@ fn install() -> Result<()> {
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 
-/// Write the model file: magic, vocabulary, word rows (scale then int8 values), then the dense part
+/// Write the model file: magic, the vocabulary sorted by bytes (offsets, ids, text), word rows (scale then int8 values), then the dense part
 /// in the order `load` reads it. Each weight row gets its own scale, the largest magnitude over 127.
 fn convert(weights: &Path, vocab: &Path, out: &Path) -> Result<()> {
     let b = std::fs::read(weights)?;
@@ -308,9 +327,16 @@ fn convert(weights: &Path, vocab: &Path, out: &Path) -> Result<()> {
     let put = |f: &mut Vec<u8>, v: &[f32]| f.extend(v.iter().flat_map(|x| x.to_le_bytes()));
     let words = std::fs::read_to_string(vocab)?;
     let words = words.trim_end_matches('\n');
+    let mut sorted: Vec<(&str, u32)> = words.split('\n').zip(0u32..).collect();
+    sorted.sort_unstable();
+    let (mut offs, mut text): (Vec<u32>, Vec<u8>) = (vec![0], Vec::new());
+    for (w, _) in &sorted { text.extend(w.as_bytes()); offs.push(text.len() as u32) }
     f.extend(MAGIC);
-    f.extend((words.len() as u32).to_le_bytes());
-    f.extend(words.as_bytes());
+    f.extend((sorted.len() as u32).to_le_bytes());
+    f.extend((text.len() as u32).to_le_bytes());
+    for o in offs { f.extend(o.to_le_bytes()) }
+    for (_, id) in &sorted { f.extend(id.to_le_bytes()) }
+    f.extend(text);
     let (s, q) = quant(&get("embeddings.word_embeddings.weight")?, D);
     ensure!(s.len() == words.split('\n').count(), "vocabulary and weights disagree");
     for (s, row) in s.iter().zip(q.chunks_exact(D)) { f.extend(s.to_le_bytes()); f.extend(row) }

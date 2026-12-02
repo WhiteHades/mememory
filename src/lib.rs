@@ -1194,9 +1194,245 @@ impl Store {
         let (events, links, bytes): (i64, i64, i64) = self.conn.query_row(
             "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM links), (SELECT page_count * page_size FROM pragma_page_count, pragma_page_size)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         out.push(format!("events {events}, links {links}, {} KB, {}", bytes / 1024, self.path.display()));
+        match self.usage() { Ok(u) => out.extend(u), Err(e) => out.push(format!("usage unreadable: {e}")) }
         Ok(out)
     }
 
+    fn usage_path(&self, suffix: &str) -> PathBuf { let mut p = self.path.clone().into_os_string(); p.push(suffix); PathBuf::from(p) }
+
+    /// Note what an agent was shown or opened: one line in `<db>.usage` with the time, the action and the memory
+    /// ids. One append and no sync, so a hook stays fast; a line lost in a crash costs a count, never a memory.
+    /// The open never follows a link and never waits, so a pipe or link at that path costs a count, not a hung
+    /// hook. A shared lock keeps the line out of a segment a fold is reading; if a fold renamed the log after this
+    /// open, the line goes to the new log instead.
+    pub fn note_use(&self, what: &str, ids: &[i64]) {
+        use std::os::unix::fs::MetadataExt;
+        let path = self.usage_path(".usage");
+        for _ in 0..16 {
+            let Ok(f) = fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(no_wait()).open(&path) else { return };
+            let Ok(m) = f.metadata() else { return };
+            // A fold holds a sealed log for a few milliseconds; anything holding it longer costs this count, never the hook.
+            if !m.is_file() || !try_for(&f, true, 50, std::time::Duration::from_micros(200)) { return }
+            if fs::symlink_metadata(&path).is_ok_and(|p| p.ino() == m.ino() && p.dev() == m.dev()) {
+                // The time is taken under the lock, so lines reach the log in time order.
+                let line = format!("{} {what} {}\n", now(), ids.iter().map(|i| hex_id(*i)).collect::<Vec<_>>().join(","));
+                let _ = (&f).write_all(line.as_bytes());
+                drop(f);
+                // Past 64 KB the log is sealed and old lines fold, so it never grows without bound however rarely
+                // stats or doctor run. The hook never waits for this: if a fold is already running, it moves on.
+                if m.len() > 64 << 10 { let _ = self.fold_usage(false); }
+                return
+            }
+        }
+    }
+
+    /// Sealed logs, oldest first: `<db>.usage.<nanoseconds>-<pid>`, each name used once, regular files only.
+    fn usage_segments(&self) -> Result<Vec<(String, PathBuf)>> {
+        let base = format!("{}.usage.", self.path.file_name().unwrap_or_default().to_string_lossy());
+        let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut out: Vec<(String, PathBuf)> = fs::read_dir(dir)?.flatten().filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let seg = name.strip_prefix(&base)?;
+            // `old` is the one sealed name an earlier build used; a fold it left unfinished still counts.
+            ((seg == "old" || seg.starts_with(|c: char| c.is_ascii_digit()) && seg.chars().all(|c| c.is_ascii_digit() || c == '-')) && e.file_type().ok()?.is_file())
+                .then(|| (seg.to_string(), e.path()))
+        }).collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Fold sealed usage into the lifetime totals in `<db>.usage-total`, so the logs stay small and stats still
+    /// cover all time. The active log is sealed under a new name first. A sealed log folds once every line in it is
+    /// over two days old: a shown memory counts as opened when a show of it follows within a day, and every newer
+    /// log is read for those shows. The totals, with the names of the logs they now hold, replace the old file in
+    /// one rename before those logs are removed, so a crash can neither lose a line nor count one twice. With
+    /// `wait` false, as in a hook, anything busy (another fold, a writer, a pipe) ends the fold for this time.
+    pub fn fold_usage(&self, wait: bool) -> Result<()> {
+        let total = self.usage_path(".usage-total");
+        let lock = fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(no_wait()).open(self.usage_path(".usage.lock"))?;
+        ensure!(lock.metadata()?.is_file(), "usage lock is not a file");
+        if wait { lock.lock()? } else if lock.try_lock().is_err() { return Ok(()) }
+        let mut t = Usage::read(&read_plain(&total)?);
+        // Logs the totals already hold are what a crash or a failed removal left: they go uncounted, and their
+        // names stay in the totals until the files are really gone.
+        let mut segs = Vec::new();
+        let mut still = Vec::new();
+        for (name, path) in self.usage_segments()? {
+            let key = segment_key(&name, &path)?;
+            // A log folds under the key readers look for, so a fold stopped before the removal never counts it twice.
+            if !t.folded.contains(&key) { segs.push((key, path)) } else if fs::remove_file(&path).is_err() { still.push(key) }
+        }
+        let log = self.usage_path(".usage");
+        if fs::symlink_metadata(&log).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let name = format!("{nanos:020}-{}", std::process::id());
+            let path = self.usage_path(&format!(".usage.{name}"));
+            fs::rename(&log, &path)?;
+            segs.push((name, path));
+        }
+        // Each sealed log is read under an exclusive lock, which waits for any writer that opened it before the rename.
+        let mut lines = Vec::new();
+        for (i, (_, path)) in segs.iter().enumerate() {
+            let Some(f) = open_plain(path)? else { continue };
+            if wait { f.lock()? } else if f.try_lock().is_err() { return Ok(()) }
+            let mut s = String::new();
+            (&f).read_to_string(&mut s)?;
+            lines.extend(s.lines().filter_map(use_line).map(|l| (i, l)));
+        }
+        let cutoff = now() - 2 * 86_400;
+        let fold: Vec<bool> = (0..segs.len()).map(|i| lines.iter().filter(|(j, _)| *j == i).all(|(_, l)| l.0 < cutoff)).collect();
+        // Rows an earlier format kept inside the totals count once old enough, like any sealed line.
+        let raw = std::mem::take(&mut t.raw);
+        if !fold.contains(&true) && raw.iter().all(|l| l.0 >= cutoff) && still.len() == t.folded.len() { t.raw = raw; return Ok(()) }
+        let (old, young): (Vec<_>, Vec<_>) = raw.into_iter().partition(|l| l.0 < cutoff);
+        let shows = Shows::new(lines.iter().map(|(_, l)| l).chain(&old).chain(&young));
+        for (_, l) in lines.iter().filter(|(i, _)| fold[*i]) { t.count(l, &shows) }
+        for l in &old { t.count(l, &shows) }
+        drop(shows);
+        t.raw = young;
+        t.folded = still.into_iter().chain(segs.iter().zip(&fold).filter(|(_, f)| **f).map(|((n, _), _)| n.clone())).collect();
+        write_private(&total, t.write().as_bytes(), false)?;
+        for ((_, path), _) in segs.iter().zip(&fold).filter(|(_, f)| **f) { let _ = fs::remove_file(path); }
+        Ok(())
+    }
+
+    /// Usage for all time and for the last 7 days: how often each action ran, how many memories it touched, and
+    /// how often a memory that recall or search showed was opened with show within a day; then each month. Reads
+    /// the small totals file and the logs not yet folded, about two days of lines however long the store is used.
+    fn usage(&self) -> Result<Vec<String>> {
+        // Under the fold lock, so a fold never removes a log between reading the totals and reading the logs.
+        let lock = fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(no_wait()).open(self.usage_path(".usage.lock"))?;
+        ensure!(lock.metadata()?.is_file(), "usage lock is not a file");
+        ensure!(try_for(&lock, false, 200, std::time::Duration::from_millis(10)), "a fold is still running");
+        let mut t = Usage::read(&read_plain(&self.usage_path(".usage-total"))?);
+        let mut lines = std::mem::take(&mut t.raw);
+        for (name, path) in self.usage_segments()? {
+            if !t.folded.contains(&segment_key(&name, &path)?) { lines.extend(read_plain(&path)?.lines().filter_map(use_line)) }
+        }
+        lines.extend(read_plain(&self.usage_path(".usage"))?.lines().filter_map(use_line));
+        let shows = Shows::new(lines.iter());
+        for l in &lines { t.count(l, &shows) }
+        if t.days.is_empty() { return Ok(Vec::new()) }
+        let week = fmt_time(now() - 6 * 86_400)[..10].to_string();
+        let sum = |since: &str| {
+            let mut s: std::collections::BTreeMap<&str, [u64; 4]> = Default::default();
+            for ((day, what), c) in &t.days { if day.as_str() >= since { for (a, b) in s.entry(what.as_str()).or_default().iter_mut().zip(c) { *a += b } } }
+            s
+        };
+        let line = |label: String, s: &std::collections::BTreeMap<&str, [u64; 4]>| {
+            let counts = s.iter().map(|(w, c)| if c[1] > 0 { format!("{w} {} ({} memories)", c[0], c[1]) } else { format!("{w} {}", c[0]) }).collect::<Vec<_>>().join(", ");
+            let opened = ["recall", "search"].iter().filter_map(|w| s.get(w).filter(|c| c[2] > 0).map(|c| format!("{w} {} of {} opened ({:.0}%)", c[3], c[2], 100.0 * c[3] as f64 / c[2] as f64))).collect::<Vec<_>>();
+            format!("{label}: {counts}{}", if opened.is_empty() { String::new() } else { format!("; {}", opened.join(", ")) })
+        };
+        let first = t.days.keys().next().map(|k| k.0.clone()).unwrap_or_default();
+        let mut out = vec![line(format!("usage since {first}"), &sum("")), line("last 7 days".into(), &sum(&week))];
+        let mut months: std::collections::BTreeMap<&str, std::collections::BTreeMap<&str, u64>> = Default::default();
+        for ((day, what), c) in &t.days { *months.entry(&day[..7]).or_default().entry(what.as_str()).or_default() += c[0] }
+        if months.len() > 1 { out.extend(months.iter().map(|(m, c)| format!("  {m}: {}", c.iter().map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")))) }
+        Ok(out)
+    }
+}
+
+/// Take a shared or exclusive lock without blocking, trying `n` times `gap` apart.
+fn try_for(f: &fs::File, shared: bool, n: u32, gap: std::time::Duration) -> bool {
+    (0..n).any(|i| {
+        if i > 0 { std::thread::sleep(gap) }
+        if shared { f.try_lock_shared().is_ok() } else { f.try_lock().is_ok() }
+    })
+}
+
+/// Open flags for files beside the store that a hook touches: never follow a link, never wait on a pipe.
+fn no_wait() -> i32 { (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32 }
+
+/// A file beside the store, opened for reading without following a link or waiting; a missing file is `None`
+/// and anything but a regular file is an error.
+fn open_plain(path: &Path) -> Result<Option<fs::File>> {
+    match fs::OpenOptions::new().read(true).custom_flags(no_wait()).open(path) {
+        Ok(f) => { ensure!(f.metadata()?.is_file(), "{} is not a regular file", path.display()); Ok(Some(f)) }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// How the totals name a sealed log once counted: by its name, or for the `old` log an earlier build sealed, by the
+/// SHA-256 of its text, which that build recorded after counting it.
+fn segment_key(name: &str, path: &Path) -> Result<String> {
+    Ok(if name == "old" { hex(&Sha256::digest(read_plain(path)?.as_bytes())) } else { name.to_string() })
+}
+
+fn read_plain(path: &Path) -> Result<String> {
+    let mut s = String::new();
+    if let Some(f) = open_plain(path)? { (&f).read_to_string(&mut s)?; }
+    Ok(s)
+}
+
+/// One usage line: time, action and memory ids; `None` for anything malformed.
+type UseLine = (i64, String, Vec<String>);
+
+fn use_line(l: &str) -> Option<UseLine> {
+    let mut f = l.split(' ');
+    let at = f.next()?.parse().ok().filter(|t| (0..=253_402_300_799).contains(t))?;
+    let what = f.next().filter(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase()))?.to_string();
+    let ids: Vec<String> = f.next().unwrap_or("").split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+    (f.next().is_none() && ids.iter().all(|i| i.chars().all(|c| c.is_ascii_hexdigit()))).then_some((at, what, ids))
+}
+
+/// When each memory was opened with show, sorted, to ask whether a show follows an offer within a day.
+struct Shows<'a>(std::collections::HashMap<&'a str, Vec<i64>>);
+
+impl<'a> Shows<'a> {
+    fn new(lines: impl Iterator<Item = &'a UseLine>) -> Self {
+        let mut m: std::collections::HashMap<&str, Vec<i64>> = Default::default();
+        for (at, what, ids) in lines { if what == "show" { for id in ids { m.entry(id.as_str()).or_default().push(*at) } } }
+        for v in m.values_mut() { v.sort_unstable() }
+        Shows(m)
+    }
+    fn opened(&self, id: &str, at: i64) -> bool {
+        self.0.get(id).is_some_and(|v| v.get(v.partition_point(|t| *t < at)).is_some_and(|t| *t - at <= 86_400))
+    }
+}
+
+/// Lifetime usage: per day and action, the times it ran, the memories it touched, and for recall and search how
+/// many shown memories there were and how many of them were opened within a day; plus the logs folded last.
+#[derive(Default)]
+struct Usage { folded: Vec<String>, days: std::collections::BTreeMap<(String, String), [u64; 4]>, raw: Vec<UseLine> }
+
+impl Usage {
+    /// Rows that do not parse are skipped, so a damaged file loses those counts, never the rest.
+    fn read(text: &str) -> Self {
+        let mut u = Usage::default();
+        for l in text.lines() {
+            let f: Vec<&str> = l.split(' ').collect();
+            match f.as_slice() {
+                ["raw", ..] => u.raw.extend(l.strip_prefix("raw ").and_then(use_line)),
+                ["folded", names @ ..] => u.folded = names.iter().filter(|n| !n.is_empty()).map(|n| n.to_string()).collect(),
+                ["day", day, what, n @ ..] if n.len() == 4 && day.len() == 10 && day.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }) => {
+                    let Ok(n) = n.iter().map(|x| x.parse::<u64>()).collect::<Result<Vec<_>, _>>() else { continue };
+                    let c = u.days.entry((day.to_string(), what.to_string())).or_default();
+                    for (a, b) in c.iter_mut().zip(n) { *a = a.saturating_add(b) }
+                }
+                _ => {}
+            }
+        }
+        u
+    }
+
+    fn write(&self) -> String {
+        let mut s = format!("mememory usage 2\nfolded {}\n", self.folded.join(" "));
+        for ((day, what), c) in &self.days { s += &format!("day {day} {what} {} {} {} {}\n", c[0], c[1], c[2], c[3]) }
+        for (at, what, ids) in &self.raw { s += &format!("raw {at} {what} {}\n", ids.join(",")) }
+        s
+    }
+
+    fn count(&mut self, (at, what, ids): &UseLine, shows: &Shows) {
+        let c = self.days.entry((fmt_time(*at)[..10].to_string(), what.clone())).or_default();
+        c[0] += 1;
+        c[1] += ids.len() as u64;
+        if what == "recall" || what == "search" {
+            c[2] += ids.len() as u64;
+            c[3] += ids.iter().filter(|id| shows.opened(id, *at)).count() as u64;
+        }
+    }
 }
 
 /// Order-sensitive SHA-256 over every value a query returns.

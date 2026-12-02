@@ -144,10 +144,12 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Tag { target, tag } => store.tag(&actor, &target, &tag)?,
         Cmd::Search { query, kind, tag, as_of, all, limit, json } => {
             let hits = store.search(&query.join(" "), kind.as_deref(), tag.as_deref(), as_of.as_deref(), all, limit)?;
+            store.note_use("search", &hits.iter().map(|h| h.id).collect::<Vec<_>>());
             if json { println!("{}", Value::Array(hits.iter().map(hit_json).collect())) } else { print!("{}", hits_text(&hits)) }
         }
         Cmd::Show { target, json } => {
             let v = store.show(&target)?;
+            store.note_use("show", &[store.resolve(&target)?]);
             if json { println!("{v}") } else { print!("{}", show_text(&v)) }
         }
         Cmd::Log { limit } => println!("{}", store.log(limit)?.join("\n")),
@@ -155,8 +157,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Export { dir } => println!("{} files", store.export(&dir)?),
         Cmd::ImportMd { dir } => println!("{} imported", store.import_md(&actor, &dir)?),
         Cmd::Stats => println!("{}", store.stats()?.join("\n")),
-        Cmd::Brief { tag, budget } => println!("{}", store.brief(tag.as_deref(), budget_or(budget, "MEM_BRIEF_TOKENS", 400))?),
-        Cmd::Recall { query, min, limit } => for (h, s) in store.recall(&query.join(" "), limit, min)? { println!("{s:.2} {}: {}", h.name.unwrap_or_else(|| hex_id(h.id)), h.title) },
+        Cmd::Brief { tag, budget } => { println!("{}", store.brief(tag.as_deref(), budget_or(budget, "MEM_BRIEF_TOKENS", 400))?); store.note_use("brief", &[]) }
+        Cmd::Recall { query, min, limit } => for (h, s) in store.recall(&query.join(" "), limit, min)? { println!("{s:.2} {}: {}", label(h.name, h.id), h.title) },
         Cmd::Sync => {
             let lines = sync_all(&mut store, &actor);
             for (_, line) in &lines { println!("{line}") }
@@ -355,6 +357,9 @@ use mememory::in_scope;
 /// The scopes of the folder this process runs in (agents start mem and its MCP server in the project folder).
 fn cwd_scopes() -> Option<Vec<String>> { std::env::current_dir().ok().map(|d| scopes_for(&d).0) }
 
+/// A memory's name, or its id when it has none.
+fn label(name: Option<String>, id: i64) -> String { name.unwrap_or_else(|| hex_id(id)) }
+
 /// Memory shown to an agent is data: stored text goes through `esc` so a note cannot pose as instructions
 /// or close the block that `fence` wraps it in.
 fn esc(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }
@@ -404,7 +409,7 @@ fn session_start(actor: &str, session: &str, cwd: &str) -> Result<()> {
     let mut audits = 0;
     let items = facts.into_iter()
         .filter(|f| f.kind != "audit" || { audits += 1; audits == 1 })
-        .map(|f| (f.kind, f.name.unwrap_or_else(|| hex_id(f.id)), f.title)).chain(more);
+        .map(|f| (f.kind, label(f.name, f.id), f.title)).chain(more);
     let line = |kind: &str, name: &str, title: String| format!("{kind} {name}: {}", esc(&mememory::clip(&title, 100)));
     let lines: Vec<String> = match budget {
         Some(b) => mememory::fit(items, b.saturating_mul(4).saturating_sub(fence(&[]).len()), line),
@@ -432,7 +437,7 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     let changed = store.facts(&[], last, 11, |f| in_scope(&f.tags, &scopes))?;
     let more = changed.len() > 10;
     let mut lines: Vec<String> = changed.into_iter().take(10)
-        .map(|f| format!("{} {}: {}", f.kind, f.name.unwrap_or_else(|| hex_id(f.id)), esc(&f.title))).collect();
+        .map(|f| format!("{} {}: {}", f.kind, label(f.name, f.id), esc(&f.title))).collect();
     if more { lines.push("more changed than shown here: mememory brief".into()) }
     let retired = store.retired_since(last)?;
     remember_seq(session, store.max_seq()?);
@@ -455,8 +460,9 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
         let fresh: Vec<_> = store.recall_peak(&prompt.chars().take(RECALL_CHARS).collect::<String>(), 6, gap).unwrap_or_default().into_iter()
             .filter(|(h, _)| std::fs::OpenOptions::new().write(true).create_new(true).open(seen.join(hex_id(h.id))).is_ok()).take(3).collect();
         if !fresh.is_empty() {
+            store.note_use("recall", &fresh.iter().map(|(h, _)| h.id).collect::<Vec<_>>());
             lines.push("Related to this prompt:".into());
-            lines.extend(fresh.into_iter().map(|(h, _)| format!("{} {}: {}", h.kind, h.name.unwrap_or_else(|| hex_id(h.id)), esc(&mememory::clip(&h.title, 100)))));
+            lines.extend(fresh.into_iter().map(|(h, _)| format!("{} {}: {}", h.kind, label(h.name, h.id), esc(&mememory::clip(&h.title, 100)))));
         }
     }
     // The process ends right after this: leave closing the database and freeing the model to the OS, so a
@@ -684,6 +690,8 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
         if let Ok(mut store) = Store::open() {
             for (good, line) in sync_all(&mut store, "doctor") { say(good, false, "memory folder", line) }
         }
+        // Usage older than a day folds into the lifetime totals.
+        if let Ok(s) = Store::open() { let _ = s.fold_usage(true); }
         // Old session markers: only names `session_file` makes, a file per session and a `.seen` folder;
         // anything else in the folder is left alone, and links are never followed.
         let sessions = state_dir().join("sessions");
@@ -805,12 +813,13 @@ fn call(store: &mut Store, actor: &str, p: &Value) -> Result<String> {
     let list = |k: &str| a[k].as_array().map(|x| x.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
     let fields = || Fields { kind: s("kind"), title: s("title"), body: s("body"), name: s("name"), source: s("source"), tags: list("tags"), links: list("links"), valid_from: None };
     Ok(match p["name"].as_str().unwrap_or("") {
-        "mem_brief" => store.brief(s("tag").as_deref(), budget_or(a["budget"].as_u64().map(|b| b as usize), "MEM_BRIEF_TOKENS", 400))?,
+        "mem_brief" => { store.note_use("brief", &[]); store.brief(s("tag").as_deref(), budget_or(a["budget"].as_u64().map(|b| b as usize), "MEM_BRIEF_TOKENS", 400))? },
         "mem_search" => {
             let hits = store.search(&s("query").unwrap_or_default(), s("kind").as_deref(), s("tag").as_deref(), s("as_of").as_deref(), false, a["limit"].as_u64().unwrap_or(10) as usize)?;
+            store.note_use("search", &hits.iter().map(|h| h.id).collect::<Vec<_>>());
             if hits.is_empty() { "no matches".into() } else { hits_text(&hits) }
         }
-        "mem_show" => show_text(&store.show(&s("target").context("target")?)?),
+        "mem_show" => { let t = s("target").context("target")?; let v = store.show(&t)?; store.note_use("show", &[store.resolve(&t)?]); show_text(&v) }
         "mem_add" => { let (id, created) = store.add(actor, fields())?; if created { sync_all(store, actor); } format!("{}{}", hex_id(id), if created { "" } else { " (exists)" }) }
         "mem_update" => { let id = store.update(actor, &s("target").context("target")?, Fields { kind: None, name: None, ..fields() })?; sync_all(store, actor); hex_id(id) }
         "mem_retire" => { let id = store.retire(actor, &s("target").context("target")?, &s("reason").context("reason")?)?; sync_all(store, actor); format!("{} retired", hex_id(id)) }

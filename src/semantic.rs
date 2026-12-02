@@ -142,9 +142,11 @@ impl Embedder {
     fn apply(&self, l: &Linear, x: &[f32], t: usize) -> Vec<f32> {
         let rows = l.bias.len();
         let mut y = vec![0f32; t * rows];
+        let mut w = [0f32; FF];
         for o in 0..rows {
-            let w = &self.buf[l.off + o * l.cols..][..l.cols];
-            for r in 0..t { y[r * rows + o] = dot_i8(&x[r * l.cols..][..l.cols], w) * l.scale[o] + l.bias[o] }
+            // Widen the row once, scale folded in, then every token reuses it.
+            for (w, &b) in w.iter_mut().zip(&self.buf[l.off + o * l.cols..][..l.cols]) { *w = f32::from(b as i8) * l.scale[o] }
+            for r in 0..t { y[r * rows + o] = dot(&x[r * l.cols..][..l.cols], &w[..l.cols]) + l.bias[o] }
         }
         y
     }
@@ -221,12 +223,6 @@ fn floats(buf: &[u8], at: &mut usize, n: usize) -> Vec<f32> {
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 8];
     for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) { for i in 0..8 { acc[i] += x[i] * y[i] } }
-    acc.iter().sum()
-}
-
-fn dot_i8(a: &[f32], w: &[u8]) -> f32 {
-    let mut acc = [0f32; 16];
-    for (x, y) in a.chunks_exact(16).zip(w.chunks_exact(16)) { for i in 0..16 { acc[i] += x[i] * f32::from(y[i] as i8) } }
     acc.iter().sum()
 }
 

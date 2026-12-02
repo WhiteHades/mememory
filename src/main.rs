@@ -438,6 +438,9 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
             lines.extend(fresh.into_iter().map(|(h, _)| format!("{} {}: {}", h.kind, h.name.unwrap_or_else(|| hex_id(h.id)), esc(&mememory::clip(&h.title, 100)))));
         }
     }
+    // The process ends right after this: leave closing the database and freeing the model to the OS, so a
+    // read only hook skips the checkpoint SQLite runs when its last connection closes.
+    std::mem::forget(store);
     if lines.is_empty() { return Ok(()) }
     hook_context("UserPromptSubmit", fence(&lines))
 }

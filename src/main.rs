@@ -229,12 +229,11 @@ fn hook(actor: &str) -> Result<()> {
         "SessionStart" => return session_start(actor, &session, &cwd),
         "UserPromptSubmit" => {
             let prompt = v["prompt"].as_str().unwrap_or("");
-            if let (Some(title), Some(body)) = (clean(prompt.lines().next().unwrap_or(""), 160), clean(prompt, 4000)) {
-                if !title.is_empty() {
+            if let (Some(title), Some(body)) = (clean(prompt.lines().next().unwrap_or(""), 160), clean(prompt, 4000))
+                && !title.is_empty() {
                     tags.push("prompt".into());
                     let _ = log_event(actor, title, body, source, tags);
                 }
-            }
             return prompt_delta(&session, &cwd, prompt);
         }
         _ => {}
@@ -271,7 +270,7 @@ fn claude_dirs() -> Vec<PathBuf> {
         accounts.sort();
         dirs.extend(accounts);
     }
-    if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) { if !dirs.contains(&d) { dirs.push(d) } }
+    if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) && !dirs.contains(&d) { dirs.push(d) }
     dirs
 }
 
@@ -291,7 +290,7 @@ fn project_path(key: &str) -> Option<PathBuf> {
             let joined = parts[..take].join("-");
             for name in [joined.clone(), format!(".{joined}"), joined.replace('-', "_"), joined.replace('-', ".")] {
                 let next = base.join(&name);
-                if next.is_dir() { if let Some(p) = walk(next, &parts[take..]) { return Some(p) } }
+                if next.is_dir() && let Some(p) = walk(next, &parts[take..]) { return Some(p) }
             }
         }
         None

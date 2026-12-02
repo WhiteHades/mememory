@@ -47,9 +47,8 @@ pub fn looks_secret(text: &str) -> bool {
     for w in SECRET_WORDS {
         for (i, _) in lower.match_indices(w) {
             let rest = lower[i + w.len()..].trim_start_matches(['"', '\'', ' ']);
-            if let Some(v) = rest.strip_prefix(['=', ':']) {
-                if v.trim_start().chars().take_while(|c| !c.is_whitespace()).count() >= 6 { return true }
-            }
+            if let Some(v) = rest.strip_prefix(['=', ':'])
+                && v.trim_start().chars().take_while(|c| !c.is_whitespace()).count() >= 6 { return true }
         }
     }
     text.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {

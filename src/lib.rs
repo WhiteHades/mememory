@@ -827,7 +827,10 @@ impl Store {
             let all_args = first.iter().map(|q| q as &dyn ToSql).chain(args.iter().map(|b| b.as_ref())).chain(std::iter::once(&lim as &dyn ToSql));
             Ok(self.conn.prepare_cached(sql)?.query_map(params_from_iter(all_args), hit)?.collect::<rusqlite::Result<_>>()?)
         };
-        let words: Vec<String> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| format!("\"{w}\"*")).collect();
+        // Stemming already joins forms of a word, so only the last word, the one still being typed, matches as a
+        // prefix: a short earlier word such as "read" would otherwise expand to most of the store's terms.
+        let mut words: Vec<String> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| format!("\"{w}\"")).collect();
+        if let Some(last) = words.last_mut() { last.push('*') }
         if words.is_empty() {
             // Facts: read the small partial index, then sort; events: walk the seq index newest first.
             let order = if kind == Some("event") { "m.seq" } else { "+m.seq" };

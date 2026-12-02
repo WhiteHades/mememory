@@ -151,6 +151,13 @@ fn shared_folders() {
     run(&["sync"], None);
     let delta = run(&["hook"], Some(r#"{"hook_event_name":"UserPromptSubmit","session_id":"e2e","cwd":"/tmp/work/research","prompt":"next"}"#));
     assert!(delta.contains("near-change") && !delta.contains("far-"), "own change shown past others: {delta}");
+    // An edit the store refuses, to a memory the index does not name, stays in its file, as does a note with no header.
+    assert!(!index(&other).contains("far-0]"), "far-0 is past the index budget");
+    std::fs::write(other.join("far-0.md"), "---\nname: far-0\ndescription: note 0\nmetadata:\n  type: feedback\n---\n\ntoken ghp_abcdefabcdefabcdef\n").unwrap();
+    std::fs::write(other.join("plain-notes.md"), "my own notes\n").unwrap();
+    for _ in 0..2 { run(&["sync"], None); }
+    assert!(std::fs::read_to_string(other.join("far-0.md")).is_ok_and(|t| t.contains("ghp_")), "refused edit kept");
+    assert!(other.join("plain-notes.md").exists(), "plain note kept");
     // Session start already repaired the wiring; an app update that rewrites the files drops it again,
     // and doctor restores the hooks and MCP entries while leaving other tools' entries and options alone.
     assert!(std::fs::read_to_string(claude.join("settings.json")).unwrap().contains("SessionStart"), "session start heals itself the hooks");

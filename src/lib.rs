@@ -637,6 +637,20 @@ impl Store {
         }).collect()
     }
 
+    /// Names that stopped being current after event `seq`: the old names of memories renamed or retired since.
+    fn names_left_since(&self, seq: i64) -> Result<std::collections::HashSet<String>> {
+        let mut out = std::collections::HashSet::new();
+        let mut stmt = self.conn.prepare_cached("SELECT body FROM events WHERE seq > ?1 AND op IN ('supersede', 'retire')")?;
+        let mut rows = stmt.query([seq])?;
+        while let Some(r) = rows.next()? {
+            let v: Value = serde_json::from_slice(&unpack(r.get_ref(0)?.as_blob()?)?)?;
+            let Some(id) = v.get("old").or_else(|| v.get("id")).and_then(Value::as_i64) else { continue };
+            let name: Option<String> = self.conn.prepare_cached("SELECT name FROM memories WHERE id=?1")?.query_row([id], |r| r.get(0)).optional()?.flatten();
+            out.extend(name);
+        }
+        Ok(out)
+    }
+
     /// Fast structural check of the database file, for routine health checks.
     pub fn quick_check(&self) -> Result<()> {
         let ok: String = self.conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
@@ -837,22 +851,24 @@ impl Store {
         kinds.sort_by_key(|k| ["task", "decision", "feedback"].iter().position(|x| x == k).unwrap_or(if k == "audit" { 4 } else { 3 }));
         let mut stmts = kinds.iter().map(|_| self.conn.prepare(
             "SELECT kind, coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories
-             WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND (?2 = '  ' OR instr(' ' || tags || ' ', ?2) > 0) ORDER BY seq DESC LIMIT ?3"))
+             WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND (?2 = '  ' OR instr(' ' || tags || ' ', ?2) > 0) ORDER BY seq DESC"))
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut rows = Vec::new();
+        let mut rows: Vec<(String, String, (i64, String))> = Vec::new();
         for (s, k) in stmts.iter_mut().zip(&kinds) {
-            // With a budget, each kind reads at most BRIEF_SCAN rows; one more row only marks that the kind goes on.
-            let mapped = s.query_map(params![k, t, if budget.is_some() { BRIEF_SCAN as i64 + 1 } else { -1 }], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, (r.get::<_, i64>(3)?, r.get::<_, String>(2)?), r.get::<_, String>(4)?)))?;
-            rows.push(mapped.enumerate().map(|(i, r)| r.map(|x| if i == BRIEF_SCAN { (x.0, String::new(), (0, String::new()), String::new()) } else { x })));
+            // With a budget, each kind keeps at most BRIEF_SCAN rows in scope, counted after the scope check so other
+            // projects' newer memories never push one out; one more in scope only marks that the kind goes on.
+            let (mut found, mut kept) = (s.query(params![k, t])?, 0);
+            while let Some(r) = found.next()? {
+                if !visible(r.get_ref(4)?.as_str()?) { continue }
+                if budget.is_some() && kept == BRIEF_SCAN { rows.push((k.clone(), String::new(), (0, String::new()))); break }
+                kept += 1;
+                rows.push((r.get(0)?, r.get(1)?, (r.get(3)?, r.get(2)?)));
+            }
         }
-        let (mut audits, mut err) = (0, None);
-        let items = rows.into_iter().flatten()
-            .filter_map(|r| r.map_err(|e| err = Some(e)).ok())
-            .filter(|(k, _, _, tags)| visible(tags) && (k != "audit" || { audits += 1; audits <= 3 }))
-            .map(|(k, n, d, _)| (k, n, d));
+        let mut audits = 0;
+        let items = rows.into_iter().filter(|(k, _, _)| k != "audit" || { audits += 1; audits <= 3 });
         let line = |kind: &str, name: &str, (from, title): (i64, String)| format!("{kind} {name} ({}): {}", &fmt_time(from)[..10], clip(&title, 100));
         let lines = match budget { Some(b) => fit(items, b.saturating_mul(4), line), None => items.map(|(k, n, d)| line(&k, &n, d)).collect() };
-        if let Some(e) = err { return Err(e.into()) }
         Ok(lines.join("\n"))
     }
 
@@ -954,6 +970,8 @@ impl Store {
     /// Returns (stored from files, exported).
     pub fn sync_dir(&mut self, actor: &str, dir: &Path, scopes: Option<&[String]>, scope_tag: Option<&str>) -> Result<(usize, usize)> {
         fs::create_dir_all(dir)?;
+        // One sync of a folder at a time: two with different budgets could each remove files the other just named.
+        let _lock = folder_lock(dir)?;
         // The manifest keeps, per file this store wrote or read, its hash, size and change time, and `seq`, the newest
         // event already exported. A file with the same size and time is unchanged, so a sync reads only what changed
         // and writes only memories newer than `seq`.
@@ -970,19 +988,25 @@ impl Store {
             .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md") && p.is_file()).collect();
         entries.sort();
         let mut stored = 0;
+        // Files the cleanup must leave alone: those this sync could not store (a secret, no header, a name it cannot
+        // place). They stay kept while unchanged, so a refused edit is never deleted; an edit brings them back here.
+        let kept_before: std::collections::HashSet<String> = old.get("keep").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        let mut keep = std::collections::HashSet::new();
         for path in entries {
             let file = path.file_name().unwrap().to_string_lossy().into_owned();
             let seen = known.get(&file);
             let st = stamp(&fs::metadata(&path)?);
-            if seen.is_some_and(|k| k[1] == st) { continue }
-            let text = fs::read_to_string(&path)?;
-            if seen.is_some_and(|k| k[0] == hex(&Sha256::digest(text.as_bytes()))) { continue }
-            let Some((front, body)) = split_frontmatter(&text) else { if seen.is_some() { rewrite.insert(file); } continue };
+            let text = if seen.is_some_and(|k| k[1] == st) { None } else { Some(fs::read_to_string(&path)?) };
+            let Some(text) = text.filter(|t| seen.is_none_or(|k| k[0] != hex(&Sha256::digest(t.as_bytes())))) else {
+                if kept_before.contains(&file) { keep.insert(file); }
+                continue
+            };
+            let Some((front, body)) = split_frontmatter(&text) else { if seen.is_some() { rewrite.insert(file); } else { keep.insert(file); } continue };
             let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(yaml_unstr));
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
             let name = get("name").filter(|n| valid_word(n)).unwrap_or(stem);
             let (title, body) = (get("description").unwrap_or_else(|| name.clone()), body.trim().to_string());
-            if looks_secret(&title) || looks_secret(&body) { continue }
+            if looks_secret(&title) || looks_secret(&body) { keep.insert(file); continue }
             let current = self.conn.prepare_cached("SELECT id, title, seq, tags FROM memories WHERE name=?1 AND valid_to IS NULL")?
                 .query_row([&name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))).optional()?;
             match current {
@@ -1000,9 +1024,9 @@ impl Store {
                         }
                     } else {
                         // Same name as another project's memory: keep both under a scoped name.
-                        let Some(tag) = scope_tag else { continue };
+                        let Some(tag) = scope_tag else { keep.insert(file); continue };
                         let renamed = format!("{tag}-{name}");
-                        if self.resolve(&renamed).is_ok() { continue }
+                        if self.resolve(&renamed).is_ok() { keep.insert(file); continue }
                         let kind = get("type").unwrap_or_else(|| "reference".into());
                         self.add(actor, Fields { kind: Some(kind.clone()), title: Some(title), body: Some(body), name: Some(renamed), tags: vec![kind, format!("in-{tag}")], ..Default::default() })?;
                     }
@@ -1016,7 +1040,7 @@ impl Store {
             }
             stored += 1;
         }
-        let n = self.export_since(dir, scopes, since, &rewrite, &tagged)?;
+        let n = self.export_since(dir, scopes, since, &rewrite, &tagged, Some(&keep))?;
         let mut files = serde_json::Map::new();
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
@@ -1026,14 +1050,16 @@ impl Store {
             files.insert(file, json!([hash, st]));
         }
         // Rewritten only when a file changed: an older `seq` is always safe, it only means a few more checks next time.
-        if since.is_none() || files != known {
-            write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": upto, "files": files}).to_string())?;
+        if since.is_none() || files != known || keep != kept_before {
+            let mut keep: Vec<_> = keep.into_iter().collect();
+            keep.sort();
+            write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": upto, "files": files, "keep": keep}).to_string())?;
         }
         Ok((stored, n))
     }
 
     /// Export every current memory of the exported kinds, whatever its scope.
-    pub fn export(&self, dir: &Path) -> Result<usize> { self.export_since(dir, None, None, &Default::default(), &Default::default()) }
+    pub fn export(&self, dir: &Path) -> Result<usize> { fs::create_dir_all(dir)?; let _lock = folder_lock(dir)?; self.export_since(dir, None, None, &Default::default(), &Default::default(), None) }
 
     /// Export the memories one project should see (global ones, with no `in-` tag, plus those tagged `in-<scope>`
     /// for one of its scopes) as a `MEMORY.md` index kept to a token budget, and one file for each memory the index
@@ -1042,22 +1068,24 @@ impl Store {
     /// removed; files it does not know are left for `import_md`. With `since`, a named file is written again only
     /// when its memory is newer than that event, was tagged since (`tagged`), is in `rewrite`, or is missing.
     /// A budget of 0 exports every memory.
-    pub fn export_since(&self, dir: &Path, scopes: Option<&[String]>, since: Option<i64>, rewrite: &std::collections::HashSet<String>, tagged: &std::collections::HashSet<i64>) -> Result<usize> {
+    pub fn export_since(&self, dir: &Path, scopes: Option<&[String]>, since: Option<i64>, rewrite: &std::collections::HashSet<String>, tagged: &std::collections::HashSet<i64>, keep: Option<&std::collections::HashSet<String>>) -> Result<usize> {
         fs::create_dir_all(dir)?;
         let budget: usize = setting("MEM_INDEX_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(500);
-        let limit = if budget == 0 { -1 } else { BRIEF_SCAN as i64 + 1 };
-        // Rules first, then the person, projects and references; newest first within each.
+        // Rules first, then the person, projects and references; newest first within each. With a budget each kind
+        // keeps at most BRIEF_SCAN rows in scope, counted after the scope check so other projects' newer memories
+        // never push one out; one more in scope only marks that the kind goes on.
         let mut stmt = self.conn.prepare_cached("SELECT id, name, title, seq, tags FROM memories
-            WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND name IS NOT NULL ORDER BY seq DESC LIMIT ?2")?;
+            WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND name IS NOT NULL ORDER BY seq DESC")?;
         let mut rows: Vec<(String, String, (i64, String, i64))> = Vec::new();
         for kind in EXPORT_KINDS {
-            let found: Vec<(i64, String, String, i64, String)> = stmt.query_map(params![kind, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
-            let more = limit > 0 && found.len() as i64 == limit;
-            for (i, (id, name, title, seq, tags)) in found.into_iter().enumerate() {
-                if more && i as i64 == limit - 1 { rows.push((kind.to_string(), String::new(), (0, String::new(), 0))); break }
-                if scopes.is_some_and(|s| !in_scope(&tags, s)) { continue }
+            let (mut found, mut kept) = (stmt.query([kind])?, 0);
+            while let Some(r) = found.next()? {
+                if scopes.is_some_and(|s| !in_scope(r.get_ref(4).ok().and_then(|v| v.as_str().ok()).unwrap_or(""), s)) { continue }
+                if budget > 0 && kept == BRIEF_SCAN { rows.push((kind.to_string(), String::new(), (0, String::new(), 0))); break }
+                kept += 1;
+                let name: String = r.get(1)?;
                 ensure!(valid_word(&name) && !name.eq_ignore_ascii_case("memory"), "memory name {name:?} is not a safe file name");
-                rows.push((kind.to_string(), name, (id, title, seq)));
+                rows.push((kind.to_string(), name, (r.get(0)?, r.get(2)?, r.get(3)?)));
             }
         }
         const FOOTER: &str = "Memories named here are files; open one by name. Any other: mememory show NAME, or mememory search WORDS.";
@@ -1083,15 +1111,20 @@ impl Store {
             }
             written.insert(file);
         }
-        // A current name is one indexed lookup. A name only in history would need the whole log, so those are
-        // checked together in one pass instead of one scan per file.
+        // Files of memories not named in the index go. A current name is one indexed lookup. A name only in history
+        // would need the whole log, so a plain export checks those together in one pass. A sync never needs that
+        // pass: every file it saw changed was stored (so its name is current) or is in `keep`, and a file the last
+        // sync left could only have become a past name through a rename or retire since, which the newer events
+        // name. So a folder of unrelated notes costs no pass over history.
+        let left = match (since, keep) { (Some(s), Some(_)) => Some(self.names_left_since(s)?), _ => None };
         let mut past = std::collections::HashMap::new();
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
             let Some(stem) = file.strip_suffix(".md") else { continue };
-            if file == "MEMORY.md" || written.contains(&file) || !e.file_type()?.is_file() { continue }
+            if file == "MEMORY.md" || written.contains(&file) || keep.is_some_and(|k| k.contains(&file)) || !e.file_type()?.is_file() { continue }
             let current = self.conn.prepare_cached("SELECT 1 FROM memories WHERE name=?1 AND valid_to IS NULL LIMIT 1")?.query_row([stem], |_| Ok(())).optional()?.is_some();
-            if current { fs::remove_file(e.path())? } else { past.insert(stem.to_string(), e.path()); }
+            if current || left.as_ref().is_some_and(|l| l.contains(stem)) { fs::remove_file(e.path())? }
+            else if left.is_none() { past.insert(stem.to_string(), e.path()); }
         }
         if !past.is_empty() {
             let mut stmt = self.conn.prepare("SELECT name FROM memories WHERE name IS NOT NULL AND valid_to IS NOT NULL")?;
@@ -1515,4 +1548,12 @@ fn stamp(m: &fs::Metadata) -> Value {
 /// Keep the `n` best scores, best first.
 fn top(best: &mut Vec<(f32, i64)>, n: usize) {
     if best.len() > n { best.select_nth_unstable_by(n, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))); best.truncate(n) }
+}
+
+/// An exclusive lock on a memory folder, held until the returned file closes. The lock file is never followed
+/// through a link.
+fn folder_lock(dir: &Path) -> Result<fs::File> {
+    let f = fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(dir.join(".mem-export.lock"))?;
+    f.lock()?;
+    Ok(f)
 }

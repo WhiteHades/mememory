@@ -214,6 +214,14 @@ fn write_private(path: &Path, data: &[u8], durable: bool) -> Result<()> {
     Ok(())
 }
 
+/// An update whose text equals a version the store already has, such as an older export a crash brought back.
+#[derive(Debug)]
+pub struct Identical(i64);
+impl std::fmt::Display for Identical {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "an identical memory {} already exists", hex_id(self.0)) }
+}
+impl std::error::Error for Identical {}
+
 /// The head of an empty chain, as the anchor records it before the first event.
 const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -430,7 +438,7 @@ impl Store {
                 ensure!(!meta, "title, body and kind are unchanged; a new version needs one of them to change (tags: `mem tag`, links: `mem link`)");
                 return Ok(None);
             }
-            ensure!(tx.query_row("SELECT 1 FROM memories WHERE id=?1", [id], |_| Ok(())).optional()?.is_none(), "an identical memory {} already exists", hex_id(id));
+            if tx.query_row("SELECT 1 FROM memories WHERE id=?1", [id], |_| Ok(())).optional()?.is_some() { return Err(Identical(id).into()) }
             Ok(Some(("supersede", json!({"old": old, "new": rec}))))
         })?;
         Ok(id)
@@ -805,9 +813,13 @@ impl Store {
                     let visible = scopes.is_none_or(|s| own.is_empty() || own.iter().any(|o| s.contains(o)));
                     if visible {
                         if old_title == title && memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim() == body { continue }
-                        // An edit the store refuses (such as an older export a crash brought back) is replaced by the
-                        // store's version instead of stopping the sync.
-                        if self.update(actor, &name, Fields { title: Some(title), body: Some(body), ..Default::default() }).is_err() { rewrite.insert(file); continue }
+                        // A file equal to a version the store already has (such as an older export a crash brought back)
+                        // is replaced by the current version. Any other failure stops the sync, so the edit is kept.
+                        match self.update(actor, &name, Fields { title: Some(title), body: Some(body), ..Default::default() }) {
+                            Ok(_) => {}
+                            Err(e) if e.is::<Identical>() => { rewrite.insert(file); continue }
+                            Err(e) => return Err(e),
+                        }
                     } else {
                         // Same name as another project's memory: keep both under a scoped name.
                         let Some(tag) = scope_tag else { continue };

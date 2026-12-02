@@ -157,7 +157,12 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Stats => println!("{}", store.stats()?.join("\n")),
         Cmd::Brief { tag, budget } => println!("{}", store.brief(tag.as_deref(), budget_or(budget, "MEM_BRIEF_TOKENS", 400))?),
         Cmd::Recall { query, min, limit } => for (h, s) in store.recall(&query.join(" "), limit, min)? { println!("{s:.2} {}: {}", h.name.unwrap_or_else(|| hex_id(h.id)), h.title) },
-        Cmd::Sync => { for line in sync_all(&mut store, &actor) { println!("{line}") } return Ok(()) }
+        Cmd::Sync => {
+            let lines = sync_all(&mut store, &actor);
+            for line in &lines { println!("{line}") }
+            anyhow::ensure!(!lines.iter().any(|l| l.contains("sync failed")), "a memory folder did not sync; run sync again");
+            return Ok(())
+        }
         Cmd::Hook | Cmd::CodexNotify { .. } | Cmd::Serve | Cmd::Doctor { .. } => unreachable!(),
     }
     if wrote { for line in sync_all(&mut store, &actor) { if line.contains("failed") { eprintln!("mem: {line}") } } }

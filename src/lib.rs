@@ -695,6 +695,9 @@ impl Store {
         let rows: Vec<(i64, String, i64)> = self.conn.prepare_cached(
             "SELECT id, title, seq FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors) ORDER BY seq LIMIT ?2")?
             .query_map(params![done, i64::try_from(limit).unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        // Only a dense file that already matches the table is extended. Any other (none yet, as after an upgrade,
+        // or stale) stays stale, so search reads the table until a full sync rebuilds the file.
+        let fresh = self.vec_fresh()?;
         // Batches of 256 keep a cold cache from holding every text and vector at once.
         for batch in rows.chunks(256) {
             let texts = batch.iter().map(|(id, title, seq)| Ok(format!("{title}\n{}", memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or(""))))
@@ -704,9 +707,9 @@ impl Store {
             let tx = self.conn.transaction()?;
             // A sync running at the same time may have embedded some already; only rows inserted here count.
             recs.retain(|(id, v)| tx.execute("INSERT OR IGNORE INTO vectors(id, v) VALUES (?1, ?2)", params![id, v]).is_ok_and(|n| n == 1));
-            tx.execute("INSERT INTO vector_state(k, v) VALUES ('rows', ?1) ON CONFLICT(k) DO UPDATE SET v = v + excluded.v", [recs.len() as i64])?;
+            if fresh { tx.execute("UPDATE vector_state SET v = v + ?1 WHERE k = 'rows'", [recs.len() as i64])?; }
             tx.commit()?;
-            self.vec_append(&recs)?;
+            if fresh { self.vec_append(&recs)? }
         }
         if full { self.vec_rebuild()? }
         // The checkpoint only moves forward, so a slow sync that ends late cannot undo a newer one. A sync cut

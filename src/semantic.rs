@@ -44,7 +44,7 @@ pub fn installed() -> bool {
 }
 
 /// A linear layer: `rows` outputs over `cols` inputs, int8 weights at `off` in the shared buffer.
-struct Linear { off: usize, cols: usize, scale: Vec<f32>, bias: Vec<f32> }
+struct Linear { off: usize, cols: usize, scale: Vec<f32>, bias: Vec<f32>, gelu: bool }
 
 struct Layer { q: Linear, k: Linear, v: Linear, out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
 
@@ -81,7 +81,7 @@ impl Embedder {
         let layers = (0..LAYERS).map(|_| Layer {
             q: linear(&buf, &mut at, D, D, true), k: linear(&buf, &mut at, D, D, true), v: linear(&buf, &mut at, D, D, true), out: linear(&buf, &mut at, D, D, true),
             ln1: [floats(&buf, &mut at, D), floats(&buf, &mut at, D)],
-            up: linear(&buf, &mut at, FF, D, true), down: linear(&buf, &mut at, D, FF, true),
+            up: Linear { gelu: true, ..linear(&buf, &mut at, FF, D, true) }, down: linear(&buf, &mut at, D, FF, true),
             ln2: [floats(&buf, &mut at, D), floats(&buf, &mut at, D)],
         }).collect();
         ensure!(at == buf.len(), "{} is damaged; delete it and run mememory doctor --fix", path.display());
@@ -105,21 +105,21 @@ impl Embedder {
     /// the whole text and each layer's matrices are split across it by output rows.
     fn embed(&self, text: &str, threads: usize) -> Result<Vec<f32>> {
         use std::sync::{Arc, mpsc};
-        if threads <= 1 { return self.encode(text, &|ls, x, t| ls.iter().map(|l| self.rows(l, x, t, 0..l.bias.len())).collect()) }
+        if threads <= 1 { return self.encode(text, &|ls, x, t| { let q = quantize(x, t); ls.iter().map(|l| self.rows(l, &q, 0..l.bias.len())).collect() }) }
         let share = |rows: usize, p: usize| { let part = rows.div_ceil(threads); (p * part).min(rows)..((p + 1) * part).min(rows) };
         std::thread::scope(|s| {
             let (done_tx, done) = mpsc::channel::<(usize, Vec<Vec<f32>>)>();
-            let workers: Vec<mpsc::Sender<(Vec<&Linear>, Arc<Vec<f32>>, usize)>> = (0..threads).map(|p| {
-                let (tx, rx) = mpsc::channel::<(Vec<&Linear>, Arc<Vec<f32>>, usize)>();
+            let workers: Vec<mpsc::Sender<(Vec<&Linear>, Arc<Quant>)>> = (0..threads).map(|p| {
+                let (tx, rx) = mpsc::channel::<(Vec<&Linear>, Arc<Quant>)>();
                 let done = done_tx.clone();
-                s.spawn(move || for (ls, x, t) in rx {
-                    if done.send((p, ls.iter().map(|l| self.rows(l, &x, t, share(l.bias.len(), p))).collect())).is_err() { break }
+                s.spawn(move || for (ls, x) in rx {
+                    if done.send((p, ls.iter().map(|l| self.rows(l, &x, share(l.bias.len(), p))).collect())).is_err() { break }
                 });
                 tx
             }).collect();
             let out = self.encode(text, &|ls, x, t| {
-                let x = Arc::new(x.to_vec());
-                for w in &workers { let _ = w.send((ls.to_vec(), x.clone(), t)); }
+                let x = Arc::new(quantize(x, t));
+                for w in &workers { let _ = w.send((ls.to_vec(), x.clone())); }
                 let mut parts = vec![Vec::new(); threads];
                 for _ in 0..threads { if let Ok((p, out)) = done.recv() { parts[p] = out } }
                 ls.iter().enumerate().map(|(i, l)| {
@@ -169,8 +169,7 @@ impl Embedder {
             }
             add(&mut x, &run(&[&l.out], &ctx, t)[0]);
             norm(&mut x, &l.ln1);
-            let mut up = run(&[&l.up], &x, t).swap_remove(0);
-            for z in &mut up { *z = 0.5 * *z * (1.0 + erf(*z * std::f32::consts::FRAC_1_SQRT_2)) }
+            let up = run(&[&l.up], &x, t).swap_remove(0);
             add(&mut x, &run(&[&l.down], &up, t)[0]);
             norm(&mut x, &l.ln2);
         }
@@ -178,27 +177,16 @@ impl Embedder {
         Ok(x[..D].iter().map(|z| z / n).collect())
     }
 
-    /// Output rows `range` for every token, laid out token by token. Each weight row is widened once,
-    /// its scale folded in, and every token reuses it while it is hot.
-    fn rows(&self, l: &Linear, x: &[f32], t: usize, range: std::ops::Range<usize>) -> Vec<f32> {
-        let (n, c) = (range.len(), l.cols);
-        // Each token's activations become 12 bit integers with their own scale, so a product of two sums
-        // fits 32 bits over 1536 columns and the multiply adds run as integer pairs (pmaddwd).
-        let mut xq = vec![0i16; t * c];
-        let mut xs = vec![0f32; t];
-        for r in 0..t {
-            let row = &x[r * c..][..c];
-            let m = row.iter().fold(0f32, |a, v| a.max(v.abs()));
-            xs[r] = if m > 0.0 { m / 2047.0 } else { 1.0 };
-            let inv = 1.0 / xs[r];
-            for (q, v) in xq[r * c..][..c].iter_mut().zip(row) { *q = (v * inv + 0.5f32.copysign(*v)) as i16 }
-        }
+    /// Output rows `range` for every token, laid out token by token; a GELU layer applies it to its own rows.
+    fn rows(&self, l: &Linear, x: &Quant, range: std::ops::Range<usize>) -> Vec<f32> {
+        let (n, c, t) = (range.len(), l.cols, x.s.len());
         let mut y = vec![0f32; t * n];
         let mut w = [0i16; FF];
         for (k, o) in range.enumerate() {
             for (w, &b) in w.iter_mut().zip(&self.buf[l.off + o * c..][..c]) { *w = i16::from(b as i8) }
-            for r in 0..t { y[r * n + k] = dot_i16(&xq[r * c..][..c], &w[..c]) as f32 * xs[r] * l.scale[o] + l.bias[o] }
+            for r in 0..t { y[r * n + k] = dot_i16(&x.q[r * c..][..c], &w[..c]) as f32 * x.s[r] * l.scale[o] + l.bias[o] }
         }
+        if l.gelu { for z in &mut y { *z = 0.5 * *z * (1.0 + erf(*z * std::f32::consts::FRAC_1_SQRT_2)) } }
         y
     }
 
@@ -260,7 +248,7 @@ impl Embedder {
 fn linear(buf: &[u8], at: &mut usize, rows: usize, cols: usize, bias: bool) -> Linear {
     let scale = floats(buf, at, rows);
     let bias = if bias { floats(buf, at, rows) } else { vec![0.0; rows] };
-    let l = Linear { off: *at, cols, scale, bias };
+    let l = Linear { off: *at, cols, scale, bias, gelu: false };
     *at += rows * cols;
     l
 }
@@ -433,4 +421,22 @@ fn dot_i16(a: &[i16], b: &[i16]) -> i32 {
     let (b, _) = b.as_chunks::<16>();
     for (x, y) in a.iter().zip(b) { for i in 0..16 { acc[i] += i32::from(x[i]) * i32::from(y[i]) } }
     acc.iter().sum()
+}
+
+/// A layer input as 12 bit integers, one scale per token, so a product of two sums fits 32 bits over
+/// 1536 columns and the multiply adds run as integer pairs (pmaddwd).
+struct Quant { q: Vec<i16>, s: Vec<f32> }
+
+fn quantize(x: &[f32], t: usize) -> Quant {
+    let c = x.len() / t.max(1);
+    let mut q = vec![0i16; x.len()];
+    let mut s = vec![0f32; t];
+    for r in 0..t {
+        let row = &x[r * c..][..c];
+        let m = row.iter().fold(0f32, |a, v| a.max(v.abs()));
+        s[r] = if m > 0.0 { m / 2047.0 } else { 1.0 };
+        let inv = 1.0 / s[r];
+        for (q, v) in q[r * c..][..c].iter_mut().zip(row) { *q = (v * inv + 0.5f32.copysign(*v)) as i16 }
+    }
+    Quant { q, s }
 }

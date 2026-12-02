@@ -1,57 +1,347 @@
-//! Meaning search: Snowflake Arctic-embed-XS through ONNX, run locally. Vectors are a cache
-//! derived from current memories; without the model, search falls back to keywords.
-use anyhow::Result;
-use std::path::PathBuf;
+//! Meaning search: Snowflake Arctic Embed XS, a six layer BERT encoder run here in plain Rust over int8 weights.
+//! A query reads about 11 MB of weights and the vocabulary rows it uses, so it needs no runtime and starts in
+//! milliseconds. Vectors are a cache derived from current memories; without the model, search uses keywords.
+use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 
-/// Folder fastembed and hf-hub create for this model inside the cache directory.
-const MODEL_DIR: &str = "models--snowflake--snowflake-arctic-embed-xs";
+/// The published weights, pinned to one revision and checked by hash before use.
+const REPO: &str = "https://huggingface.co/Snowflake/snowflake-arctic-embed-xs/resolve/d8c86521100d3556476a063fc2342036d45c106f";
+const SOURCES: [(&str, &str); 2] = [
+    ("model.safetensors", "ee789e0b1d6ecbbd5ce37b474af556cc1a1319cee4417d9e3b11f82e90300706"),
+    ("vocab.txt", "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"),
+];
+/// The converted model: vocabulary, then int8 rows with one scale each.
+const FILE: &str = "arctic-embed-xs.i8";
+const MAGIC: &[u8; 8] = b"mememo1\n";
 /// The model was trained with this prefix on queries and none on documents.
 const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
 /// Weight of the keyword ranking against the meaning ranking in the fusion.
 /// Measured on 38 queries over a real 99-entry memory set (MRR 0.72 keyword only, 0.94 fused).
 pub const KEYWORD_WEIGHT: f64 = 0.35;
 
+const D: usize = 384;
+const FF: usize = 1536;
+const LAYERS: usize = 6;
+const HEADS: usize = 12;
+const MAX_TOKENS: usize = 512;
+const ROW: usize = 4 + D;
+const CLS: u32 = 101;
+const SEP: u32 = 102;
+const UNK: u32 = 100;
+
 pub fn cache_dir() -> PathBuf {
-    crate::setting("MEM_MODELS").map(PathBuf::from).unwrap_or_else(|| {
-        crate::xdg("XDG_DATA_HOME", ".local/share").join("mememory/models")
-    })
+    crate::setting("MEM_MODELS").map(PathBuf::from).unwrap_or_else(|| crate::xdg("XDG_DATA_HOME", ".local/share").join("mememory/models"))
 }
 
-/// True when the model files are on disk, so loading needs no network.
-pub fn installed() -> bool {
-    let snaps = cache_dir().join(MODEL_DIR).join("snapshots");
-    std::fs::read_dir(snaps).into_iter().flatten().flatten().any(|s| {
-        std::fs::read_dir(s.path()).into_iter().flatten().flatten().any(|f| f.file_name() == "tokenizer.json")
-            && walk_has_onnx(&s.path())
-    })
-}
+/// True when the converted model is on disk, so loading needs no network.
+pub fn installed() -> bool { cache_dir().join(FILE).is_file() }
 
-fn walk_has_onnx(dir: &std::path::Path) -> bool {
-    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-        let p = e.path();
-        if p.is_dir() { walk_has_onnx(&p) } else { p.extension().is_some_and(|x| x == "onnx") }
-    })
-}
+/// A linear layer: `rows` outputs over `cols` inputs, int8 weights at `off` in the shared buffer.
+struct Linear { off: usize, cols: usize, scale: Vec<f32>, bias: Vec<f32> }
 
-pub struct Embedder(fastembed::TextEmbedding);
+struct Layer { q: Linear, k: Linear, v: Linear, out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
+
+pub struct Embedder { vocab: HashMap<String, u32>, file: File, words: u64, buf: Vec<u8>, pos: Linear, kind: Vec<f32>, ln: [Vec<f32>; 2], layers: Vec<Layer> }
 
 impl Embedder {
-    /// Load the model; downloads it only when `download` is set.
+    /// Load the model; downloads and converts it first only when `download` is set.
     pub fn load(download: bool) -> Result<Option<Self>> {
-        if !download && !installed() { return Ok(None) }
-        let opts = fastembed::TextInitOptions::new(fastembed::EmbeddingModel::SnowflakeArcticEmbedXS)
-            .with_cache_dir(cache_dir())
-            .with_show_download_progress(false);
-        Ok(Some(Embedder(fastembed::TextEmbedding::try_new(opts)?)))
+        if !installed() {
+            if !download { return Ok(None) }
+            install()?;
+        }
+        let path = cache_dir().join(FILE);
+        let file = File::open(&path)?;
+        let mut head = [0u8; 12];
+        file.read_exact_at(&mut head, 0)?;
+        ensure!(&head[..8] == MAGIC, "{} is not a mememory model; run mememory doctor --fix", path.display());
+        let n = u32::from_le_bytes(head[8..12].try_into()?) as usize;
+        let mut text = vec![0u8; n];
+        file.read_exact_at(&mut text, 12)?;
+        let vocab: HashMap<String, u32> = String::from_utf8(text)?.split('\n').zip(0u32..).map(|(t, i)| (t.to_string(), i)).collect();
+        // Word rows are read one at a time when a text needs them; everything after them is read once.
+        let words = 12 + n as u64;
+        let mut buf = Vec::new();
+        let dense = words + (vocab.len() * ROW) as u64;
+        buf.resize((file.metadata()?.len() - dense) as usize, 0);
+        file.read_exact_at(&mut buf, dense)?;
+        let mut at = 0;
+        let pos = linear(&buf, &mut at, MAX_TOKENS, D, false);
+        let kind = floats(&buf, &mut at, D);
+        let ln = [floats(&buf, &mut at, D), floats(&buf, &mut at, D)];
+        let layers = (0..LAYERS).map(|_| Layer {
+            q: linear(&buf, &mut at, D, D, true), k: linear(&buf, &mut at, D, D, true), v: linear(&buf, &mut at, D, D, true), out: linear(&buf, &mut at, D, D, true),
+            ln1: [floats(&buf, &mut at, D), floats(&buf, &mut at, D)],
+            up: linear(&buf, &mut at, FF, D, true), down: linear(&buf, &mut at, D, FF, true),
+            ln2: [floats(&buf, &mut at, D), floats(&buf, &mut at, D)],
+        }).collect();
+        ensure!(at == buf.len(), "{} is damaged; delete it and run mememory doctor --fix", path.display());
+        Ok(Some(Embedder { vocab, file, words, buf, pos, kind, ln, layers }))
     }
 
-    pub fn documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> { Ok(self.0.embed(texts, None)?) }
+    /// Embed documents, one thread per core.
+    pub fn documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let this = &*self;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(texts.len().max(1));
+        let chunk = texts.len().div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            let parts: Vec<_> = texts.chunks(chunk).map(|c| s.spawn(move || c.iter().map(|t| this.embed(t)).collect::<Result<Vec<_>>>())).collect();
+            parts.into_iter().map(|p| p.join().map_err(|_| anyhow::anyhow!("an embedding thread failed"))?).collect::<Result<Vec<_>>>().map(|v| v.concat())
+        })
+    }
 
-    pub fn query(&mut self, q: &str) -> Result<Vec<f32>> { Ok(self.0.embed([format!("{QUERY_PREFIX}{q}")], None)?.remove(0)) }
+    pub fn query(&mut self, q: &str) -> Result<Vec<f32>> { self.embed(&format!("{QUERY_PREFIX}{q}")) }
+
+    /// The [CLS] vector of the encoder's last layer, unit length.
+    fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        let ids = self.tokens(text);
+        let t = ids.len();
+        let mut x = vec![0f32; t * D];
+        let mut row = [0u8; ROW];
+        for (i, &id) in ids.iter().enumerate() {
+            self.file.read_exact_at(&mut row, self.words + (id as usize * ROW) as u64)?;
+            let s = f32::from_le_bytes(row[..4].try_into()?);
+            let p = &self.buf[self.pos.off + i * D..][..D];
+            for j in 0..D { x[i * D + j] = s * f32::from(row[4 + j] as i8) + self.pos.scale[i] * f32::from(p[j] as i8) + self.kind[j] }
+        }
+        norm(&mut x, &self.ln);
+        let (dh, scale) = (D / HEADS, 1.0 / ((D / HEADS) as f32).sqrt());
+        let mut scores = vec![0f32; t];
+        for l in &self.layers {
+            let (q, k, v) = (self.apply(&l.q, &x, t), self.apply(&l.k, &x, t), self.apply(&l.v, &x, t));
+            let mut ctx = vec![0f32; t * D];
+            for h in 0..HEADS {
+                let r = h * dh..(h + 1) * dh;
+                for i in 0..t {
+                    let qi = &q[i * D..][r.clone()];
+                    for (j, s) in scores.iter_mut().enumerate() { *s = dot(qi, &k[j * D..][r.clone()]) * scale }
+                    let m = scores.iter().fold(f32::MIN, |a, &b| a.max(b));
+                    let z: f32 = scores.iter_mut().map(|s| { *s = (*s - m).exp(); *s }).sum();
+                    let c = &mut ctx[i * D..][r.clone()];
+                    for (j, s) in scores.iter().enumerate() { let a = s / z; for (c, v) in c.iter_mut().zip(&v[j * D..][r.clone()]) { *c += a * v } }
+                }
+            }
+            add(&mut x, &self.apply(&l.out, &ctx, t));
+            norm(&mut x, &l.ln1);
+            let mut up = self.apply(&l.up, &x, t);
+            for z in &mut up { *z = 0.5 * *z * (1.0 + erf(*z * std::f32::consts::FRAC_1_SQRT_2)) }
+            add(&mut x, &self.apply(&l.down, &up, t));
+            norm(&mut x, &l.ln2);
+        }
+        let n = x[..D].iter().map(|z| z * z).sum::<f32>().sqrt().max(1e-12);
+        Ok(x[..D].iter().map(|z| z / n).collect())
+    }
+
+    /// `x` (t rows of `l.cols`) through the layer. Each weight row is read once and met by every token while hot.
+    fn apply(&self, l: &Linear, x: &[f32], t: usize) -> Vec<f32> {
+        let rows = l.bias.len();
+        let mut y = vec![0f32; t * rows];
+        for o in 0..rows {
+            let w = &self.buf[l.off + o * l.cols..][..l.cols];
+            for r in 0..t { y[r * rows + o] = dot_i8(&x[r * l.cols..][..l.cols], w) * l.scale[o] + l.bias[o] }
+        }
+        y
+    }
+
+    /// BERT word pieces for lower case English: clean, split CJK, strip accents, split on spaces and
+    /// punctuation, then longest match first. Truncated to the model's 512 positions.
+    fn tokens(&self, text: &str) -> Vec<u32> {
+        use unicode_normalization::UnicodeNormalization;
+        let mut ids = vec![CLS];
+        let mut word = String::new();
+        let clean = text.chars().filter(|&c| !(c == '\0' || c == '\u{fffd}' || is_control(c)));
+        for c in clean.flat_map(|c| c.to_lowercase()).nfd().filter(|&c| !unicode_normalization::char::is_combining_mark(c)) {
+            if c.is_whitespace() || is_punct(c) || is_cjk(c) {
+                self.pieces(&word, &mut ids);
+                word.clear();
+                if !c.is_whitespace() { self.pieces(c.encode_utf8(&mut [0; 4]), &mut ids) }
+            } else { word.push(c) }
+            if ids.len() >= MAX_TOKENS - 1 { break }
+        }
+        self.pieces(&word, &mut ids);
+        ids.truncate(MAX_TOKENS - 1);
+        ids.push(SEP);
+        ids
+    }
+
+    fn pieces(&self, word: &str, ids: &mut Vec<u32>) {
+        if word.is_empty() { return }
+        if word.chars().count() > 100 { return ids.push(UNK) }
+        let mark = ids.len();
+        let mut start = 0;
+        while start < word.len() {
+            let found = word[start..].char_indices().map(|(i, c)| start + i + c.len_utf8()).rev().find_map(|end| {
+                let piece = if start == 0 { word[..end].to_string() } else { format!("##{}", &word[start..end]) };
+                self.vocab.get(&piece).map(|&id| (id, end))
+            });
+            let Some((id, end)) = found else { ids.truncate(mark); return ids.push(UNK) };
+            ids.push(id);
+            start = end;
+        }
+    }
+}
+
+/// Read a linear layer laid out as scales, then (when `bias`) biases, then int8 rows.
+fn linear(buf: &[u8], at: &mut usize, rows: usize, cols: usize, bias: bool) -> Linear {
+    let scale = floats(buf, at, rows);
+    let bias = if bias { floats(buf, at, rows) } else { vec![0.0; rows] };
+    let l = Linear { off: *at, cols, scale, bias };
+    *at += rows * cols;
+    l
+}
+
+fn floats(buf: &[u8], at: &mut usize, n: usize) -> Vec<f32> {
+    let v = buf[*at..*at + 4 * n].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    *at += 4 * n;
+    v
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) { for i in 0..8 { acc[i] += x[i] * y[i] } }
+    acc.iter().sum()
+}
+
+fn dot_i8(a: &[f32], w: &[u8]) -> f32 {
+    let mut acc = [0f32; 16];
+    for (x, y) in a.chunks_exact(16).zip(w.chunks_exact(16)) { for i in 0..16 { acc[i] += x[i] * f32::from(y[i] as i8) } }
+    acc.iter().sum()
+}
+
+fn add(x: &mut [f32], y: &[f32]) { for (a, b) in x.iter_mut().zip(y) { *a += b } }
+
+/// Layer norm over each row of `D` values.
+fn norm(x: &mut [f32], [g, b]: &[Vec<f32>; 2]) {
+    for r in x.chunks_exact_mut(D) {
+        let m = r.iter().sum::<f32>() / D as f32;
+        let v = r.iter().map(|z| (z - m) * (z - m)).sum::<f32>() / D as f32;
+        let s = 1.0 / (v + 1e-12).sqrt();
+        for i in 0..D { r[i] = (r[i] - m) * s * g[i] + b[i] }
+    }
+}
+
+/// Error function to within 1.5e-7 (Abramowitz and Stegun 7.1.26), for the exact GELU the model was trained with.
+fn erf(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+    let y = 1.0 - (((((1.061_405_4 * t - 1.453_152) * t) + 1.421_413_7) * t - 0.284_496_74) * t + 0.254_829_6) * t * (-x * x).exp();
+    y.copysign(x)
+}
+
+/// Control and format characters BERT drops; tab, newline and return count as spaces.
+fn is_control(c: char) -> bool {
+    !matches!(c, '\t' | '\n' | '\r') && (c.is_control() || matches!(c, '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'))
+}
+
+/// ASCII symbols and Unicode punctuation, each its own token.
+fn is_punct(c: char) -> bool {
+    c.is_ascii_punctuation() || matches!(c,
+        '\u{a1}' | '\u{a7}' | '\u{ab}' | '\u{b6}' | '\u{b7}' | '\u{bb}' | '\u{bf}' | '\u{37e}' | '\u{387}' | '\u{55a}'..='\u{55f}' | '\u{589}' | '\u{58a}'
+        | '\u{5be}' | '\u{5c0}' | '\u{5c3}' | '\u{5c6}' | '\u{5f3}' | '\u{5f4}' | '\u{609}' | '\u{60a}' | '\u{60c}' | '\u{60d}' | '\u{61b}' | '\u{61d}'..='\u{61f}'
+        | '\u{66a}'..='\u{66d}' | '\u{6d4}' | '\u{964}' | '\u{965}' | '\u{970}' | '\u{e4f}' | '\u{e5a}' | '\u{e5b}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{2043}'
+        | '\u{2045}'..='\u{2051}' | '\u{2053}'..='\u{205e}' | '\u{207d}' | '\u{207e}' | '\u{208d}' | '\u{208e}' | '\u{2308}'..='\u{230b}' | '\u{2329}' | '\u{232a}'
+        | '\u{2768}'..='\u{2775}' | '\u{27c5}' | '\u{27c6}' | '\u{27e6}'..='\u{27ef}' | '\u{2983}'..='\u{2998}' | '\u{29d8}'..='\u{29db}' | '\u{29fc}' | '\u{29fd}'
+        | '\u{2cf9}'..='\u{2cfc}' | '\u{2cfe}' | '\u{2cff}' | '\u{2e00}'..='\u{2e2e}' | '\u{2e30}'..='\u{2e4f}' | '\u{2e52}'..='\u{2e5d}' | '\u{3001}'..='\u{3003}'
+        | '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301f}' | '\u{3030}' | '\u{303d}' | '\u{30a0}' | '\u{30fb}' | '\u{fe10}'..='\u{fe19}' | '\u{fe30}'..='\u{fe52}'
+        | '\u{fe54}'..='\u{fe61}' | '\u{fe63}' | '\u{fe68}' | '\u{fe6a}' | '\u{fe6b}' | '\u{ff01}'..='\u{ff03}' | '\u{ff05}'..='\u{ff0a}' | '\u{ff0c}'..='\u{ff0f}'
+        | '\u{ff1a}' | '\u{ff1b}' | '\u{ff1f}' | '\u{ff20}' | '\u{ff3b}'..='\u{ff3d}' | '\u{ff3f}' | '\u{ff5b}' | '\u{ff5d}' | '\u{ff5f}'..='\u{ff65}')
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{20000}'..='\u{2a6df}' | '\u{2a700}'..='\u{2ceaf}' | '\u{f900}'..='\u{faff}' | '\u{2f800}'..='\u{2fa1f}')
+}
+
+/// Fetch the pinned files, check their hashes, convert them to the int8 model file, then drop the
+/// downloads and the model folder earlier versions kept.
+fn install() -> Result<()> {
+    let dir = cache_dir();
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!(".download-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let result = (|| {
+        for (name, sum) in SOURCES {
+            let path = tmp.join(name);
+            let ok = std::process::Command::new("curl").args(["--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--retry", "2", "--output"])
+                .arg(&path).arg(format!("{REPO}/{name}")).status().context("downloading the model needs curl")?.success();
+            ensure!(ok, "could not download {name}");
+            let got = hex(&Sha256::digest(std::fs::read(&path)?));
+            ensure!(got == sum, "{name} does not match its pinned hash");
+        }
+        let out = dir.join(format!(".{FILE}-{}", std::process::id()));
+        convert(&tmp.join("model.safetensors"), &tmp.join("vocab.txt"), &out)?;
+        std::fs::rename(&out, dir.join(FILE))?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    if result.is_ok() { let _ = std::fs::remove_dir_all(dir.join("models--snowflake--snowflake-arctic-embed-xs")); }
+    result
+}
+
+fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
+
+/// Write the model file: magic, vocabulary, word rows (scale then int8 values), then the dense part
+/// in the order `load` reads it. Each weight row gets its own scale, the largest magnitude over 127.
+fn convert(weights: &Path, vocab: &Path, out: &Path) -> Result<()> {
+    let b = std::fs::read(weights)?;
+    let n = u64::from_le_bytes(b[..8].try_into()?) as usize;
+    let head: serde_json::Value = serde_json::from_slice(&b[8..8 + n])?;
+    let get = |name: &str| -> Result<Vec<f32>> {
+        let t = &head[name];
+        ensure!(t["dtype"] == "F32", "{name} is not float32");
+        let (s, e) = (t["data_offsets"][0].as_u64().context(name.to_string())? as usize, t["data_offsets"][1].as_u64().context(name.to_string())? as usize);
+        Ok(b[8 + n + s..8 + n + e].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    };
+    let quant = |w: &[f32], cols: usize| -> (Vec<f32>, Vec<u8>) {
+        let mut scales = Vec::new();
+        let mut q = Vec::with_capacity(w.len());
+        for row in w.chunks_exact(cols) {
+            let s = row.iter().fold(0f32, |a, x| a.max(x.abs())) / 127.0;
+            scales.push(s);
+            q.extend(row.iter().map(|x| if s == 0.0 { 0 } else { (x / s).round().clamp(-127.0, 127.0) as i8 as u8 }));
+        }
+        (scales, q)
+    };
+    let mut f = Vec::new();
+    let put = |f: &mut Vec<u8>, v: &[f32]| f.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+    let words = std::fs::read_to_string(vocab)?;
+    let words = words.trim_end_matches('\n');
+    f.extend(MAGIC);
+    f.extend((words.len() as u32).to_le_bytes());
+    f.extend(words.as_bytes());
+    let (s, q) = quant(&get("embeddings.word_embeddings.weight")?, D);
+    ensure!(s.len() == words.split('\n').count(), "vocabulary and weights disagree");
+    for (s, row) in s.iter().zip(q.chunks_exact(D)) { f.extend(s.to_le_bytes()); f.extend(row) }
+    let lin = |f: &mut Vec<u8>, w: &str, cols: usize, bias: Option<&str>| -> Result<()> {
+        let (s, q) = quant(&get(w)?, cols);
+        put(f, &s);
+        if let Some(bias) = bias { put(f, &get(bias)?) }
+        f.extend(q);
+        Ok(())
+    };
+    lin(&mut f, "embeddings.position_embeddings.weight", D, None)?;
+    put(&mut f, &get("embeddings.token_type_embeddings.weight")?[..D]);
+    put(&mut f, &get("embeddings.LayerNorm.weight")?);
+    put(&mut f, &get("embeddings.LayerNorm.bias")?);
+    for l in 0..LAYERS {
+        let p = |s: &str| format!("encoder.layer.{l}.{s}");
+        for part in ["attention.self.query", "attention.self.key", "attention.self.value", "attention.output.dense"] {
+            lin(&mut f, &p(&format!("{part}.weight")), D, Some(&p(&format!("{part}.bias"))))?;
+        }
+        put(&mut f, &get(&p("attention.output.LayerNorm.weight"))?);
+        put(&mut f, &get(&p("attention.output.LayerNorm.bias"))?);
+        lin(&mut f, &p("intermediate.dense.weight"), D, Some(&p("intermediate.dense.bias")))?;
+        lin(&mut f, &p("output.dense.weight"), FF, Some(&p("output.dense.bias")))?;
+        put(&mut f, &get(&p("output.LayerNorm.weight"))?);
+        put(&mut f, &get(&p("output.LayerNorm.bias"))?);
+    }
+    std::fs::write(out, f)?;
+    Ok(())
 }
 
 pub fn to_blob(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
-
 
 /// Cosine against a stored little endian vector, read in place: no decoded copy per row.
 pub fn cosine_bytes(a: &[f32], b: &[u8]) -> f32 {

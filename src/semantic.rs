@@ -213,15 +213,22 @@ impl Embedder {
         y
     }
 
+    /// Token ids for `text`, for checking the tokenizer against a reference.
+    #[doc(hidden)]
+    pub fn token_ids(&self, text: &str) -> Vec<u32> { self.tokens(text) }
+
     /// BERT word pieces for lower case English: clean, split CJK, strip accents, split on spaces and
     /// punctuation, then longest match first. Truncated to the model's 512 positions.
     fn tokens(&self, text: &str) -> Vec<u32> {
+        use unicode_categories::UnicodeCategories;
         use unicode_normalization::UnicodeNormalization;
         let mut ids = vec![CLS];
         let mut word = String::new();
-        let clean = text.chars().filter(|&c| !(c == '\0' || c == '\u{fffd}' || is_control(c)));
-        for c in clean.flat_map(|c| c.to_lowercase()).nfd().filter(|&c| !unicode_normalization::char::is_combining_mark(c)) {
-            if c.is_whitespace() || is_punct(c) || is_cjk(c) {
+        // The reference order: drop control and format characters (tab, newline and return are spaces),
+        // decompose, drop nonspacing marks (accents), then lower case.
+        let clean = text.chars().filter(|&c| !(c == '\0' || c == '\u{fffd}' || (!matches!(c, '\t' | '\n' | '\r') && c.is_other())));
+        for c in clean.nfd().filter(|c| !c.is_mark_nonspacing()).flat_map(char::to_lowercase) {
+            if c.is_whitespace() || c.is_ascii_punctuation() || c.is_punctuation() || is_cjk(c) {
                 self.pieces(&word, &mut ids);
                 word.clear();
                 if !c.is_whitespace() { self.pieces(c.encode_utf8(&mut [0; 4]), &mut ids) }
@@ -312,25 +319,6 @@ fn erf(x: f32) -> f32 {
     let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
     let y = 1.0 - (((((1.061_405_4 * t - 1.453_152) * t) + 1.421_413_7) * t - 0.284_496_74) * t + 0.254_829_6) * t * (-x * x).exp();
     y.copysign(x)
-}
-
-/// Control and format characters BERT drops; tab, newline and return count as spaces.
-fn is_control(c: char) -> bool {
-    !matches!(c, '\t' | '\n' | '\r') && (c.is_control() || matches!(c, '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'))
-}
-
-/// ASCII symbols and Unicode punctuation, each its own token.
-fn is_punct(c: char) -> bool {
-    c.is_ascii_punctuation() || matches!(c,
-        '\u{a1}' | '\u{a7}' | '\u{ab}' | '\u{b6}' | '\u{b7}' | '\u{bb}' | '\u{bf}' | '\u{37e}' | '\u{387}' | '\u{55a}'..='\u{55f}' | '\u{589}' | '\u{58a}'
-        | '\u{5be}' | '\u{5c0}' | '\u{5c3}' | '\u{5c6}' | '\u{5f3}' | '\u{5f4}' | '\u{609}' | '\u{60a}' | '\u{60c}' | '\u{60d}' | '\u{61b}' | '\u{61d}'..='\u{61f}'
-        | '\u{66a}'..='\u{66d}' | '\u{6d4}' | '\u{964}' | '\u{965}' | '\u{970}' | '\u{e4f}' | '\u{e5a}' | '\u{e5b}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{2043}'
-        | '\u{2045}'..='\u{2051}' | '\u{2053}'..='\u{205e}' | '\u{207d}' | '\u{207e}' | '\u{208d}' | '\u{208e}' | '\u{2308}'..='\u{230b}' | '\u{2329}' | '\u{232a}'
-        | '\u{2768}'..='\u{2775}' | '\u{27c5}' | '\u{27c6}' | '\u{27e6}'..='\u{27ef}' | '\u{2983}'..='\u{2998}' | '\u{29d8}'..='\u{29db}' | '\u{29fc}' | '\u{29fd}'
-        | '\u{2cf9}'..='\u{2cfc}' | '\u{2cfe}' | '\u{2cff}' | '\u{2e00}'..='\u{2e2e}' | '\u{2e30}'..='\u{2e4f}' | '\u{2e52}'..='\u{2e5d}' | '\u{3001}'..='\u{3003}'
-        | '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301f}' | '\u{3030}' | '\u{303d}' | '\u{30a0}' | '\u{30fb}' | '\u{fe10}'..='\u{fe19}' | '\u{fe30}'..='\u{fe52}'
-        | '\u{fe54}'..='\u{fe61}' | '\u{fe63}' | '\u{fe68}' | '\u{fe6a}' | '\u{fe6b}' | '\u{ff01}'..='\u{ff03}' | '\u{ff05}'..='\u{ff0a}' | '\u{ff0c}'..='\u{ff0f}'
-        | '\u{ff1a}' | '\u{ff1b}' | '\u{ff1f}' | '\u{ff20}' | '\u{ff3b}'..='\u{ff3d}' | '\u{ff3f}' | '\u{ff5b}' | '\u{ff5d}' | '\u{ff5f}'..='\u{ff65}')
 }
 
 fn is_cjk(c: char) -> bool {

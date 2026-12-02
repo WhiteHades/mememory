@@ -159,13 +159,13 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Recall { query, min, limit } => for (h, s) in store.recall(&query.join(" "), limit, min)? { println!("{s:.2} {}: {}", h.name.unwrap_or_else(|| hex_id(h.id)), h.title) },
         Cmd::Sync => {
             let lines = sync_all(&mut store, &actor);
-            for line in &lines { println!("{line}") }
-            anyhow::ensure!(!lines.iter().any(|l| l.contains("sync failed")), "a memory folder did not sync; run sync again");
+            for (_, line) in &lines { println!("{line}") }
+            anyhow::ensure!(lines.iter().all(|l| l.0), "a memory folder did not sync; run sync again");
             return Ok(())
         }
         Cmd::Hook | Cmd::CodexNotify { .. } | Cmd::Serve | Cmd::Doctor { .. } => unreachable!(),
     }
-    if wrote { for line in sync_all(&mut store, &actor) { if line.contains("failed") { eprintln!("mem: {line}") } } }
+    if wrote { for (good, line) in sync_all(&mut store, &actor) { if !good { eprintln!("mem: {line}") } } }
     Ok(())
 }
 
@@ -340,12 +340,12 @@ fn scopes_of_key(key: &str) -> (Vec<String>, String) {
 }
 
 /// Bring every project memory folder in line with the store (and the store with any edits in them).
-fn sync_all(store: &mut Store, actor: &str) -> Vec<String> {
+fn sync_all(store: &mut Store, actor: &str) -> Vec<(bool, String)> {
     project_memory_dirs().into_iter().map(|(dir, key)| {
         let (scopes, tag) = scopes_of_key(&key);
         match store.sync_dir(actor, &dir, Some(&scopes), Some(&tag)) {
-            Ok((stored, exported)) => format!("{key}: {exported} exported{}", if stored > 0 { format!(", {stored} stored from files") } else { String::new() }),
-            Err(e) => format!("{key}: sync failed: {e:#}"),
+            Ok((stored, exported)) => (true, format!("{key}: {exported} exported{}", if stored > 0 { format!(", {stored} stored from files") } else { String::new() })),
+            Err(e) => (false, format!("{key}: sync failed: {e:#}")),
         }
     }).collect()
 }
@@ -669,7 +669,7 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
     // Shared memory folders.
     if !quick {
         if let Ok(mut store) = Store::open() {
-            for line in sync_all(&mut store, "doctor") { say(!line.contains("failed"), false, "memory folder", line) }
+            for (good, line) in sync_all(&mut store, "doctor") { say(good, false, "memory folder", line) }
         }
         // Old session markers: only names `session_file` makes, a file per session and a `.seen` folder;
         // anything else in the folder is left alone, and links are never followed.

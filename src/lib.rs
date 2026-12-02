@@ -343,13 +343,11 @@ impl Store {
             }
         };
         if let Some(t) = read()? && valid(&t) { return Ok(t.into_bytes()) }
-        // Creating or repairing the key is serialized on a lock beside the key itself (stores can share a key),
+        // Creating or repairing the key is serialized on a lock in the key's folder (stores can share a key),
         // and everything is read again under it, so a key another process just published is used, not refused.
         if let Some(dir) = self.key_path.parent() { private_dir(dir)? }
-        // The lock's name is a short digest of the key's, so it never equals the key and never outgrows a name limit.
-        let name = self.key_path.file_name().context("the key path names no file")?.as_encoded_bytes().to_vec();
-        let lock_name = format!(".key-{}.lock", hex(&Sha256::digest(&name)[..8]));
-        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(self.key_path.with_file_name(lock_name))?;
+        // One lock for the whole folder: every spelling of the key's name (a folder can ignore case) takes the same one.
+        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(self.key_path.with_file_name(".mememory-key.lock"))?;
         lock.lock()?;
         let events: i64 = self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
         let mut random = fs::File::open("/dev/urandom")?;

@@ -543,9 +543,9 @@ impl Store {
                                 let len = (end - at).min(2048);
                                 if f.read_exact_at(&mut buf[..len * VEC_REC], (at * VEC_REC) as u64).is_err() { break }
                                 at += len;
-                                for rec in buf[..len * VEC_REC].as_chunks::<VEC_REC>().0 {
-                                    let sc = semantic::cosine_bytes(q, &rec[8..]);
-                                    if sc >= min { best.push((sc, i64::from_le_bytes([rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7]]))); if best.len() >= 2 * pool { top(&mut best, pool) } }
+                                for (id, v) in buf[..len * VEC_REC].as_chunks::<VEC_REC>().0.iter().filter_map(|rec| rec.split_first_chunk::<8>()) {
+                                    let sc = semantic::cosine_bytes(q, v);
+                                    if sc >= min { best.push((sc, i64::from_le_bytes(*id))); if best.len() >= 2 * pool { top(&mut best, pool) } }
                                 }
                             }
                             top(&mut best, pool);

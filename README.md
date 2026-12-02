@@ -51,6 +51,14 @@ Agents get memory without being asked:
 3. Prompts and notable commands, such as pushes and pull request actions, are logged as `event` memories.
 4. Each Claude Code project folder keeps a memory file per memory, synced both ways, so an edit there becomes a new version.
 
+### Viewer
+
+`viewer/` is a desktop window onto the same store, built with [Rune](https://github.com/anomalyco/rune): every current memory in a list you can search and filter by kind, the chosen one with its body, links and earlier versions, and the store's stats. It writes no memories. It is a separate crate, so the command line tool never builds its GPU stack.
+
+```sh
+cargo run --release --manifest-path viewer/Cargo.toml
+```
+
 ## Design
 
 1. **Fixed context size.** The brief, the session start context and the `MEMORY.md` index each fit a token budget. Whatever does not fit is folded into one line per kind that names it, so every memory stays reachable while the context stays the same size at any number of memories. With 3,000 memories the index is 517 tokens instead of 68,800.

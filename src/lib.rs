@@ -15,20 +15,22 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const VERSION: i64 = 5;
+const REPLAY_SCHEMA: &str = r#"
+CREATE TABLE memories(id INTEGER PRIMARY KEY, name TEXT, kind TEXT NOT NULL, title TEXT NOT NULL,
+  tags TEXT NOT NULL DEFAULT '', valid_from INTEGER NOT NULL, valid_to INTEGER, superseded_by INTEGER, seq INTEGER NOT NULL);
+CREATE UNIQUE INDEX memories_name ON memories(name) WHERE name IS NOT NULL AND valid_to IS NULL;
+CREATE TABLE links(src INTEGER NOT NULL, rel TEXT NOT NULL, dst INTEGER NOT NULL, PRIMARY KEY(src, rel, dst)) WITHOUT ROWID;
+CREATE INDEX links_dst ON links(dst, rel, src);
+"#;
 const SCHEMA: &str = r#"
 CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE events(seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL,
   op TEXT NOT NULL, body BLOB NOT NULL, mac BLOB NOT NULL);
 CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'events are append only'); END;
 CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'events are append only'); END;
-CREATE TABLE memories(id INTEGER PRIMARY KEY, name TEXT, kind TEXT NOT NULL, title TEXT NOT NULL,
-  tags TEXT NOT NULL DEFAULT '', valid_from INTEGER NOT NULL, valid_to INTEGER, superseded_by INTEGER, seq INTEGER NOT NULL);
-CREATE UNIQUE INDEX memories_name ON memories(name) WHERE name IS NOT NULL AND valid_to IS NULL;
 CREATE INDEX memories_sup ON memories(superseded_by) WHERE superseded_by IS NOT NULL;
 CREATE INDEX memories_facts ON memories(kind, seq, name, title, tags, valid_from, valid_to) WHERE valid_to IS NULL AND kind != 'event';
 CREATE INDEX memories_seq ON memories(seq);
-CREATE TABLE links(src INTEGER NOT NULL, rel TEXT NOT NULL, dst INTEGER NOT NULL, PRIMARY KEY(src, rel, dst)) WITHOUT ROWID;
-CREATE INDEX links_dst ON links(dst, rel, src);
 CREATE VIRTUAL TABLE fts USING fts5(title, body, tags, name, content='', contentless_delete=1, detail=column, tokenize='porter unicode61');
 CREATE VIRTUAL TABLE fts_events USING fts5(title, body, tags, name, content='', contentless_delete=1, detail=column, tokenize='porter unicode61');
 "#;
@@ -277,7 +279,7 @@ impl Store {
         let legacy = conn.query_row("SELECT 1 FROM pragma_table_info('events') WHERE name='prev'", [], |_| Ok(())).optional()?.is_some();
         match (version, tables) {
             (VERSION, _) => {}
-            (0, 0) => conn.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;"))?,
+            (0, 0) => conn.execute_batch(&format!("BEGIN IMMEDIATE; {REPLAY_SCHEMA} {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;"))?,
             // Version 5 keeps every column the brief, exports and fact lists read in the facts index, ordered by kind then
             // time, so they read one compact index instead of rows scattered among the events.
             (3 | 4, _) => conn.execute_batch("BEGIN IMMEDIATE; DROP INDEX IF EXISTS memories_facts;
@@ -967,10 +969,11 @@ impl Store {
         let key = self.key()?;
         let anchor = read_anchor(&self.anchor_path())?;
         let tx = self.conn.transaction()?;
-        // The replay rebuilds memories and links in full, and only the row ids of the search tables, which is all
-        // that is compared; event bodies stay in the real file, so memory stays small at any log size.
         let replay = Connection::open_in_memory()?;
-        replay.execute_batch(&SCHEMA.lines().map(|l| if l.starts_with("CREATE VIRTUAL TABLE fts ") { "CREATE TABLE fts(rowid INTEGER PRIMARY KEY);" } else if l.starts_with("CREATE VIRTUAL TABLE fts_events ") { "CREATE TABLE fts_events(rowid INTEGER PRIMARY KEY);" } else { l }).collect::<Vec<_>>().join("\n"))?;
+        replay.execute_batch(REPLAY_SCHEMA)?;
+        // Each search row has its memory id, including retired and superseded memories.
+        replay.execute_batch("CREATE VIEW fts AS SELECT id AS rowid FROM memories WHERE kind != 'event';
+            CREATE VIEW fts_events AS SELECT id AS rowid FROM memories WHERE kind = 'event';")?;
         // An anchor at the empty chain is the one published before the first write; any later log extends it.
         let (mut head, mut seen, mut anchored) = ([0u8; 32], 0i64, anchor.as_ref().is_some_and(|(s, h)| *s == 0 && h == GENESIS));
         // The replay is private and thrown away, so one transaction holds all of it instead of one per statement.
@@ -979,21 +982,25 @@ impl Store {
             let mut stmt = tx.prepare("SELECT seq, at, actor, op, body, mac FROM events ORDER BY seq")?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
-                let (seq, at, actor, op, stored, mac): (i64, i64, String, String, Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
+                let (seq, at) = (r.get(0)?, r.get(1)?);
+                let actor = r.get_ref(2)?.as_str()?;
+                let op = r.get_ref(3)?.as_str()?;
+                let stored = r.get_ref(4)?.as_blob()?;
+                let mac = r.get_ref(5)?.as_blob()?;
                 ensure!(seq == seen + 1, "event {} is missing", seen + 1);
-                let raw = unpack(&stored)?;
-                let (next, sig) = chain(&key, &head, seq, at, &actor, &op, &raw);
+                let raw = unpack(stored)?;
+                let (next, sig) = chain(&key, &head, seq, at, actor, op, &raw);
                 ensure!(sig[..] == mac[..], "event {seq}: content, order or signature changed after it was written");
                 (head, seen) = (next, seq);
                 if let Some((s, h)) = &anchor && *s == seq { anchored |= *h == hex(&head) }
-                apply(&replay, seq, at, &op, &serde_json::from_slice(&raw)?, false)?;
+                apply(&replay, seq, at, op, &serde_json::from_slice(&raw)?, false)?;
             }
         }
         ensure!(anchored || (anchor.is_none() && (seen == 0 || !anchor_required)), "the anchor is missing for a log with events, or the log is older than the last write recorded outside it (rolled back or truncated)");
         let stored: Option<Vec<u8>> = tx.query_row("SELECT v FROM meta WHERE k='head'", [], |r| r.get(0)).optional()?;
         ensure!(seen == 0 || stored.as_deref() == Some(&head[..]), "log head does not match its events");
         for q in ["SELECT * FROM memories ORDER BY id", "SELECT * FROM links ORDER BY src, rel, dst", "SELECT rowid FROM fts ORDER BY rowid", "SELECT rowid FROM fts_events ORDER BY rowid"] {
-            ensure!(digest(&tx, q)? == digest(&replay, q)?, "derived data differs from a replay of the log ({q})");
+            ensure!(rows_match(&tx, &replay, q)?, "derived data differs from a replay of the log ({q})");
         }
         let ok: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         ensure!(ok == "ok", "sqlite integrity_check: {ok}");
@@ -1458,26 +1465,28 @@ impl Usage {
     }
 }
 
-/// Order-sensitive SHA-256 over every value a query returns.
-fn digest(conn: &Connection, sql: &str) -> Result<[u8; 32]> {
-    let mut h = Sha256::new();
-    let mut stmt = conn.prepare(sql)?;
-    let n = stmt.column_count();
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        // Each value as a type tag, a length where it varies, then its raw bytes: no text formatting per value.
-        for i in 0..n {
-            match r.get_ref(i)? {
-                rusqlite::types::ValueRef::Null => h.update([0]),
-                rusqlite::types::ValueRef::Integer(v) => { h.update([1]); h.update(v.to_le_bytes()) }
-                rusqlite::types::ValueRef::Real(v) => { h.update([2]); h.update(v.to_le_bytes()) }
-                rusqlite::types::ValueRef::Text(t) => { h.update([3]); h.update((t.len() as u64).to_le_bytes()); h.update(t) }
-                rusqlite::types::ValueRef::Blob(b) => { h.update([4]); h.update((b.len() as u64).to_le_bytes()); h.update(b) }
-            }
+fn rows_match(stored: &Connection, replay: &Connection, sql: &str) -> Result<bool> {
+    use rusqlite::types::ValueRef;
+    let mut stored = stored.prepare(sql)?;
+    let mut replay = replay.prepare(sql)?;
+    let columns = replay.column_count();
+    if stored.column_count() != columns { return Ok(false) }
+    let mut stored = stored.query([])?;
+    let mut replay = replay.query([])?;
+    loop {
+        let (a, b) = match (stored.next()?, replay.next()?) {
+            (Some(a), Some(b)) => (a, b),
+            (None, None) => return Ok(true),
+            _ => return Ok(false),
+        };
+        for i in 0..columns {
+            let equal = match (a.get_ref(i)?, b.get_ref(i)?) {
+                (ValueRef::Real(x), ValueRef::Real(y)) => x.to_bits() == y.to_bits(),
+                (x, y) => x == y,
+            };
+            if !equal { return Ok(false) }
         }
-        h.update([0x1e]);
     }
-    Ok(h.finalize().into())
 }
 
 fn valid_word(s: &str) -> bool { !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && !looks_secret(s) }
@@ -1520,7 +1529,7 @@ fn append(conn: &Connection, key: &[u8], actor: &str, op: &str, body: &Value, at
 }
 
 /// Apply one event to the derived tables. Used by writes and by replay.
-/// With `text` false the search tables keep only row ids, which is all verify compares.
+/// Replay derives the search row ids from the reconstructed memories.
 fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value, text: bool) -> Result<()> {
     let i = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64);
     match op {
@@ -1547,8 +1556,10 @@ fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value, text: bool) 
             all.sort();
             all.dedup();
             conn.prepare_cached("UPDATE memories SET tags=?2 WHERE id=?1")?.execute(params![id, all.join(" ")])?;
-            let body = if text { memory_record(conn, id, mseq)?["body"].as_str().unwrap_or("").to_string() } else { String::new() };
-            index(conn, id, &kind, &title, &body, &all.join(" "), name.as_deref(), true, text)?;
+            if text {
+                let rec = memory_record(conn, id, mseq)?;
+                index(conn, id, &kind, &title, rec["body"].as_str().unwrap_or(""), &all.join(" "), name.as_deref(), true)?;
+            }
         }
         other => bail!("unknown event op {other}"),
     }
@@ -1564,14 +1575,14 @@ fn insert_memory(conn: &Connection, seq: i64, at: i64, r: &Value, text: bool) ->
     for l in r["links"].as_array().into_iter().flatten() {
         conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) VALUES (?1,?2,?3)")?.execute(params![id, l[0].as_str(), l[1].as_i64()])?;
     }
-    index(conn, id, kind, title, r["body"].as_str().unwrap_or(""), &tags, name, false, text)
+    if text { index(conn, id, kind, title, r["body"].as_str().unwrap_or(""), &tags, name, false)? }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn index(conn: &Connection, id: i64, kind: &str, title: &str, body: &str, tags: &str, name: Option<&str>, replace: bool, text: bool) -> Result<()> {
+fn index(conn: &Connection, id: i64, kind: &str, title: &str, body: &str, tags: &str, name: Option<&str>, replace: bool) -> Result<()> {
     let table = if kind == "event" { "fts_events" } else { "fts" };
     if replace { conn.prepare_cached(&format!("DELETE FROM {table} WHERE rowid=?1"))?.execute([id])?; }
-    if !text { conn.prepare_cached(&format!("INSERT INTO {table}(rowid) VALUES (?1)"))?.execute([id])?; return Ok(()) }
     conn.prepare_cached(&format!("INSERT INTO {table}(rowid, title, body, tags, name) VALUES (?1,?2,?3,?4,?5)"))?.execute(params![id, title, body, tags, name.unwrap_or("")])?;
     Ok(())
 }

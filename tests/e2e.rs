@@ -109,6 +109,11 @@ fn end_to_end() {
     }
 
     std::fs::copy(dir.join("newer.db"), dir.join("m.db")).unwrap();
+    sqlite(&dir.join("m.db"), "DELETE FROM fts WHERE rowid=(SELECT id FROM memories WHERE superseded_by IS NOT NULL LIMIT 1)");
+    let (good, text) = mem(&dir, &["verify"]);
+    assert!(!good && text.contains("SELECT rowid FROM fts "), "missing search row for an old version: {text}");
+
+    std::fs::copy(dir.join("newer.db"), dir.join("m.db")).unwrap();
     sqlite(&dir.join("m.db"), "DROP TRIGGER events_no_update; UPDATE events SET at = at + 1 WHERE seq = 1;");
     let (good, text) = mem(&dir, &["verify"]);
     assert!(!good && text.contains("event 1"), "tampering detected: {text}");

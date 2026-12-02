@@ -339,5 +339,46 @@ fn isolated_start() {
     child.stdin.take().unwrap().write_all(br#"{"hook_event_name":"SessionStart","session_id":"iso","cwd":"/tmp/work/iso"}"#).unwrap();
     assert!(child.wait().unwrap().success());
     assert!(!claude.join("projects").exists(), "an isolated store left the real memory folders alone");
+    let spool = dir.join("m.db.spool");
+    let queued = |n: u64| format!("{n:020}-{n:032x}");
+    std::fs::create_dir_all(&spool).unwrap();
+    let later = ["add", "--kind", "fact", "--title", "later"];
+    for round in 0..2 {
+        // The two identical events start at different IDs and meet during probing.
+        for (file, body, id) in [(1, "blocker", 0xae4f929e6ea9_i64), (2, "repeat", 0xae4f929e6eaa),
+                                 (3, "repeat", 0xae4f929e6ea9), (5, "third", 0x6295a599c118)] {
+            let event = serde_json::json!({"actor":"e2e","at":42,"rec":{"id":id,"kind":"event","title":"queued","body":body,"tags":[]}});
+            std::fs::write(spool.join(queued(file)), event.to_string()).unwrap();
+            if round == 0 && file == 3 {
+                let mut invalid = event;
+                invalid["at"] = serde_json::Value::Null;
+                std::fs::write(spool.join(queued(4)), invalid.to_string()).unwrap();
+            }
+        }
+        assert_eq!(ok(&dir, &later).trim(), if round == 0 { "ae4f929e6eac" } else { "ae4f929e6eac (exists)" });
+        assert_eq!(ok(&dir, &["search", "--kind", "event", "repeat"]).lines().count(), 2);
+        assert!(spool.join(format!(".bad-{}", queued(4))).is_file());
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 1);
+        assert!(ok(&dir, &["verify"]).starts_with("ok: 5 events"));
+    }
+    assert_eq!(ok(&dir, &later).trim(), "ae4f929e6eac (exists)");
+    let db = rusqlite::Connection::open(dir.join("m.db")).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM queue_receipts", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+    let changed = ok(&dir, &["update", "ae4f929e6eac", "--title", "changed"]);
+    assert_eq!(changed.trim(), "6295a599c119");
+    assert_eq!(ok(&dir, &["update", changed.trim(), "--title", "changed"]), changed);
+    assert_eq!(ok(&dir, &["add", "--kind", "fact", "--title", "changed"]).trim(), "6295a599c119 (exists)");
+    assert!(ok(&dir, &["verify"]).starts_with("ok: 6 events"));
+    let legacy = r#"{"actor":"e2e","at":42,"rec":{"id":17,"kind":"event","title":"old","body":"","tags":[]}}"#;
+    let old = &spool;
+    for _ in 0..2 {
+        std::fs::write(old.join(format!("{:020}-{:012x}", 6, 6)), legacy).unwrap();
+        ok(&dir, &later);
+        assert!(ok(&dir, &["verify"]).starts_with("ok: 7 events"));
+        ok(&dir, &later);
+    }
+    std::fs::write(spool.join(queued(7)), legacy).unwrap();
+    ok(&dir, &later);
+    assert!(ok(&dir, &["verify"]).starts_with("ok: 8 events"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

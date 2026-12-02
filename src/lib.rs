@@ -975,7 +975,10 @@ impl Store {
         // The manifest keeps, per file this store wrote or read, its hash, size and change time, and `seq`, the newest
         // event already exported. A file with the same size and time is unchanged, so a sync reads only what changed
         // and writes only memories newer than `seq`.
-        let old: Value = fs::read_to_string(dir.join(".mem-export.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        // A manifest of the wrong shape counts as none, so every file is read again and nothing is taken as settled.
+        let old: Value = fs::read_to_string(dir.join(".mem-export.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .filter(|v| v["files"].is_object() && v["seq"].is_i64() && (v.get("keep").is_none() || v["keep"].as_array().is_some_and(|k| k.iter().all(Value::is_string))))
+            .unwrap_or(Value::Null);
         let known = old.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
         let since = old.get("seq").and_then(Value::as_i64);
         // The mark is read before anything else, so a write that lands during this sync stays newer than it.
@@ -1001,7 +1004,10 @@ impl Store {
                 if kept_before.contains(&file) { keep.insert(file); }
                 continue
             };
-            let Some((front, body)) = split_frontmatter(&text) else { if seen.is_some() { rewrite.insert(file); } else { keep.insert(file); } continue };
+            let Some((front, body)) = split_frontmatter(&text) else {
+                if seen.is_some() && text.trim().is_empty() { rewrite.insert(file); } else { keep.insert(file); }
+                continue
+            };
             let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(yaml_unstr));
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
             let name = get("name").filter(|n| valid_word(n)).unwrap_or(stem);
@@ -1050,7 +1056,8 @@ impl Store {
             files.insert(file, json!([hash, st]));
         }
         // Rewritten only when a file changed: an older `seq` is always safe, it only means a few more checks next time.
-        if since.is_none() || files != known || keep != kept_before {
+        // Also rewritten when the mark falls 1,000 events behind, so the next sync reads few events for names that left.
+        if since.is_none_or(|s| upto - s > 1000) || files != known || keep != kept_before {
             let mut keep: Vec<_> = keep.into_iter().collect();
             keep.sort();
             write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": upto, "files": files, "keep": keep}).to_string())?;
@@ -1100,17 +1107,20 @@ impl Store {
             fit_named(rows, if footer { max - FOOTER.len() - 1 } else { max }, line)
         };
         if footer { lines.push(FOOTER.into()) }
-        write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
+        // Files first and the index last, so an index never names a file not yet written. A file sync keeps (a
+        // refused edit, a note with no header) is never written over.
         let mut written = std::collections::HashSet::new();
         for name in &named {
             let Some((kind, id, title, seq)) = meta.get(name) else { continue };
             let file = format!("{name}.md");
+            if keep.is_some_and(|k| k.contains(&file)) { written.insert(file); continue }
             if since.is_none_or(|w| *seq > w) || rewrite.contains(&file) || tagged.contains(id) || !dir.join(&file).exists() {
                 let body = memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
                 write_if_changed(&dir.join(&file), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(title)))?;
             }
             written.insert(file);
         }
+        write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
         // Files of memories not named in the index go. A current name is one indexed lookup. A name only in history
         // would need the whole log, so a plain export checks those together in one pass. A sync never needs that
         // pass: every file it saw changed was stored (so its name is current) or is in `keep`, and a file the last
@@ -1551,9 +1561,14 @@ fn top(best: &mut Vec<(f32, i64)>, n: usize) {
 }
 
 /// An exclusive lock on a memory folder, held until the returned file closes. The lock file is never followed
-/// through a link.
+/// through a link or waited on as a pipe, and another sync is waited for two seconds at most.
 fn folder_lock(dir: &Path) -> Result<fs::File> {
-    let f = fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(dir.join(".mem-export.lock"))?;
-    f.lock()?;
-    Ok(f)
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    let f = fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(flags).open(dir.join(".mem-export.lock"))?;
+    ensure!(f.metadata()?.is_file(), "{} is not a regular file", dir.join(".mem-export.lock").display());
+    for _ in 0..200 {
+        if f.try_lock().is_ok() { return Ok(f) }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    bail!("another sync of {} is still running", dir.display())
 }

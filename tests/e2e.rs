@@ -157,6 +157,9 @@ fn shared_folders() {
     std::fs::write(other.join("plain-notes.md"), "my own notes\n").unwrap();
     for _ in 0..2 { run(&["sync"], None); }
     assert!(std::fs::read_to_string(other.join("far-0.md")).is_ok_and(|t| t.contains("ghp_")), "refused edit kept");
+    run(&["update", "far-0", "--body", "a newer body"], None);
+    run(&["sync"], None);
+    assert!(std::fs::read_to_string(other.join("far-0.md")).is_ok_and(|t| t.contains("ghp_")), "a newer version never writes over a refused edit");
     assert!(other.join("plain-notes.md").exists(), "plain note kept");
     // Session start already repaired the wiring; an app update that rewrites the files drops it again,
     // and doctor restores the hooks and MCP entries while leaving other tools' entries and options alone.

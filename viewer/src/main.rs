@@ -95,7 +95,7 @@ impl State {
 
 fn load(path: PathBuf) -> Result<Loaded, String> {
     let store = mememory::Store::open_read(path.clone()).map_err(|e| format!("{e:#}"))?;
-    let facts = store.facts(&[], 0).map_err(|e| e.to_string())?;
+    let facts = store.facts(&[], 0, usize::MAX, |_| true).map_err(|e| e.to_string())?;
     let items = facts.into_iter()
         .map(|f| Item::new(mememory::hex_id(f.id), f.name.unwrap_or_default(), f.kind, f.title, f.tags)).collect();
     Ok(Loaded { items, path })

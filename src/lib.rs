@@ -212,6 +212,9 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
 }
 
 /// Create a directory as private only when this call creates it.
+/// The folder holding `path`: "." for a bare file name, which has an empty parent.
+fn folder(path: &Path) -> &Path { path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")) }
+
 fn private_dir(dir: &Path) -> Result<()> {
     if !dir.exists() {
         fs::create_dir_all(dir)?;
@@ -232,7 +235,7 @@ fn write_private(path: &Path, data: &[u8], durable: bool) -> Result<()> {
     if durable { f.sync_all()? }
     fs::rename(tmp, path)?;
     // The rename lives in the directory, so sync it too, or a power cut can bring back the old file.
-    if durable && let Some(dir) = path.parent() { fs::File::open(dir)?.sync_all()?; }
+    if durable { fs::File::open(folder(path))?.sync_all()?; }
     Ok(())
 }
 
@@ -263,7 +266,7 @@ impl Store {
     pub fn open() -> Result<Self> { Self::open_at(db_path()) }
 
     pub fn open_at(path: PathBuf) -> Result<Self> {
-        if let Some(dir) = path.parent() { private_dir(dir)? }
+        private_dir(folder(&path))?;
         if !path.exists() {
             match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
                 Ok(_) => {}
@@ -345,11 +348,11 @@ impl Store {
         if let Some(t) = read()? && valid(&t) { return Ok(t.into_bytes()) }
         // Creating or repairing the key is serialized on a lock in the key's folder (stores can share a key),
         // and everything is read again under it, so a key another process just published is used, not refused.
-        if let Some(dir) = self.key_path.parent() { private_dir(dir)? }
+        private_dir(folder(&self.key_path))?;
         // The lock is the key's folder itself: every spelling of the key's name (a folder can ignore case) takes the
         // same one, and no file is made that a key could be named after.
-        let folder = self.key_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let lock = fs::File::open(folder).with_context(|| format!("could not open {}", folder.display()))?;
+        let dir = folder(&self.key_path);
+        let lock = fs::File::open(dir).with_context(|| format!("could not open {}", dir.display()))?;
         lock.lock()?;
         let events: i64 = self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
         let mut random = fs::File::open("/dev/urandom")?;
@@ -393,7 +396,7 @@ impl Store {
         };
         if placed.is_err() { let _ = fs::remove_file(&tmp); }
         placed?;
-        if let Some(dir) = self.key_path.parent() { fs::File::open(dir)?.sync_all()? }
+        fs::File::open(folder(&self.key_path))?.sync_all()?;
         match read()? {
             Some(t) if valid(&t) => Ok(t.into_bytes()),
             _ => bail!("the signing key at {} could not be read back", self.key_path.display()),
@@ -1325,7 +1328,7 @@ impl Store {
     /// Sealed logs, oldest first: `<db>.usage.<nanoseconds>-<pid>`, each name used once, regular files only.
     fn usage_segments(&self) -> Result<Vec<(String, PathBuf)>> {
         let base = format!("{}.usage.", self.path.file_name().unwrap_or_default().to_string_lossy());
-        let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let dir = folder(&self.path);
         let mut out: Vec<(String, PathBuf)> = fs::read_dir(dir)?.flatten().filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             let seg = name.strip_prefix(&base)?;

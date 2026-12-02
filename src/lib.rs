@@ -942,14 +942,16 @@ impl Store {
 
     fn check(&mut self, anchor_required: bool) -> Result<String> {
         let key = self.key()?;
-        let anchor = read_anchor(&self.anchor_path())?.map(|(s, h)| format!("{s} {h}\n"));
+        let anchor = read_anchor(&self.anchor_path())?;
         let tx = self.conn.transaction()?;
         // The replay rebuilds memories and links in full, and only the row ids of the search tables, which is all
         // that is compared; event bodies stay in the real file, so memory stays small at any log size.
         let replay = Connection::open_in_memory()?;
         replay.execute_batch(&SCHEMA.lines().map(|l| if l.starts_with("CREATE VIRTUAL TABLE fts ") { "CREATE TABLE fts(rowid INTEGER PRIMARY KEY);" } else if l.starts_with("CREATE VIRTUAL TABLE fts_events ") { "CREATE TABLE fts_events(rowid INTEGER PRIMARY KEY);" } else { l }).collect::<Vec<_>>().join("\n"))?;
         // An anchor at the empty chain is the one published before the first write; any later log extends it.
-        let (mut head, mut seen, mut anchored) = ([0u8; 32], 0i64, anchor.as_deref() == Some(&format!("0 {GENESIS}\n")));
+        let (mut head, mut seen, mut anchored) = ([0u8; 32], 0i64, anchor.as_ref().is_some_and(|(s, h)| *s == 0 && h == GENESIS));
+        // The replay is private and thrown away, so one transaction holds all of it instead of one per statement.
+        replay.execute_batch("BEGIN")?;
         {
             let mut stmt = tx.prepare("SELECT seq, at, actor, op, body, mac FROM events ORDER BY seq")?;
             let mut rows = stmt.query([])?;
@@ -960,7 +962,7 @@ impl Store {
                 let (next, sig) = chain(&key, &head, seq, at, &actor, &op, &raw);
                 ensure!(sig[..] == mac[..], "event {seq}: content, order or signature changed after it was written");
                 (head, seen) = (next, seq);
-                if let Some(a) = &anchor { anchored |= *a == format!("{seq} {}\n", hex(&head)) }
+                if let Some((s, h)) = &anchor && *s == seq { anchored |= *h == hex(&head) }
                 apply(&replay, seq, at, &op, &serde_json::from_slice(&raw)?, false)?;
             }
         }
@@ -1378,7 +1380,17 @@ fn pack(raw: &[u8]) -> Result<Vec<u8>> {
 fn unpack(stored: &[u8]) -> Result<Vec<u8>> {
     match stored.split_first() {
         Some((0, rest)) => Ok(rest.to_vec()),
-        Some((1, rest)) => Ok(zstd::stream::decode_all(rest)?),
+        Some((1, rest)) => {
+            // One context per thread: making one per event cost most of a replay's decompression time.
+            thread_local! { static DCTX: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) }; }
+            match zstd::zstd_safe::get_frame_content_size(rest) {
+                Ok(Some(n)) if n <= 64 << 20 => DCTX.with_borrow_mut(|d| {
+                    let d = match d { Some(d) => d, None => d.insert(zstd::bulk::Decompressor::new()?) };
+                    Ok(d.decompress(rest, n as usize)?)
+                }),
+                _ => Ok(zstd::stream::decode_all(rest)?),
+            }
+        }
         _ => bail!("unknown body encoding"),
     }
 }

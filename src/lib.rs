@@ -1167,7 +1167,24 @@ fn wiki_links(body: &str) -> Vec<String> {
 }
 
 fn yaml_str(s: &str) -> String {
-    if s.contains(['"', ':', '#']) || s.starts_with(['-', '[', '{', '*', '&', '!', '|', '>', '\'']) { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")) } else { s.to_string() }
+    let plain = !s.contains(['"', ':', '#']) && !s.starts_with(['-', '[', '{', '*', '&', '!', '|', '>', '\'']) && !s.chars().any(char::is_control);
+    if plain { return s.to_string() }
+    // Double quoted, with every control character escaped, so the value stays on one line.
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The value `yaml_str` wrote, or an agent wrote in YAML's double quoted form: exactly the outer quotes go, and

@@ -203,8 +203,13 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     f.write_all(data)?;
     f.sync_all()?;
     fs::rename(tmp, path)?;
+    // The rename lives in the directory, so sync it too, or a power cut can bring back the old file.
+    if let Some(dir) = path.parent() { fs::File::open(dir)?.sync_all()?; }
     Ok(())
 }
+
+/// The head of an empty chain, as the anchor records it before the first event.
+const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Read the anchor: None only when it has never been written.
 fn read_anchor(path: &Path) -> Result<Option<(i64, String)>> {
@@ -298,9 +303,13 @@ impl Store {
         let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(anchor.with_extension("lock"))?;
         lock.lock()?;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some((seq, head)) = read_anchor(&anchor)? {
-            let (last, cur): (i64, Option<Vec<u8>>) = tx.query_row("SELECT (SELECT coalesce(max(seq), 0) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            ensure!(last > seq || (last == seq && cur.map(|c| hex(&c)) == Some(head)), "the log is older than the last write recorded outside it (rolled back or truncated); run `mem verify`");
+        let (last, cur): (i64, Option<Vec<u8>>) = tx.query_row("SELECT (SELECT coalesce(max(seq), 0) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        match read_anchor(&anchor)? {
+            Some((seq, head)) => ensure!(last > seq || (last == seq && (cur.map(|c| hex(&c)) == Some(head.clone()) || (seq == 0 && head == GENESIS))), "the log is older than the last write recorded outside it (rolled back or truncated); run `mememory verify`"),
+            // Before the first event, publish the empty chain, so a process that ends between the first commit
+            // and its anchor leaves a store that still verifies.
+            None if last == 0 => write_private(&anchor, format!("0 {GENESIS}\n").as_bytes())?,
+            None => {}
         }
         let drained = Self::drain_into(&tx, &key, &spool)?;
         let plan = plan(&tx)?;
@@ -680,7 +689,8 @@ impl Store {
         let tx = self.conn.transaction()?;
         let replay = Connection::open_in_memory()?;
         replay.execute_batch(SCHEMA)?;
-        let (mut head, mut seen, mut anchored) = ([0u8; 32], 0i64, false);
+        // An anchor at the empty chain is the one published before the first write; any later log extends it.
+        let (mut head, mut seen, mut anchored) = ([0u8; 32], 0i64, anchor.as_deref() == Some(&format!("0 {GENESIS}\n")));
         {
             let mut stmt = tx.prepare("SELECT seq, at, actor, op, body, mac FROM events ORDER BY seq")?;
             let mut rows = stmt.query([])?;

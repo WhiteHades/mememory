@@ -98,8 +98,44 @@ impl Embedder {
 
     pub fn query(&mut self, q: &str) -> Result<Vec<f32>> { self.embed(&format!("{QUERY_PREFIX}{q}"), std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)) }
 
-    /// The [CLS] vector of the encoder's last layer, unit length.
+    /// The [CLS] vector of the encoder's last layer, unit length. With more than one thread, a pool lives for
+    /// the whole text and each layer's matrices are split across it by output rows.
     fn embed(&self, text: &str, threads: usize) -> Result<Vec<f32>> {
+        use std::sync::{Arc, mpsc};
+        if threads <= 1 { return self.encode(text, &|ls, x, t| ls.iter().map(|l| self.rows(l, x, t, 0..l.bias.len())).collect()) }
+        let share = |rows: usize, p: usize| { let part = rows.div_ceil(threads); (p * part).min(rows)..((p + 1) * part).min(rows) };
+        std::thread::scope(|s| {
+            let (done_tx, done) = mpsc::channel::<(usize, Vec<Vec<f32>>)>();
+            let workers: Vec<mpsc::Sender<(Vec<&Linear>, Arc<Vec<f32>>, usize)>> = (0..threads).map(|p| {
+                let (tx, rx) = mpsc::channel::<(Vec<&Linear>, Arc<Vec<f32>>, usize)>();
+                let done = done_tx.clone();
+                s.spawn(move || for (ls, x, t) in rx {
+                    if done.send((p, ls.iter().map(|l| self.rows(l, &x, t, share(l.bias.len(), p))).collect())).is_err() { break }
+                });
+                tx
+            }).collect();
+            let out = self.encode(text, &|ls, x, t| {
+                let x = Arc::new(x.to_vec());
+                for w in &workers { let _ = w.send((ls.to_vec(), x.clone(), t)); }
+                let mut parts = vec![Vec::new(); threads];
+                for _ in 0..threads { if let Ok((p, out)) = done.recv() { parts[p] = out } }
+                ls.iter().enumerate().map(|(i, l)| {
+                    let rows = l.bias.len();
+                    let mut y = vec![0f32; t * rows];
+                    for (p, part) in parts.iter().enumerate() {
+                        let (r0, n) = (share(rows, p).start, share(rows, p).len());
+                        for r in 0..t { y[r * rows + r0..][..n].copy_from_slice(&part[i][r * n..][..n]) }
+                    }
+                    y
+                }).collect()
+            });
+            drop(workers);
+            out
+        })
+    }
+
+    /// The encoder itself; `run` multiplies one input by several layers and returns their outputs.
+    fn encode<'a>(&'a self, text: &str, run: &dyn Fn(&[&'a Linear], &[f32], usize) -> Vec<Vec<f32>>) -> Result<Vec<f32>> {
         let ids = self.tokens(text);
         let t = ids.len();
         let mut x = vec![0f32; t * D];
@@ -114,7 +150,8 @@ impl Embedder {
         let (dh, scale) = (D / HEADS, 1.0 / ((D / HEADS) as f32).sqrt());
         let mut scores = vec![0f32; t];
         for l in &self.layers {
-            let (q, k, v) = (self.apply(&l.q, &x, t, threads), self.apply(&l.k, &x, t, threads), self.apply(&l.v, &x, t, threads));
+            let mut qkv = run(&[&l.q, &l.k, &l.v], &x, t).into_iter();
+            let (q, k, v) = (qkv.next().unwrap_or_default(), qkv.next().unwrap_or_default(), qkv.next().unwrap_or_default());
             let mut ctx = vec![0f32; t * D];
             for h in 0..HEADS {
                 let r = h * dh..(h + 1) * dh;
@@ -127,33 +164,15 @@ impl Embedder {
                     for (j, s) in scores.iter().enumerate() { let a = s / z; for (c, v) in c.iter_mut().zip(&v[j * D..][r.clone()]) { *c += a * v } }
                 }
             }
-            add(&mut x, &self.apply(&l.out, &ctx, t, threads));
+            add(&mut x, &run(&[&l.out], &ctx, t)[0]);
             norm(&mut x, &l.ln1);
-            let mut up = self.apply(&l.up, &x, t, threads);
+            let mut up = run(&[&l.up], &x, t).swap_remove(0);
             for z in &mut up { *z = 0.5 * *z * (1.0 + erf(*z * std::f32::consts::FRAC_1_SQRT_2)) }
-            add(&mut x, &self.apply(&l.down, &up, t, threads));
+            add(&mut x, &run(&[&l.down], &up, t)[0]);
             norm(&mut x, &l.ln2);
         }
         let n = x[..D].iter().map(|z| z * z).sum::<f32>().sqrt().max(1e-12);
         Ok(x[..D].iter().map(|z| z / n).collect())
-    }
-
-    /// `x` (t rows of `l.cols`) through the layer, its output rows split across `threads`.
-    fn apply(&self, l: &Linear, x: &[f32], t: usize, threads: usize) -> Vec<f32> {
-        let rows = l.bias.len();
-        let threads = threads.min(rows / 64).max(1);
-        if threads == 1 { return self.rows(l, x, t, 0..rows) }
-        let part = rows.div_ceil(threads);
-        let parts: Vec<Vec<f32>> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..threads).map(|p| s.spawn(move || self.rows(l, x, t, p * part..((p + 1) * part).min(rows)))).collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        });
-        let mut y = vec![0f32; t * rows];
-        for (p, part_y) in parts.iter().enumerate() {
-            let n = part_y.len() / t;
-            for r in 0..t { y[r * rows + p * part..][..n].copy_from_slice(&part_y[r * n..][..n]) }
-        }
-        y
     }
 
     /// Output rows `range` for every token, laid out token by token. Each weight row is widened once,

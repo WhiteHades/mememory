@@ -800,7 +800,7 @@ impl Store {
             let text = fs::read_to_string(&path)?;
             if seen.is_some_and(|k| k[0] == hex(&Sha256::digest(text.as_bytes()))) { continue }
             let Some((front, body)) = split_frontmatter(&text) else { if seen.is_some() { rewrite.insert(file); } continue };
-            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(|v| v.trim().trim_matches('"').replace("\\\"", "\"")));
+            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(yaml_unstr));
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
             let name = get("name").filter(|n| valid_word(n)).unwrap_or(stem);
             let (title, body) = (get("description").unwrap_or_else(|| name.clone()), body.trim().to_string());
@@ -916,7 +916,7 @@ impl Store {
         for path in &entries {
             let text = fs::read_to_string(path)?;
             let Some((front, body)) = split_frontmatter(&text) else { continue };
-            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(|v| v.trim().trim_matches('"').replace("\\\"", "\"")));
+            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(yaml_unstr));
             let name = get("name").unwrap_or_else(|| path.file_stem().unwrap().to_string_lossy().into_owned());
             if self.resolve(&name).is_ok() { continue }
             let kind = get("type").unwrap_or_else(|| "reference".into());
@@ -1168,6 +1168,15 @@ fn wiki_links(body: &str) -> Vec<String> {
 
 fn yaml_str(s: &str) -> String {
     if s.contains(['"', ':', '#']) || s.starts_with(['-', '[', '{', '*', '&', '!', '|', '>', '\'']) { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")) } else { s.to_string() }
+}
+
+/// The value `yaml_str` wrote: a quoted value loses exactly its outer quotes, and each escaped character its backslash.
+fn yaml_unstr(v: &str) -> String {
+    let v = v.trim();
+    let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else { return v.to_string() };
+    let (mut out, mut chars) = (String::with_capacity(inner.len()), inner.chars());
+    while let Some(c) = chars.next() { out.extend(if c == '\\' { chars.next() } else { Some(c) }) }
+    out
 }
 
 /// Atomic replace; a symlink at the destination is replaced, never followed.

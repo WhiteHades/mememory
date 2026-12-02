@@ -708,6 +708,7 @@ fn codex_notify(payload: &str) -> Result<()> {
 /// prepared statements and page cache stay warm across calls.
 fn serve(actor: &str, everywhere: bool) -> Result<()> {
     let mut store = Store::open()?;
+    store.warm = true;
     if !everywhere { store.scopes = cwd_scopes() }
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();

@@ -99,6 +99,8 @@ pub struct Store {
     embedder: Option<Option<semantic::Embedder>>,
     /// When set, search and brief show only global memories and those tagged `in-<scope>` for one of these.
     pub scopes: Option<Vec<String>>,
+    /// Set by a long running process (the MCP server): the model widens its weights once on load.
+    pub warm: bool,
 }
 
 /// A memory is global unless it has `in-` tags; then it belongs to those scopes only.
@@ -256,7 +258,7 @@ impl Store {
         // Meaning-search vectors: a cache outside the signed log, rebuilt from current memories.
         conn.execute_batch("CREATE TABLE IF NOT EXISTS vectors(id INTEGER PRIMARY KEY, v BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS vector_state(k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;")?;
-        Ok(Store { conn, path, key_path: key_path(), embedder: None, scopes: None })
+        Ok(Store { conn, path, key_path: key_path(), embedder: None, scopes: None, warm: false })
     }
 
     /// The signing key. Created atomically on first use of an empty log; never regenerated for an existing one.
@@ -404,7 +406,11 @@ impl Store {
     }
 
     fn embedder(&mut self) -> Option<&mut semantic::Embedder> {
-        if self.embedder.is_none() { self.embedder = Some(semantic::Embedder::load(false).ok().flatten()) }
+        if self.embedder.is_none() {
+            let mut e = semantic::Embedder::load(false).ok().flatten();
+            if self.warm && let Some(e) = e.as_mut() { e.widen() }
+            self.embedder = Some(e);
+        }
         self.embedder.as_mut().and_then(Option::as_mut)
     }
 

@@ -44,7 +44,8 @@ pub fn installed() -> bool {
 }
 
 /// A linear layer: `rows` outputs over `cols` inputs, its int8 weights row by row.
-struct Linear { w: Vec<u8>, cols: usize, scale: Vec<f32>, bias: Vec<f32>, gelu: bool }
+/// `wide` holds the same weights as 16 bit integers once `widen` ran, for a process that embeds many texts.
+struct Linear { w: Vec<u8>, wide: Vec<i16>, cols: usize, scale: Vec<f32>, bias: Vec<f32>, gelu: bool }
 
 struct Layer { q: Linear, k: Linear, v: Linear, out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
 
@@ -110,6 +111,13 @@ impl Embedder {
             let parts: Vec<_> = texts.chunks(chunk).map(|c| s.spawn(move || c.iter().map(|t| this.embed(t, 1)).collect::<Result<Vec<_>>>())).collect();
             parts.into_iter().map(|p| p.join().map_err(|_| anyhow::anyhow!("an embedding thread failed"))?).collect::<Result<Vec<_>>>().map(|v| v.concat())
         })
+    }
+
+    /// Widen every weight to 16 bits once (about 22 MB), so a long running process skips that step per text.
+    pub fn widen(&mut self) {
+        for l in self.layers.iter_mut().flat_map(|l| [&mut l.q, &mut l.k, &mut l.v, &mut l.out, &mut l.up, &mut l.down]) {
+            l.wide = l.w.iter().map(|&b| i16::from(b as i8)).collect();
+        }
     }
 
     pub fn query(&mut self, q: &str) -> Result<Vec<f32>> { self.embed(&format!("{QUERY_PREFIX}{q}"), std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)) }
@@ -204,10 +212,13 @@ impl Embedder {
     fn rows(&self, l: &Linear, x: &Quant, range: std::ops::Range<usize>) -> Vec<f32> {
         let (n, c, t) = (range.len(), l.cols, x.s.len());
         let mut y = vec![0f32; t * n];
-        let mut w = [0i16; FF];
+        let mut buf = [0i16; FF];
         for (k, o) in range.enumerate() {
-            for (w, &b) in w.iter_mut().zip(&l.w[o * c..][..c]) { *w = i16::from(b as i8) }
-            for r in 0..t { y[r * n + k] = dot_i16(&x.q[r * c..][..c], &w[..c]) as f32 * x.s[r] * l.scale[o] + l.bias[o] }
+            let w: &[i16] = if l.wide.is_empty() {
+                for (w, &b) in buf.iter_mut().zip(&l.w[o * c..][..c]) { *w = i16::from(b as i8) }
+                &buf[..c]
+            } else { &l.wide[o * c..][..c] };
+            for r in 0..t { y[r * n + k] = dot_i16(&x.q[r * c..][..c], w) as f32 * x.s[r] * l.scale[o] + l.bias[o] }
         }
         if l.gelu { for z in &mut y { *z = 0.5 * *z * (1.0 + erf(*z * std::f32::consts::FRAC_1_SQRT_2)) } }
         y
@@ -294,7 +305,7 @@ fn read_linear(file: &File, at: u64, rows: usize, cols: usize, bias: bool) -> Re
     let (bias, w_at) = if bias { (read_floats(file, bias_at, rows)?, bias_at + 4 * rows as u64) } else { (vec![0.0; rows], bias_at) };
     let mut w = vec![0u8; rows * cols];
     file.read_exact_at(&mut w, w_at)?;
-    Ok(Linear { w, cols, scale, bias, gelu: false })
+    Ok(Linear { w, wide: Vec::new(), cols, scale, bias, gelu: false })
 }
 
 fn read_floats(file: &File, at: u64, n: usize) -> Result<Vec<f32>> {

@@ -394,13 +394,19 @@ fn session_start(actor: &str, session: &str, cwd: &str) -> Result<()> {
     }
     if !mememory::flag("MEM_NO_VECTORS") && (!mememory::semantic::installed() || store.vectors_pending().unwrap_or(false)) { spawn_model_install() }
     remember_seq(session, store.max_seq()?);
-    // Tasks and decisions, then the newest audit; rules and facts already arrive through MEMORY.md.
+    // Tasks and decisions, then the newest audit; rules and facts already arrive through MEMORY.md. With a budget
+    // only the newest BRIEF_SCAN in this project's scope are read, so session start costs about the same at any
+    // size; a full read marks the rest.
+    let budget = budget_or(None, "MEM_START_TOKENS", 250);
+    let limit = if budget.is_some() { mememory::BRIEF_SCAN } else { usize::MAX };
+    let facts = store.facts(&["task", "decision", "audit"], 0, limit, |f| in_scope(&f.tags, &scopes))?;
+    let more = if facts.len() == limit { vec![("task".to_string(), String::new(), String::new()), ("decision".to_string(), String::new(), String::new())] } else { Vec::new() };
     let mut audits = 0;
-    let items = store.facts(&["task", "decision", "audit"], 0)?.into_iter()
-        .filter(|f| in_scope(&f.tags, &scopes) && (f.kind != "audit" || { audits += 1; audits == 1 }))
-        .map(|f| (f.kind, f.name.unwrap_or_else(|| hex_id(f.id)), f.title));
+    let items = facts.into_iter()
+        .filter(|f| f.kind != "audit" || { audits += 1; audits == 1 })
+        .map(|f| (f.kind, f.name.unwrap_or_else(|| hex_id(f.id)), f.title)).chain(more);
     let line = |kind: &str, name: &str, title: String| format!("{kind} {name}: {}", esc(&mememory::clip(&title, 100)));
-    let lines: Vec<String> = match budget_or(None, "MEM_START_TOKENS", 250) {
+    let lines: Vec<String> = match budget {
         Some(b) => mememory::fit(items, b.saturating_mul(4).saturating_sub(fence(&[]).len()), line),
         None => items.map(|(k, n, t)| line(&k, &n, t)).collect(),
     };
@@ -412,6 +418,9 @@ fn session_start(actor: &str, session: &str, cwd: &str) -> Result<()> {
 /// How far the best match must stand out from the next nine before it is added to a prompt unasked.
 /// On 38 real questions and 15 small talk prompts, 0.06 fired on 24 questions (22 right) and 2 small talk prompts.
 const RECALL_GAP: f32 = 0.06;
+/// How much of a prompt recall reads: its opening says what it is about, and a pasted log of 512 tokens would
+/// cost about half a second where 600 characters (about 128 tokens) cost a few milliseconds.
+const RECALL_CHARS: usize = 600;
 
 fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     let mut store = Store::open()?;
@@ -419,8 +428,12 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
         return { remember_seq(session, store.max_seq()?); Ok(()) };
     };
     let (scopes, _) = scopes_for(Path::new(cwd));
-    let mut lines: Vec<String> = store.facts(&[], last)?.into_iter().filter(|f| in_scope(&f.tags, &scopes)).take(10)
+    // Ten changes at most; past that, a pointer, so the session knows it has not seen them all.
+    let changed = store.facts(&[], last, 11, |f| in_scope(&f.tags, &scopes))?;
+    let more = changed.len() > 10;
+    let mut lines: Vec<String> = changed.into_iter().take(10)
         .map(|f| format!("{} {}: {}", f.kind, f.name.unwrap_or_else(|| hex_id(f.id)), esc(&f.title))).collect();
+    if more { lines.push("more changed than shown here: mememory brief".into()) }
     let retired = store.retired_since(last)?;
     remember_seq(session, store.max_seq()?);
     if !retired.is_empty() { lines.push(format!("no longer current: {}", esc(&retired.join(", ")))) }
@@ -439,7 +452,7 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
         let _ = std::fs::create_dir_all(&seen);
         store.scopes = Some(scopes);
         let gap = mememory::setting("MEM_RECALL_GAP").and_then(|v| v.parse().ok()).unwrap_or(RECALL_GAP);
-        let fresh: Vec<_> = store.recall_peak(prompt, 6, gap).unwrap_or_default().into_iter()
+        let fresh: Vec<_> = store.recall_peak(&prompt.chars().take(RECALL_CHARS).collect::<String>(), 6, gap).unwrap_or_default().into_iter()
             .filter(|(h, _)| std::fs::OpenOptions::new().write(true).create_new(true).open(seen.join(hex_id(h.id))).is_ok()).take(3).collect();
         if !fresh.is_empty() {
             lines.push("Related to this prompt:".into());

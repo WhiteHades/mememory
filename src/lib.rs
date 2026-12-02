@@ -14,7 +14,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 const SCHEMA: &str = r#"
 CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE events(seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL,
@@ -25,7 +25,7 @@ CREATE TABLE memories(id INTEGER PRIMARY KEY, name TEXT, kind TEXT NOT NULL, tit
   tags TEXT NOT NULL DEFAULT '', valid_from INTEGER NOT NULL, valid_to INTEGER, superseded_by INTEGER, seq INTEGER NOT NULL);
 CREATE UNIQUE INDEX memories_name ON memories(name) WHERE name IS NOT NULL AND valid_to IS NULL;
 CREATE INDEX memories_sup ON memories(superseded_by) WHERE superseded_by IS NOT NULL;
-CREATE INDEX memories_facts ON memories(kind, seq) WHERE valid_to IS NULL AND kind != 'event';
+CREATE INDEX memories_facts ON memories(kind, seq, name, title, tags, valid_from, valid_to) WHERE valid_to IS NULL AND kind != 'event';
 CREATE INDEX memories_seq ON memories(seq);
 CREATE TABLE links(src INTEGER NOT NULL, rel TEXT NOT NULL, dst INTEGER NOT NULL, PRIMARY KEY(src, rel, dst)) WITHOUT ROWID;
 CREATE INDEX links_dst ON links(dst, rel, src);
@@ -86,6 +86,16 @@ pub struct Fact {
     pub seq: i64,
 }
 
+/// One record of the dense vector file: an 8 byte id, then a stored vector (a scale and 384 signed bytes).
+const VEC_REC: usize = 8 + 388;
+/// The dense vector file opens with this magic and the generation of the table it copies.
+const VEC_MAGIC: &[u8; 8] = b"mmvec\0\0\x01";
+const VEC_HEAD: usize = 16;
+
+/// How many rows of each kind a budgeted brief reads. What lies beyond is shown as `+N+ more`, so the brief
+/// costs the same at any number of memories; `stats` has the exact counts.
+pub const BRIEF_SCAN: usize = 1000;
+
 /// How many new memories a search or recall embeds itself; more wait for doctor, which session start runs in
 /// the background. The prompt hook embeds none, so a large unembedded store never blocks a prompt.
 const QUICK_EMBED: usize = 8;
@@ -136,27 +146,35 @@ fn key_path() -> PathBuf { setting("MEM_KEY").map(PathBuf::from).unwrap_or_else(
 /// 4 bytes). `line` formats an item. The first item that does not fit and every later one fold into one line
 /// per group that counts them and names as many as fit, so the output keeps its size at any number of memories
 /// and every memory is still reachable by name. Items stream through: only the kept lines and a few names per
-/// group are held. A budget too small even for the counts gives one total count line, or nothing.
-pub fn fit<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> Vec<String> {
+/// group are held. A budget too small even for the counts gives one total count line, or nothing. An item with an
+/// empty name marks that its group goes on beyond what was read: its count line then reads `+N+ more`.
+/// A folded group: its name, how many items folded, the first names, and whether more lie beyond what was read.
+type Fold = (String, usize, Vec<String>, bool);
+
+pub fn fit<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> Vec<String> { fit_named(items, max, line).0 }
+
+/// `fit`, also returning the names its lines show, kept or folded.
+pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> (Vec<String>, Vec<String>) {
     const NAMES: usize = 320;
     let reserve = (max / 4).min(240);
     let (mut kept, mut used): (Vec<(String, String, String)>, usize) = (Vec::new(), 0);
-    let mut folded: Vec<(String, usize, Vec<String>)> = Vec::new();
-    let fold = |folded: &mut Vec<(String, usize, Vec<String>)>, g: String, n: String, first: bool| {
-        let i = folded.iter().position(|f| f.0 == g).unwrap_or_else(|| { folded.push((g, 0, Vec::new())); folded.len() - 1 });
+    let mut folded: Vec<Fold> = Vec::new();
+    let fold = |folded: &mut Vec<Fold>, g: String, n: String, first: bool| {
+        let i = folded.iter().position(|f| f.0 == g).unwrap_or_else(|| { folded.push((g, 0, Vec::new(), false)); folded.len() - 1 });
         let f = &mut folded[i];
+        if n.is_empty() { f.3 = true; return }
         f.1 += 1;
         if first { f.2.insert(0, n) } else if f.2.iter().map(|x| x.len() + 1).sum::<usize>() < NAMES { f.2.push(n) }
     };
     for (g, name, data) in items {
-        if folded.is_empty() {
+        if folded.is_empty() && !name.is_empty() {
             let l = line(&g, &name, data);
             if used + l.len() + 1 + reserve <= max { used += l.len() + 1; kept.push((g, name, l)); continue }
         }
         fold(&mut folded, g, name, false);
     }
-    let bare = |f: &(String, usize, Vec<String>)| format!("+{} more {}:", f.1, f.0);
-    let need = |folded: &[(String, usize, Vec<String>)]| folded.iter().map(|f| bare(f).len() + 1).sum::<usize>();
+    let bare = |f: &Fold| format!("+{}{} more {}:", f.1, if f.3 { "+" } else { "" }, f.0);
+    let need = |folded: &[Fold]| folded.iter().map(|f| bare(f).len() + 1).sum::<usize>();
     // Give back kept lines until the count lines fit.
     while used + need(&folded) > max {
         let Some((g, n, l)) = kept.pop() else { break };
@@ -164,11 +182,12 @@ pub fn fit<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, 
         fold(&mut folded, g, n, true);
     }
     if used + need(&folded) > max {
-        let all = format!("+{} more", folded.iter().map(|f| f.1).sum::<usize>());
-        return if all.len() < max { vec![all] } else { Vec::new() };
+        let all = format!("+{}{} more", folded.iter().map(|f| f.1).sum::<usize>(), if folded.iter().any(|f| f.3) { "+" } else { "" });
+        return (if all.len() < max { vec![all] } else { Vec::new() }, Vec::new());
     }
     // Share what is left between the count lines for names.
     let mut spare = max - used - need(&folded);
+    let mut names: Vec<String> = kept.iter().map(|k| k.1.clone()).collect();
     let mut out: Vec<String> = kept.into_iter().map(|k| k.2).collect();
     let left = folded.len();
     for (i, f) in folded.iter().enumerate() {
@@ -180,13 +199,14 @@ pub fn fit<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, 
             if l.len() + 1 + n.len() + if shown + 1 < f.1 { 4 } else { 0 } > room { break }
             l.push(' ');
             l.push_str(n);
+            names.push(n.clone());
             shown += 1;
         }
-        if shown < f.1 && l.len() + 4 <= room { l.push_str(" …") }
+        if (shown < f.1 || f.3) && l.len() + 4 <= room { l.push_str(" …") }
         spare -= l.len() - start;
         out.push(l);
     }
-    out
+    (out, names)
 }
 
 /// Create a directory as private only when this call creates it.
@@ -258,9 +278,10 @@ impl Store {
         match (version, tables) {
             (VERSION, _) => {}
             (0, 0) => conn.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;"))?,
-            // Version 4 orders the facts index by kind then time, so the brief reads it without sorting.
-            (3, _) => conn.execute_batch("BEGIN IMMEDIATE; DROP INDEX IF EXISTS memories_facts;
-                CREATE INDEX memories_facts ON memories(kind, seq) WHERE valid_to IS NULL AND kind != 'event'; PRAGMA user_version=4; COMMIT;")?,
+            // Version 5 keeps every column the brief, exports and fact lists read in the facts index, ordered by kind then
+            // time, so they read one compact index instead of rows scattered among the events.
+            (3 | 4, _) => conn.execute_batch("BEGIN IMMEDIATE; DROP INDEX IF EXISTS memories_facts;
+                CREATE INDEX memories_facts ON memories(kind, seq, name, title, tags, valid_from, valid_to) WHERE valid_to IS NULL AND kind != 'event'; PRAGMA user_version=5; COMMIT;")?,
             (0, _) if legacy => {
                 drop(conn);
                 migrate_v1(&path)?;
@@ -332,7 +353,7 @@ impl Store {
         if let Some((op, body)) = plan {
             let at = now();
             let (s, head) = append(&tx, &key, actor, op, &body, at)?;
-            apply(&tx, s, at, op, &body)?;
+            apply(&tx, s, at, op, &body, true)?;
             last = Some((s, head));
             seq = Some(s);
         }
@@ -393,7 +414,7 @@ impl Store {
                 continue;
             }
             let (seq, h) = append(tx, key, actor, "add", rec, at)?;
-            apply(tx, seq, at, "add", rec)?;
+            apply(tx, seq, at, "add", rec, true)?;
             head = Some(h);
             out.push((seq, h, file));
         }
@@ -500,8 +521,10 @@ impl Store {
 
     pub fn max_seq(&self) -> Result<i64> { Ok(self.conn.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))?) }
 
-    /// Current memories other than events written after event `since`, newest first; only `kinds` when given.
-    pub fn facts(&self, kinds: &[&str], since: i64) -> Result<Vec<Fact>> {
+    /// Current memories other than events written after event `since`, newest first: only `kinds` when given,
+    /// and at most `limit` of those `keep` accepts. Rows stream until then, so memories `keep` turns away, such
+    /// as newer ones from other projects, never push out one it wants.
+    pub fn facts(&self, kinds: &[&str], since: i64, limit: usize, keep: impl Fn(&Fact) -> bool) -> Result<Vec<Fact>> {
         let kinds = format!(" {} ", kinds.join(" "));
         // Everything (`since` 0) reads the small index of current facts; a delta walks seq from `since`, so neither
         // plan visits the events in between.
@@ -509,14 +532,65 @@ impl Store {
         Ok(self.conn.prepare_cached(&format!("SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND {order} > ?1
              AND (?2 = '  ' OR instr(?2, ' ' || kind || ' ') > 0) ORDER BY {order} DESC"))?
             .query_map(params![since, kinds], |r| Ok(Fact { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, seq: r.get(5)? }))?
-            .collect::<rusqlite::Result<_>>()?)
+            .filter(|f| f.as_ref().map_or(true, &keep)).take(limit).collect::<rusqlite::Result<_>>()?)
     }
 
     /// The current memories closest in meaning to the query vector `q`, best first: at most `k`, each scoring at
     /// least `min`, within the store's scope. Vectors stream through a bounded buffer, so memory stays flat.
     fn nearest(&mut self, q: &[f32], kind: Option<&str>, tag: Option<&str>, k: usize, min: f32) -> Result<Vec<(Hit, f32)>> {
+        // First the vectors alone, read in file order with no lookups, keeping the best `pool` by meaning. When at
+        // least `k` of them pass the checks, they are exactly the best `k` that pass: anything outside the pool
+        // scores lower. Otherwise the pool grows once, then the scan joins every memory as before.
+        let file = self.vec_open()?;
+        let mut pool = (4 * k + 64).max(512);
+        for _ in 0..2 {
+            // The dense file, scored on every core: each thread streams its own part through one small buffer (no
+            // large allocation to fault in) and keeps its best `pool` plus a count of everything that passed `min`,
+            // so the merged list holds the overall best and `seen` tells whether any were cut. A read error falls
+            // back to the table.
+            let dense = file.as_ref().and_then(|(f, n)| {
+                let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(n / 4096 + 1);
+                let per = n.div_ceil(threads).max(1);
+                std::thread::scope(|s| {
+                    let hs: Vec<_> = (0..threads).map(|p| s.spawn(move || -> std::io::Result<(Vec<(f32, i64)>, usize)> {
+                        use std::os::unix::fs::FileExt;
+                        let (mut best, mut seen, mut buf) = (Vec::new(), 0, vec![0u8; 2048 * VEC_REC]);
+                        let (mut at, end) = (p * per, ((p + 1) * per).min(*n));
+                        while at < end {
+                            let len = (end - at).min(2048);
+                            f.read_exact_at(&mut buf[..len * VEC_REC], (VEC_HEAD + at * VEC_REC) as u64)?;
+                            at += len;
+                            for (id, v) in buf[..len * VEC_REC].as_chunks::<VEC_REC>().0.iter().filter_map(|rec| rec.split_first_chunk::<8>()) {
+                                let sc = semantic::cosine_bytes(q, v);
+                                if sc >= min { seen += 1; best.push((sc, i64::from_le_bytes(*id))); if best.len() >= 2 * pool { top(&mut best, pool) } }
+                            }
+                        }
+                        top(&mut best, pool);
+                        Ok((best, seen))
+                    })).collect();
+                    hs.into_iter().map(|h| h.join().ok().and_then(Result::ok)).collect::<Option<Vec<_>>>()
+                })
+            });
+            let (mut best, seen) = match dense {
+                Some(parts) => parts.into_iter().fold((Vec::new(), 0), |(mut b, s), (part, n)| { b.extend(part); (b, s + n) }),
+                None => {
+                    let (mut best, mut seen) = (Vec::new(), 0);
+                    let mut stmt = self.conn.prepare_cached("SELECT id, v FROM vectors")?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(r) = rows.next()? {
+                        let sc = semantic::cosine_bytes(q, r.get_ref(1)?.as_blob()?);
+                        if sc >= min { seen += 1; best.push((sc, r.get(0)?)); if best.len() >= 2 * pool { top(&mut best, pool) } }
+                    }
+                    (best, seen)
+                }
+            };
+            let full = seen <= pool;
+            top(&mut best, pool);
+            let hits = self.passing(best, kind, tag, k)?;
+            if hits.len() >= k || full { return Ok(hits) }
+            pool *= 8;
+        }
         let mut best: Vec<(f32, i64)> = Vec::new();
-        let cut = |best: &mut Vec<(f32, i64)>| { best.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))); best.truncate(k) };
         {
             // CROSS JOIN reads the vectors in file order and looks each memory up by id: 4x faster than the reverse.
             let mut stmt = self.conn.prepare_cached("SELECT v.id, v.v, m.tags FROM vectors v CROSS JOIN memories m ON m.id = v.id
@@ -526,16 +600,22 @@ impl Store {
                 let tags = r.get_ref(2)?.as_str()?;
                 if self.scopes.as_deref().is_some_and(|s| !in_scope(tags, s)) { continue }
                 let s = semantic::cosine_bytes(q, r.get_ref(1)?.as_blob()?);
-                if s >= min { best.push((s, r.get(0)?)); if best.len() >= 4 * k + 64 { cut(&mut best) } }
+                if s >= min { best.push((s, r.get(0)?)); if best.len() >= 4 * k + 64 { top(&mut best, k) } }
             }
         }
-        cut(&mut best);
-        // The scan's read has ended, so each winner is checked again: one retired or moved out of scope since is dropped.
-        let mut stmt = self.conn.prepare_cached("SELECT id, name, kind, title, tags, valid_to FROM memories WHERE id = ?1 AND valid_to IS NULL")?;
+        self.passing(best, kind, tag, k)
+    }
+
+    /// The candidates, best first, that are current, of `kind`, carry `tag` and are in scope; at most `k`.
+    fn passing(&self, mut best: Vec<(f32, i64)>, kind: Option<&str>, tag: Option<&str>, k: usize) -> Result<Vec<(Hit, f32)>> {
+        best.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut stmt = self.conn.prepare_cached("SELECT id, name, kind, title, tags, valid_to FROM memories WHERE id = ?1 AND valid_to IS NULL AND kind != 'event'")?;
         let mut hits = Vec::new();
         for (s, id) in best {
+            if hits.len() == k { break }
             let Some(h) = stmt.query_row([id], |r| Ok(Hit { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, valid_to: r.get(5)? })).optional()? else { continue };
-            if self.scopes.as_deref().is_none_or(|sc| in_scope(&h.tags, sc)) { hits.push((h, s)) }
+            let wanted = kind.is_none_or(|k| h.kind == k) && tag.is_none_or(|t| h.tags.split(' ').any(|x| x == t));
+            if wanted && self.scopes.as_deref().is_none_or(|sc| in_scope(&h.tags, sc)) { hits.push((h, s)) }
         }
         Ok(hits)
     }
@@ -557,6 +637,20 @@ impl Store {
         }).collect()
     }
 
+    /// Names that stopped being current after event `seq`: the old names of memories renamed or retired since.
+    fn names_left_since(&self, seq: i64) -> Result<std::collections::HashSet<String>> {
+        let mut out = std::collections::HashSet::new();
+        let mut stmt = self.conn.prepare_cached("SELECT body FROM events WHERE seq > ?1 AND op IN ('supersede', 'retire')")?;
+        let mut rows = stmt.query([seq])?;
+        while let Some(r) = rows.next()? {
+            let v: Value = serde_json::from_slice(&unpack(r.get_ref(0)?.as_blob()?)?)?;
+            let Some(id) = v.get("old").or_else(|| v.get("id")).and_then(Value::as_i64) else { continue };
+            let name: Option<String> = self.conn.prepare_cached("SELECT name FROM memories WHERE id=?1")?.query_row([id], |r| r.get(0)).optional()?.flatten();
+            out.extend(name);
+        }
+        Ok(out)
+    }
+
     /// Fast structural check of the database file, for routine health checks.
     pub fn quick_check(&self) -> Result<()> {
         let ok: String = self.conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
@@ -567,10 +661,75 @@ impl Store {
     /// Whether meaning search can run now (the model is installed and loads).
     pub fn meaning_ready(&mut self) -> bool { self.embedder().is_some() }
 
+
+    /// The dense copy of the vectors that meaning search scans: a header (magic, then the generation it holds),
+    /// then per memory its id and stored vector, one fixed size record each, in a file beside the database.
+    /// Every change to the vectors table gives `gen` a new random value in `vector_state` in the same transaction, and the file is
+    /// written before that transaction commits, so a file whose generation or length disagrees with the table
+    /// (a crash, a writer that lost a race, an old copy) is stale: search then reads the table, and the next
+    /// full sync rebuilds the file. Writers of the table and the file hold `<db>.vec.lock`.
+    fn vec_path(&self) -> PathBuf { let mut p = self.path.clone().into_os_string(); p.push(".vec"); PathBuf::from(p) }
+
+    fn vec_lock(&self) -> Result<fs::File> {
+        let mut p = self.vec_path().into_os_string();
+        p.push(".lock");
+        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(p)?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    /// Give the table a new random generation inside `tx` and return it. Random, not counted, so a file written
+    /// for a transaction that never committed (a crash) matches a later generation only by a 1 in 2^64 chance.
+    fn vec_bump(tx: &Connection) -> Result<i64> {
+        Ok(tx.query_row("INSERT INTO vector_state(k, v) VALUES ('gen', random()) ON CONFLICT(k) DO UPDATE SET v = random() RETURNING v", [], |r| r.get(0))?)
+    }
+
+    fn vec_head(generation: i64) -> [u8; VEC_HEAD] {
+        let mut h = [0u8; VEC_HEAD];
+        h[..8].copy_from_slice(VEC_MAGIC);
+        h[8..].copy_from_slice(&generation.to_le_bytes());
+        h
+    }
+
+    /// Rewrite the dense file from the table. Call with the vector lock held.
+    fn vec_rebuild(&mut self) -> Result<()> {
+        let path = self.vec_path();
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let generation = Self::vec_bump(&tx)?;
+        let mut buf = Self::vec_head(generation).to_vec();
+        let mut rows = 0i64;
+        {
+            let mut stmt = tx.prepare("SELECT id, v FROM vectors")?;
+            let mut q = stmt.query([])?;
+            while let Some(r) = q.next()? {
+                let v = r.get_ref(1)?.as_blob()?;
+                if v.len() == VEC_REC - 8 { buf.extend(r.get::<_, i64>(0)?.to_le_bytes()); buf.extend(v); rows += 1 }
+            }
+        }
+        write_private(&path, &buf, false)?;
+        tx.execute("INSERT INTO vector_state(k, v) VALUES ('rows', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [rows])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The dense file and its record count when its generation and length match the table, else None.
+    fn vec_open(&self) -> Result<Option<(fs::File, usize)>> {
+        let (rows, generation): (Option<i64>, Option<i64>) = self.conn.query_row(
+            "SELECT (SELECT v FROM vector_state WHERE k = 'rows'), (SELECT v FROM vector_state WHERE k = 'gen')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (Some(rows), Some(generation)) = (rows, generation) else { return Ok(None) };
+        let Ok(mut f) = fs::File::open(self.vec_path()) else { return Ok(None) };
+        let mut head = [0u8; VEC_HEAD];
+        if f.read_exact(&mut head).is_err() || head != Self::vec_head(generation) || f.metadata()?.len() != (VEC_HEAD + rows as usize * VEC_REC) as u64 { return Ok(None) }
+        Ok(Some((f, rows as usize)))
+    }
+
+    fn vec_fresh(&self) -> Result<bool> { Ok(self.vec_open()?.is_some()) }
+
     /// Whether current memories wait for a vector beyond what a quick sync embeds.
     pub fn vectors_pending(&self) -> Result<bool> {
         let done: i64 = self.conn.query_row("SELECT v FROM vector_state WHERE k = 'seq'", [], |r| r.get(0)).optional()?.unwrap_or(0);
-        Ok(self.conn.query_row("SELECT 1 FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors) LIMIT 1", [done], |_| Ok(())).optional()?.is_some())
+        let stale_file = !self.vec_fresh()? && self.conn.query_row("SELECT 1 FROM vectors LIMIT 1", [], |_| Ok(())).optional()?.is_some();
+        Ok(stale_file || self.conn.query_row("SELECT 1 FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors) LIMIT 1", [done], |_| Ok(())).optional()?.is_some())
     }
 
     /// Embed current memories that have no vector yet. Only memories written since the last sync are looked at,
@@ -582,20 +741,50 @@ impl Store {
         let head = self.max_seq()?;
         let done: i64 = if full { 0 } else { self.conn.query_row("SELECT v FROM vector_state WHERE k = 'seq'", [], |r| r.get(0)).optional()?.unwrap_or(0) };
         if done >= head { return Ok(0) }
-        if full { self.conn.execute("DELETE FROM vectors WHERE id NOT IN (SELECT id FROM memories WHERE valid_to IS NULL AND kind != 'event')", [])?; }
+        if full {
+            // Vectors of memories that ended go, and vectors earlier versions stored as four byte floats take the
+            // compact form in place; no model is needed.
+            let _lock = self.vec_lock()?;
+            let old: Vec<(i64, Vec<u8>)> = self.conn.prepare("SELECT id, v FROM vectors WHERE length(v) != 388")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM vectors WHERE id NOT IN (SELECT id FROM memories WHERE valid_to IS NULL AND kind != 'event')", [])?;
+            for (id, v) in old { tx.execute("UPDATE vectors SET v = ?2 WHERE id = ?1", params![id, semantic::to_blob(&semantic::from_blob(&v))])?; }
+            Self::vec_bump(&tx)?;
+            tx.commit()?;
+        }
         // `+kind` keeps SQLite on the seq index, so only the new part of the log is read.
         let rows: Vec<(i64, String, i64)> = self.conn.prepare_cached(
             "SELECT id, title, seq FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors) ORDER BY seq LIMIT ?2")?
             .query_map(params![done, i64::try_from(limit).unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-        // Batches of 256 keep a cold cache from holding every text and vector at once.
+        // Batches of 256 keep a cold cache from holding every text and vector at once. Embedding runs outside the
+        // vector lock; storing a batch holds it.
         for batch in rows.chunks(256) {
             let texts = batch.iter().map(|(id, title, seq)| Ok(format!("{title}\n{}", memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or(""))))
                 .collect::<Result<Vec<String>>>()?;
             let vecs = self.embedder().context("the meaning search model is not installed; run mememory doctor --fix")?.documents(&texts)?;
-            let tx = self.conn.transaction()?;
-            for ((id, _, _), v) in batch.iter().zip(vecs) { tx.execute("INSERT OR REPLACE INTO vectors(id, v) VALUES (?1, ?2)", params![id, semantic::to_blob(&v)])?; }
+            let _lock = self.vec_lock()?;
+            // Only a dense file that matches the table is extended; any other stays stale until a full sync.
+            let file = self.vec_open()?;
+            let path = self.vec_path();
+            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // A sync running at the same time may have embedded some already, so only rows inserted here count. Any
+            // other error stops the sync before its checkpoint moves past the memory.
+            let mut buf = Vec::new();
+            for ((id, _, _), v) in batch.iter().zip(vecs) {
+                let v = semantic::to_blob(&v);
+                if tx.execute("INSERT OR IGNORE INTO vectors(id, v) VALUES (?1, ?2)", params![id, v])? == 1 { buf.extend(id.to_le_bytes()); buf.extend(v) }
+            }
+            let generation = Self::vec_bump(&tx)?;
+            if let Some((_, n)) = file {
+                use std::os::unix::fs::FileExt;
+                tx.execute("UPDATE vector_state SET v = v + ?1 WHERE k = 'rows'", [(buf.len() / VEC_REC) as i64])?;
+                let f = fs::OpenOptions::new().write(true).open(&path)?;
+                f.write_all_at(&buf, (VEC_HEAD + n * VEC_REC) as u64)?;
+                f.write_all_at(&Self::vec_head(generation), 0)?;
+            }
             tx.commit()?;
         }
+        if full { let _lock = self.vec_lock()?; self.vec_rebuild()? }
         // The checkpoint only moves forward, so a slow sync that ends late cannot undo a newer one. A sync cut
         // short by `limit` stops it at the last memory embedded, so the next one continues from there.
         let reached = if rows.len() == limit { rows.last().map_or(head, |r| r.2) } else { head };
@@ -664,18 +853,22 @@ impl Store {
             "SELECT kind, coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories
              WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND (?2 = '  ' OR instr(' ' || tags || ' ', ?2) > 0) ORDER BY seq DESC"))
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut rows = Vec::new();
+        let mut rows: Vec<(String, String, (i64, String))> = Vec::new();
         for (s, k) in stmts.iter_mut().zip(&kinds) {
-            rows.push(s.query_map(params![k, t], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, (r.get::<_, i64>(3)?, r.get::<_, String>(2)?), r.get::<_, String>(4)?)))?);
+            // With a budget, each kind keeps at most BRIEF_SCAN rows in scope, counted after the scope check so other
+            // projects' newer memories never push one out; one more in scope only marks that the kind goes on.
+            let (mut found, mut kept) = (s.query(params![k, t])?, 0);
+            while let Some(r) = found.next()? {
+                if !visible(r.get_ref(4)?.as_str()?) { continue }
+                if budget.is_some() && kept == BRIEF_SCAN { rows.push((k.clone(), String::new(), (0, String::new()))); break }
+                kept += 1;
+                rows.push((r.get(0)?, r.get(1)?, (r.get(3)?, r.get(2)?)));
+            }
         }
-        let (mut audits, mut err) = (0, None);
-        let items = rows.into_iter().flatten()
-            .filter_map(|r| r.map_err(|e| err = Some(e)).ok())
-            .filter(|(k, _, _, tags)| visible(tags) && (k != "audit" || { audits += 1; audits <= 3 }))
-            .map(|(k, n, d, _)| (k, n, d));
+        let mut audits = 0;
+        let items = rows.into_iter().filter(|(k, _, _)| k != "audit" || { audits += 1; audits <= 3 });
         let line = |kind: &str, name: &str, (from, title): (i64, String)| format!("{kind} {name} ({}): {}", &fmt_time(from)[..10], clip(&title, 100));
         let lines = match budget { Some(b) => fit(items, b.saturating_mul(4), line), None => items.map(|(k, n, d)| line(&k, &n, d)).collect() };
-        if let Some(e) = err { return Err(e.into()) }
         Ok(lines.join("\n"))
     }
 
@@ -737,8 +930,10 @@ impl Store {
         let key = self.key()?;
         let anchor = read_anchor(&self.anchor_path())?.map(|(s, h)| format!("{s} {h}\n"));
         let tx = self.conn.transaction()?;
+        // The replay rebuilds memories and links in full, and only the row ids of the search tables, which is all
+        // that is compared; event bodies stay in the real file, so memory stays small at any log size.
         let replay = Connection::open_in_memory()?;
-        replay.execute_batch(SCHEMA)?;
+        replay.execute_batch(&SCHEMA.lines().map(|l| if l.starts_with("CREATE VIRTUAL TABLE fts ") { "CREATE TABLE fts(rowid INTEGER PRIMARY KEY);" } else if l.starts_with("CREATE VIRTUAL TABLE fts_events ") { "CREATE TABLE fts_events(rowid INTEGER PRIMARY KEY);" } else { l }).collect::<Vec<_>>().join("\n"))?;
         // An anchor at the empty chain is the one published before the first write; any later log extends it.
         let (mut head, mut seen, mut anchored) = ([0u8; 32], 0i64, anchor.as_deref() == Some(&format!("0 {GENESIS}\n")));
         {
@@ -752,8 +947,7 @@ impl Store {
                 ensure!(sig[..] == mac[..], "event {seq}: content, order or signature changed after it was written");
                 (head, seen) = (next, seq);
                 if let Some(a) = &anchor { anchored |= *a == format!("{seq} {}\n", hex(&head)) }
-                replay.execute("INSERT INTO events(seq, at, actor, op, body, mac) VALUES (?1,?2,?3,?4,?5,?6)", params![seq, at, actor, op, stored, mac])?;
-                apply(&replay, seq, at, &op, &serde_json::from_slice(&raw)?)?;
+                apply(&replay, seq, at, &op, &serde_json::from_slice(&raw)?, false)?;
             }
         }
         ensure!(anchored || (anchor.is_none() && (seen == 0 || !anchor_required)), "the anchor is missing for a log with events, or the log is older than the last write recorded outside it (rolled back or truncated)");
@@ -776,14 +970,20 @@ impl Store {
     /// Returns (stored from files, exported).
     pub fn sync_dir(&mut self, actor: &str, dir: &Path, scopes: Option<&[String]>, scope_tag: Option<&str>) -> Result<(usize, usize)> {
         fs::create_dir_all(dir)?;
+        // One sync of a folder at a time: two with different budgets could each remove files the other just named.
+        let _lock = folder_lock(dir)?;
         // The manifest keeps, per file this store wrote or read, its hash, size and change time, and `seq`, the newest
         // event already exported. A file with the same size and time is unchanged, so a sync reads only what changed
         // and writes only memories newer than `seq`.
-        let old: Value = fs::read_to_string(dir.join(".mem-export.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-        let known = old.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
-        let since = old.get("seq").and_then(Value::as_i64);
         // The mark is read before anything else, so a write that lands during this sync stays newer than it.
         let upto = self.max_seq()?;
+        // A manifest of the wrong shape counts as none, so every file is read again and nothing is taken as settled.
+        // So does one marked past this log's end: it came from another store or an older copy of this one.
+        let old: Value = fs::read_to_string(dir.join(".mem-export.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .filter(|v| v["files"].is_object() && v["seq"].as_i64().is_some_and(|s| (0..=upto).contains(&s)) && (v.get("keep").is_none() || v["keep"].as_array().is_some_and(|k| k.iter().all(Value::is_string))))
+            .unwrap_or(Value::Null);
+        let known = old.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
+        let since = old.get("seq").and_then(Value::as_i64);
         // Files to write again: those that went missing, and below, exports a crash left empty or stale.
         let mut rewrite: std::collections::HashSet<String> = known.keys().filter(|f| !dir.join(f.as_str()).exists()).cloned().collect();
         // A tag changes a memory in place, without a newer seq, so memories tagged since the mark count as changed.
@@ -792,19 +992,28 @@ impl Store {
             .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md") && p.is_file()).collect();
         entries.sort();
         let mut stored = 0;
+        // Files the cleanup must leave alone: those this sync could not store (a secret, no header, a name it cannot
+        // place). They stay kept while unchanged, so a refused edit is never deleted; an edit brings them back here.
+        let kept_before: std::collections::HashSet<String> = old.get("keep").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        let mut keep = std::collections::HashSet::new();
         for path in entries {
             let file = path.file_name().unwrap().to_string_lossy().into_owned();
             let seen = known.get(&file);
             let st = stamp(&fs::metadata(&path)?);
-            if seen.is_some_and(|k| k[1] == st) { continue }
-            let text = fs::read_to_string(&path)?;
-            if seen.is_some_and(|k| k[0] == hex(&Sha256::digest(text.as_bytes()))) { continue }
-            let Some((front, body)) = split_frontmatter(&text) else { if seen.is_some() { rewrite.insert(file); } continue };
+            let text = if seen.is_some_and(|k| k[1] == st) { None } else { Some(fs::read_to_string(&path)?) };
+            let Some(text) = text.filter(|t| seen.is_none_or(|k| k[0] != hex(&Sha256::digest(t.as_bytes())))) else {
+                if kept_before.contains(&file) { keep.insert(file); }
+                continue
+            };
+            let Some((front, body)) = split_frontmatter(&text) else {
+                if seen.is_some() && text.trim().is_empty() { rewrite.insert(file); } else { keep.insert(file); }
+                continue
+            };
             let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(yaml_unstr));
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
             let name = get("name").filter(|n| valid_word(n)).unwrap_or(stem);
             let (title, body) = (get("description").unwrap_or_else(|| name.clone()), body.trim().to_string());
-            if looks_secret(&title) || looks_secret(&body) { continue }
+            if looks_secret(&title) || looks_secret(&body) { keep.insert(file); continue }
             let current = self.conn.prepare_cached("SELECT id, title, seq, tags FROM memories WHERE name=?1 AND valid_to IS NULL")?
                 .query_row([&name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))).optional()?;
             match current {
@@ -822,9 +1031,9 @@ impl Store {
                         }
                     } else {
                         // Same name as another project's memory: keep both under a scoped name.
-                        let Some(tag) = scope_tag else { continue };
+                        let Some(tag) = scope_tag else { keep.insert(file); continue };
                         let renamed = format!("{tag}-{name}");
-                        if self.resolve(&renamed).is_ok() { continue }
+                        if self.resolve(&renamed).is_ok() { keep.insert(file); continue }
                         let kind = get("type").unwrap_or_else(|| "reference".into());
                         self.add(actor, Fields { kind: Some(kind.clone()), title: Some(title), body: Some(body), name: Some(renamed), tags: vec![kind, format!("in-{tag}")], ..Default::default() })?;
                     }
@@ -838,7 +1047,7 @@ impl Store {
             }
             stored += 1;
         }
-        let n = self.export_since(dir, scopes, since, &rewrite, &tagged)?;
+        let n = self.export_since(dir, scopes, since, &rewrite, &tagged, Some(&keep))?;
         let mut files = serde_json::Map::new();
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
@@ -848,64 +1057,95 @@ impl Store {
             files.insert(file, json!([hash, st]));
         }
         // Rewritten only when a file changed: an older `seq` is always safe, it only means a few more checks next time.
-        if since.is_none() || files != known {
-            write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": upto, "files": files}).to_string())?;
+        // Also rewritten when the mark falls 1,000 events behind, so the next sync reads few events for names that left.
+        if since.is_none_or(|s| upto - s > 1000) || files != known || keep != kept_before {
+            let mut keep: Vec<_> = keep.into_iter().collect();
+            keep.sort();
+            write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": upto, "files": files, "keep": keep}).to_string())?;
         }
         Ok((stored, n))
     }
 
     /// Export every current memory of the exported kinds, whatever its scope.
-    pub fn export(&self, dir: &Path) -> Result<usize> { self.export_since(dir, None, None, &Default::default(), &Default::default()) }
+    pub fn export(&self, dir: &Path) -> Result<usize> { fs::create_dir_all(dir)?; let _lock = folder_lock(dir)?; self.export_since(dir, None, None, &Default::default(), &Default::default(), None) }
 
-    /// Export the memories one project should see: global ones (no `in-` tag) plus those tagged
-    /// `in-<scope>` for one of its scopes. Files this store generated earlier and no longer
-    /// exports are removed; files it does not know are left for `import_md`.
-    /// With `since`, only memories newer than that event, the ids in `tagged` and the files in `rewrite` are written
-    /// again; the index and the removal of files no longer exported always cover everything.
-    pub fn export_since(&self, dir: &Path, scopes: Option<&[String]>, since: Option<i64>, rewrite: &std::collections::HashSet<String>, tagged: &std::collections::HashSet<i64>) -> Result<usize> {
+    /// Export the memories one project should see (global ones, with no `in-` tag, plus those tagged `in-<scope>`
+    /// for one of its scopes) as a `MEMORY.md` index kept to a token budget, and one file for each memory the index
+    /// names. Each kind is read newest first, at most `BRIEF_SCAN` rows, so a sync costs the same at any number of
+    /// memories; the rest stay one `mememory show` away. Files this store generated earlier and no longer names are
+    /// removed; files it does not know are left for `import_md`. With `since`, a named file is written again only
+    /// when its memory is newer than that event, was tagged since (`tagged`), is in `rewrite`, or is missing.
+    /// A budget of 0 exports every memory.
+    pub fn export_since(&self, dir: &Path, scopes: Option<&[String]>, since: Option<i64>, rewrite: &std::collections::HashSet<String>, tagged: &std::collections::HashSet<i64>, keep: Option<&std::collections::HashSet<String>>) -> Result<usize> {
         fs::create_dir_all(dir)?;
-        // `+seq` lets SQLite read the small index of named current memories and sort them, instead of walking every
-        // event in seq order: the cost follows the number of named memories, not the size of the log.
-        let mut stmt = self.conn.prepare("SELECT id, name, kind, title, seq, tags FROM memories WHERE valid_to IS NULL AND name IS NOT NULL ORDER BY +seq")?;
-        let rows: Vec<(i64, String, String, String, i64, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<rusqlite::Result<_>>()?;
-        let (mut index, mut n) = (Vec::new(), 0);
-        let mut written = std::collections::HashSet::new();
-        for (id, name, kind, title, seq, tags) in rows {
-            if !EXPORT_KINDS.contains(&kind.as_str()) { continue }
-            if let Some(scopes) = scopes {
-                let own: Vec<String> = tags.split(' ').filter_map(|t| t.strip_prefix("in-")).map(str::to_lowercase).collect();
-                if !own.is_empty() && !own.iter().any(|s| scopes.contains(s)) { continue }
-            }
-            let file = format!("{name}.md");
-            ensure!(valid_word(&name) && !name.eq_ignore_ascii_case("memory"), "memory name {name:?} is not a safe file name");
-            if since.is_none_or(|w| seq > w) || rewrite.contains(&file) || tagged.contains(&id) {
-                let body = memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
-                write_if_changed(&dir.join(format!("{name}.md")), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(&title)))?;
-            }
-            written.insert(file);
-            index.push((EXPORT_KINDS.iter().position(|k| *k == kind).unwrap_or(9), seq, kind, name, title));
-            n += 1;
-        }
-        // Rules first, then the person, projects and references; newest first within each; kept to a token budget.
-        index.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-        const FOOTER: &str = "Every memory is a file here; open one by name. More: mememory search WORDS.";
         let budget: usize = setting("MEM_INDEX_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(500);
-        let line = |_: &str, name: &str, title: String| format!("* [{name}]({name}.md): {}", clip(&title, 100));
-        let items = index.into_iter().map(|(_, _, k, name, title)| (k, name, title));
-        // The footer is kept only when it fits; otherwise the whole budget goes to memories.
+        // Rules first, then the person, projects and references; newest first within each. With a budget each kind
+        // keeps at most BRIEF_SCAN rows in scope, counted after the scope check so other projects' newer memories
+        // never push one out; one more in scope only marks that the kind goes on.
+        let mut stmt = self.conn.prepare_cached("SELECT id, name, title, seq, tags FROM memories
+            WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND name IS NOT NULL ORDER BY seq DESC")?;
+        let mut rows: Vec<(String, String, (i64, String, i64))> = Vec::new();
+        for kind in EXPORT_KINDS {
+            let (mut found, mut kept) = (stmt.query([kind])?, 0);
+            while let Some(r) = found.next()? {
+                if scopes.is_some_and(|s| !in_scope(r.get_ref(4).ok().and_then(|v| v.as_str().ok()).unwrap_or(""), s)) { continue }
+                if budget > 0 && kept == BRIEF_SCAN { rows.push((kind.to_string(), String::new(), (0, String::new(), 0))); break }
+                kept += 1;
+                let name: String = r.get(1)?;
+                ensure!(valid_word(&name) && !name.eq_ignore_ascii_case("memory"), "memory name {name:?} is not a safe file name");
+                rows.push((kind.to_string(), name, (r.get(0)?, r.get(2)?, r.get(3)?)));
+            }
+        }
+        const FOOTER: &str = "Memories named here are files; open one by name. Any other: mememory show NAME, or mememory search WORDS.";
+        let line = |_: &str, name: &str, (_, title, _): (i64, String, i64)| format!("* [{name}]({name}.md): {}", clip(&title, 100));
         let max = budget.saturating_mul(4);
         let footer = budget == 0 || FOOTER.len() < max;
-        let mut lines = if budget == 0 { items.map(|(k, n, t)| line(&k, &n, t)).collect() } else { fit(items, if footer { max - FOOTER.len() - 1 } else { max }, line) };
+        let meta: std::collections::HashMap<String, (String, i64, String, i64)> = rows.iter().filter(|r| !r.1.is_empty()).map(|(k, n, (id, t, s))| (n.clone(), (k.clone(), *id, t.clone(), *s))).collect();
+        let (mut lines, named) = if budget == 0 {
+            let names = meta.keys().cloned().collect();
+            (rows.into_iter().filter(|r| !r.1.is_empty()).map(|(k, n, d)| line(&k, &n, d)).collect(), names)
+        } else {
+            fit_named(rows, if footer { max - FOOTER.len() - 1 } else { max }, line)
+        };
         if footer { lines.push(FOOTER.into()) }
+        // Files first and the index last, so an index never names a file not yet written. A file sync keeps (a
+        // refused edit, a note with no header) is never written over.
+        let mut written = std::collections::HashSet::new();
+        for name in &named {
+            let Some((kind, id, title, seq)) = meta.get(name) else { continue };
+            let file = format!("{name}.md");
+            if keep.is_some_and(|k| k.contains(&file)) { written.insert(file); continue }
+            if since.is_none_or(|w| *seq > w) || rewrite.contains(&file) || tagged.contains(id) || !dir.join(&file).exists() {
+                let body = memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
+                write_if_changed(&dir.join(&file), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(title)))?;
+            }
+            written.insert(file);
+        }
         write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
+        // Files of memories not named in the index go. A current name is one indexed lookup. A name only in history
+        // would need the whole log, so a plain export checks those together in one pass. A sync never needs that
+        // pass: every file it saw changed was stored (so its name is current) or is in `keep`, and a file the last
+        // sync left could only have become a past name through a rename or retire since, which the newer events
+        // name. So a folder of unrelated notes costs no pass over history.
+        let left = match (since, keep) { (Some(s), Some(_)) => Some(self.names_left_since(s)?), _ => None };
+        let mut past = std::collections::HashMap::new();
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
             let Some(stem) = file.strip_suffix(".md") else { continue };
-            if file == "MEMORY.md" || written.contains(&file) || !e.file_type()?.is_file() { continue }
-            let known = self.conn.prepare_cached("SELECT 1 FROM memories WHERE name=?1 LIMIT 1")?.query_row([stem], |_| Ok(())).optional()?.is_some();
-            if known { fs::remove_file(e.path())? }
+            if file == "MEMORY.md" || written.contains(&file) || keep.is_some_and(|k| k.contains(&file)) || !e.file_type()?.is_file() { continue }
+            let current = self.conn.prepare_cached("SELECT 1 FROM memories WHERE name=?1 AND valid_to IS NULL LIMIT 1")?.query_row([stem], |_| Ok(())).optional()?.is_some();
+            if current || left.as_ref().is_some_and(|l| l.contains(stem)) { fs::remove_file(e.path())? }
+            else if left.is_none() { past.insert(stem.to_string(), e.path()); }
         }
-        Ok(n)
+        if !past.is_empty() {
+            let mut stmt = self.conn.prepare("SELECT name FROM memories WHERE name IS NOT NULL AND valid_to IS NOT NULL")?;
+            let mut names = stmt.query([])?;
+            while let Some(r) = names.next()? {
+                if let Some(path) = past.remove(r.get_ref(0)?.as_str()?) { fs::remove_file(path)? }
+                if past.is_empty() { break }
+            }
+        }
+        Ok(written.len())
     }
 
     pub fn import_md(&mut self, actor: &str, dir: &Path) -> Result<usize> {
@@ -950,7 +1190,16 @@ fn digest(conn: &Connection, sql: &str) -> Result<[u8; 32]> {
     let n = stmt.column_count();
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        for i in 0..n { h.update(format!("{:?}\u{1f}", r.get_ref(i)?).as_bytes()) }
+        // Each value as a type tag, a length where it varies, then its raw bytes: no text formatting per value.
+        for i in 0..n {
+            match r.get_ref(i)? {
+                rusqlite::types::ValueRef::Null => h.update([0]),
+                rusqlite::types::ValueRef::Integer(v) => { h.update([1]); h.update(v.to_le_bytes()) }
+                rusqlite::types::ValueRef::Real(v) => { h.update([2]); h.update(v.to_le_bytes()) }
+                rusqlite::types::ValueRef::Text(t) => { h.update([3]); h.update((t.len() as u64).to_le_bytes()); h.update(t) }
+                rusqlite::types::ValueRef::Blob(b) => { h.update([4]); h.update((b.len() as u64).to_le_bytes()); h.update(b) }
+            }
+        }
         h.update([0x1e]);
     }
     Ok(h.finalize().into())
@@ -996,17 +1245,18 @@ fn append(conn: &Connection, key: &[u8], actor: &str, op: &str, body: &Value, at
 }
 
 /// Apply one event to the derived tables. Used by writes and by replay.
-fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value) -> Result<()> {
+/// With `text` false the search tables keep only row ids, which is all verify compares.
+fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value, text: bool) -> Result<()> {
     let i = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64);
     match op {
-        "add" => insert_memory(conn, seq, at, b)?,
+        "add" => insert_memory(conn, seq, at, b, text)?,
         "supersede" => {
             let (old, new) = (i(b, "old").context("supersede without old")?, &b["new"]);
             let new_id = i(new, "id").context("supersede without new id")?;
             let ends = i(new, "valid_from").unwrap_or(at);
             let n = conn.prepare_cached("UPDATE memories SET valid_to=?2, superseded_by=?3 WHERE id=?1 AND valid_to IS NULL AND valid_from <= ?2")?.execute(params![old, ends, new_id])?;
             ensure!(n == 1, "event {seq}: {} is not a current memory, or the new version would start before it", hex_id(old));
-            insert_memory(conn, seq, at, new)?;
+            insert_memory(conn, seq, at, new, text)?;
             conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) SELECT src, rel, ?2 FROM links WHERE dst=?1 AND rel != 'supersedes'")?.execute([old, new_id])?;
             conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) SELECT ?2, rel, dst FROM links WHERE src=?1 AND rel != 'supersedes'")?.execute([old, new_id])?;
             conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) VALUES (?1, 'supersedes', ?2)")?.execute([new_id, old])?;
@@ -1022,15 +1272,15 @@ fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value) -> Result<()
             all.sort();
             all.dedup();
             conn.prepare_cached("UPDATE memories SET tags=?2 WHERE id=?1")?.execute(params![id, all.join(" ")])?;
-            let body = memory_record(conn, id, mseq)?["body"].as_str().unwrap_or("").to_string();
-            index(conn, id, &kind, &title, &body, &all.join(" "), name.as_deref(), true)?;
+            let body = if text { memory_record(conn, id, mseq)?["body"].as_str().unwrap_or("").to_string() } else { String::new() };
+            index(conn, id, &kind, &title, &body, &all.join(" "), name.as_deref(), true, text)?;
         }
         other => bail!("unknown event op {other}"),
     }
     Ok(())
 }
 
-fn insert_memory(conn: &Connection, seq: i64, at: i64, r: &Value) -> Result<()> {
+fn insert_memory(conn: &Connection, seq: i64, at: i64, r: &Value, text: bool) -> Result<()> {
     let id = r["id"].as_i64().context("memory without id")?;
     let tags = r["tags"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default();
     let (kind, title, name) = (r["kind"].as_str().unwrap_or(""), r["title"].as_str().unwrap_or(""), r["name"].as_str());
@@ -1039,13 +1289,14 @@ fn insert_memory(conn: &Connection, seq: i64, at: i64, r: &Value) -> Result<()> 
     for l in r["links"].as_array().into_iter().flatten() {
         conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) VALUES (?1,?2,?3)")?.execute(params![id, l[0].as_str(), l[1].as_i64()])?;
     }
-    index(conn, id, kind, title, r["body"].as_str().unwrap_or(""), &tags, name, false)
+    index(conn, id, kind, title, r["body"].as_str().unwrap_or(""), &tags, name, false, text)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn index(conn: &Connection, id: i64, kind: &str, title: &str, body: &str, tags: &str, name: Option<&str>, replace: bool) -> Result<()> {
+fn index(conn: &Connection, id: i64, kind: &str, title: &str, body: &str, tags: &str, name: Option<&str>, replace: bool, text: bool) -> Result<()> {
     let table = if kind == "event" { "fts_events" } else { "fts" };
     if replace { conn.prepare_cached(&format!("DELETE FROM {table} WHERE rowid=?1"))?.execute([id])?; }
+    if !text { conn.prepare_cached(&format!("INSERT INTO {table}(rowid) VALUES (?1)"))?.execute([id])?; return Ok(()) }
     conn.prepare_cached(&format!("INSERT INTO {table}(rowid, title, body, tags, name) VALUES (?1,?2,?3,?4,?5)"))?.execute(params![id, title, body, tags, name.unwrap_or("")])?;
     Ok(())
 }
@@ -1263,7 +1514,7 @@ fn migrate_v1_into(path: &Path, tmp: &Path) -> Result<()> {
             };
             let at = parse_time(&at)?;
             let (s, _) = append(&tx, &key, &actor, &op, &nb, at)?;
-            apply(&tx, s, at, &op, &nb)?;
+            apply(&tx, s, at, &op, &nb, true)?;
         }
         tx.commit()?;
     }
@@ -1303,4 +1554,22 @@ impl Store {
 fn stamp(m: &fs::Metadata) -> Value {
     use std::os::unix::fs::MetadataExt;
     json!([m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64), m.ctime(), m.ctime_nsec()])
+}
+
+/// Keep the `n` best scores, best first.
+fn top(best: &mut Vec<(f32, i64)>, n: usize) {
+    if best.len() > n { best.select_nth_unstable_by(n, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))); best.truncate(n) }
+}
+
+/// An exclusive lock on a memory folder, held until the returned file closes. The lock file is never followed
+/// through a link or waited on as a pipe, and another sync is waited for two seconds at most.
+fn folder_lock(dir: &Path) -> Result<fs::File> {
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    let f = fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(flags).open(dir.join(".mem-export.lock"))?;
+    ensure!(f.metadata()?.is_file(), "{} is not a regular file", dir.join(".mem-export.lock").display());
+    for _ in 0..200 {
+        if f.try_lock().is_ok() { return Ok(f) }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    bail!("another sync of {} is still running", dir.display())
 }

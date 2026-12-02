@@ -448,13 +448,32 @@ fn convert(weights: &Path, vocab: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn to_blob(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+/// A stored vector: one scale, then each value as a signed byte (388 bytes for 384 values). Small enough to
+/// sit inside its SQLite row, so a scan reads the table in order with no overflow pages.
+pub fn to_blob(v: &[f32]) -> Vec<u8> {
+    let s = v.iter().fold(0f32, |a, x| a.max(x.abs())) / 127.0;
+    let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+    let mut b = s.to_le_bytes().to_vec();
+    b.extend(v.iter().map(|x| (x * inv).round().clamp(-127.0, 127.0) as i8 as u8));
+    b
+}
 
-/// Cosine against a stored little endian vector, read in place: no decoded copy per row.
+/// Cosine against a stored vector, read in place: the int8 form, or four byte floats written by earlier versions.
 pub fn cosine_bytes(a: &[f32], b: &[u8]) -> f32 {
     let (mut d, mut na, mut nb) = (0f32, 0f32, 0f32);
-    for (x, y) in a.iter().zip(f32s(b)) { d += x * y; na += x * x; nb += y * y; }
+    if b.len() == 4 * a.len() {
+        for (x, y) in a.iter().zip(f32s(b)) { d += x * y; na += x * x; nb += y * y; }
+    } else if b.len() == 4 + a.len() {
+        for (x, &y) in a.iter().zip(&b[4..]) { let y = f32::from(y as i8); d += x * y; na += x * x; nb += y * y; }
+    }
     d / (na.sqrt() * nb.sqrt() + 1e-9)
+}
+
+/// A stored vector in either form as floats.
+pub fn from_blob(b: &[u8]) -> Vec<f32> {
+    if b.len().is_multiple_of(4) && b.len() != 4 + D { return f32s(b).collect() }
+    let s = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    b[4..].iter().map(|&y| f32::from(y as i8) * s).collect()
 }
 
 /// Integer dot product in sixteen running sums; pairs of 16 bit products map to pmaddwd.

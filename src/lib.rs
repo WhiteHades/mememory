@@ -14,7 +14,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 const SCHEMA: &str = r#"
 CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE events(seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL,
@@ -25,7 +25,7 @@ CREATE TABLE memories(id INTEGER PRIMARY KEY, name TEXT, kind TEXT NOT NULL, tit
   tags TEXT NOT NULL DEFAULT '', valid_from INTEGER NOT NULL, valid_to INTEGER, superseded_by INTEGER, seq INTEGER NOT NULL);
 CREATE UNIQUE INDEX memories_name ON memories(name) WHERE name IS NOT NULL AND valid_to IS NULL;
 CREATE INDEX memories_sup ON memories(superseded_by) WHERE superseded_by IS NOT NULL;
-CREATE INDEX memories_facts ON memories(kind, seq) WHERE valid_to IS NULL AND kind != 'event';
+CREATE INDEX memories_facts ON memories(kind, seq, name, title, tags, valid_from, valid_to) WHERE valid_to IS NULL AND kind != 'event';
 CREATE INDEX memories_seq ON memories(seq);
 CREATE TABLE links(src INTEGER NOT NULL, rel TEXT NOT NULL, dst INTEGER NOT NULL, PRIMARY KEY(src, rel, dst)) WITHOUT ROWID;
 CREATE INDEX links_dst ON links(dst, rel, src);
@@ -85,6 +85,9 @@ pub struct Fact {
     pub tags: String,
     pub seq: i64,
 }
+
+/// One record of the dense vector file: an 8 byte id, then a stored vector (a scale and 384 signed bytes).
+const VEC_REC: usize = 8 + 388;
 
 /// How many new memories a search or recall embeds itself; more wait for doctor, which session start runs in
 /// the background. The prompt hook embeds none, so a large unembedded store never blocks a prompt.
@@ -258,9 +261,10 @@ impl Store {
         match (version, tables) {
             (VERSION, _) => {}
             (0, 0) => conn.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;"))?,
-            // Version 4 orders the facts index by kind then time, so the brief reads it without sorting.
-            (3, _) => conn.execute_batch("BEGIN IMMEDIATE; DROP INDEX IF EXISTS memories_facts;
-                CREATE INDEX memories_facts ON memories(kind, seq) WHERE valid_to IS NULL AND kind != 'event'; PRAGMA user_version=4; COMMIT;")?,
+            // Version 5 keeps every column the brief, exports and fact lists read in the facts index, ordered by kind then
+            // time, so they read one compact index instead of rows scattered among the events.
+            (3 | 4, _) => conn.execute_batch("BEGIN IMMEDIATE; DROP INDEX IF EXISTS memories_facts;
+                CREATE INDEX memories_facts ON memories(kind, seq, name, title, tags, valid_from, valid_to) WHERE valid_to IS NULL AND kind != 'event'; PRAGMA user_version=5; COMMIT;")?,
             (0, _) if legacy => {
                 drop(conn);
                 migrate_v1(&path)?;
@@ -515,8 +519,54 @@ impl Store {
     /// The current memories closest in meaning to the query vector `q`, best first: at most `k`, each scoring at
     /// least `min`, within the store's scope. Vectors stream through a bounded buffer, so memory stays flat.
     fn nearest(&mut self, q: &[f32], kind: Option<&str>, tag: Option<&str>, k: usize, min: f32) -> Result<Vec<(Hit, f32)>> {
+        // First the vectors alone, read in file order with no lookups, keeping the best `pool` by meaning. When at
+        // least `k` of them pass the checks, they are exactly the best `k` that pass: anything outside the pool
+        // scores lower. Otherwise the pool grows once, then the scan joins every memory as before.
+        let file = self.vec_open()?;
+        let mut pool = (4 * k + 64).max(512);
+        for _ in 0..2 {
+            let (mut best, mut seen): (Vec<(f32, i64)>, usize) = (Vec::new(), 0);
+            {
+                let mut take = |s: f32, id: i64| if s >= min { seen += 1; best.push((s, id)); if best.len() >= 2 * pool { top(&mut best, pool) } };
+                if let Some((f, n)) = &file {
+                    // The dense file, scored on every core: each thread streams its own part through one small buffer
+                    // (no large allocation to fault in) and keeps its best `pool`, so the merged list holds the overall best.
+                    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(n / 4096 + 1);
+                    let per = n.div_ceil(threads).max(1);
+                    let parts: Vec<Vec<(f32, i64)>> = std::thread::scope(|s| {
+                        let hs: Vec<_> = (0..threads).map(|p| s.spawn(move || {
+                            use std::os::unix::fs::FileExt;
+                            let mut best = Vec::new();
+                            let mut buf = vec![0u8; 2048 * VEC_REC];
+                            let (mut at, end) = (p * per, ((p + 1) * per).min(*n));
+                            while at < end {
+                                let len = (end - at).min(2048);
+                                if f.read_exact_at(&mut buf[..len * VEC_REC], (at * VEC_REC) as u64).is_err() { break }
+                                at += len;
+                                for rec in buf[..len * VEC_REC].as_chunks::<VEC_REC>().0 {
+                                    let sc = semantic::cosine_bytes(q, &rec[8..]);
+                                    if sc >= min { best.push((sc, i64::from_le_bytes([rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7]]))); if best.len() >= 2 * pool { top(&mut best, pool) } }
+                                }
+                            }
+                            top(&mut best, pool);
+                            best
+                        })).collect();
+                        hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+                    });
+                    for (sc, id) in parts.into_iter().flatten() { take(sc, id) }
+                } else {
+                    let mut stmt = self.conn.prepare_cached("SELECT id, v FROM vectors")?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(r) = rows.next()? { take(semantic::cosine_bytes(q, r.get_ref(1)?.as_blob()?), r.get(0)?) }
+                }
+            }
+            let full = seen <= pool;
+            top(&mut best, pool);
+            let hits = self.passing(best, kind, tag, k)?;
+            if hits.len() >= k || full { return Ok(hits) }
+            pool *= 8;
+        }
         let mut best: Vec<(f32, i64)> = Vec::new();
-        let cut = |best: &mut Vec<(f32, i64)>| { best.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))); best.truncate(k) };
         {
             // CROSS JOIN reads the vectors in file order and looks each memory up by id: 4x faster than the reverse.
             let mut stmt = self.conn.prepare_cached("SELECT v.id, v.v, m.tags FROM vectors v CROSS JOIN memories m ON m.id = v.id
@@ -526,16 +576,22 @@ impl Store {
                 let tags = r.get_ref(2)?.as_str()?;
                 if self.scopes.as_deref().is_some_and(|s| !in_scope(tags, s)) { continue }
                 let s = semantic::cosine_bytes(q, r.get_ref(1)?.as_blob()?);
-                if s >= min { best.push((s, r.get(0)?)); if best.len() >= 4 * k + 64 { cut(&mut best) } }
+                if s >= min { best.push((s, r.get(0)?)); if best.len() >= 4 * k + 64 { top(&mut best, k) } }
             }
         }
-        cut(&mut best);
-        // The scan's read has ended, so each winner is checked again: one retired or moved out of scope since is dropped.
-        let mut stmt = self.conn.prepare_cached("SELECT id, name, kind, title, tags, valid_to FROM memories WHERE id = ?1 AND valid_to IS NULL")?;
+        self.passing(best, kind, tag, k)
+    }
+
+    /// The candidates, best first, that are current, of `kind`, carry `tag` and are in scope; at most `k`.
+    fn passing(&self, mut best: Vec<(f32, i64)>, kind: Option<&str>, tag: Option<&str>, k: usize) -> Result<Vec<(Hit, f32)>> {
+        best.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut stmt = self.conn.prepare_cached("SELECT id, name, kind, title, tags, valid_to FROM memories WHERE id = ?1 AND valid_to IS NULL AND kind != 'event'")?;
         let mut hits = Vec::new();
         for (s, id) in best {
+            if hits.len() == k { break }
             let Some(h) = stmt.query_row([id], |r| Ok(Hit { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, valid_to: r.get(5)? })).optional()? else { continue };
-            if self.scopes.as_deref().is_none_or(|sc| in_scope(&h.tags, sc)) { hits.push((h, s)) }
+            let wanted = kind.is_none_or(|k| h.kind == k) && tag.is_none_or(|t| h.tags.split(' ').any(|x| x == t));
+            if wanted && self.scopes.as_deref().is_none_or(|sc| in_scope(&h.tags, sc)) { hits.push((h, s)) }
         }
         Ok(hits)
     }
@@ -567,10 +623,55 @@ impl Store {
     /// Whether meaning search can run now (the model is installed and loads).
     pub fn meaning_ready(&mut self) -> bool { self.embedder().is_some() }
 
+
+    /// The dense copy of the vectors that meaning search scans: per memory its id, then the stored vector, one
+    /// fixed size record each, in a file beside the database. Batches append to it and a full sync rewrites it.
+    /// `vector_state` counts the table's rows in the same transaction as each insert, so a file holding another
+    /// number of records is stale: search then reads the table, and the next full sync rebuilds the file.
+    fn vec_path(&self) -> PathBuf { let mut p = self.path.clone().into_os_string(); p.push(".vec"); PathBuf::from(p) }
+
+    fn vec_append(&self, recs: &[(i64, Vec<u8>)]) -> Result<()> {
+        let mut buf = Vec::with_capacity(recs.len() * VEC_REC);
+        for (id, v) in recs { if v.len() == VEC_REC - 8 { buf.extend(id.to_le_bytes()); buf.extend(v) } }
+        fs::OpenOptions::new().create(true).append(true).mode(0o600).open(self.vec_path())?.write_all(&buf)?;
+        Ok(())
+    }
+
+    fn vec_rebuild(&mut self) -> Result<()> {
+        let mut buf = Vec::new();
+        let mut rows = 0i64;
+        {
+            let mut stmt = self.conn.prepare("SELECT id, v FROM vectors")?;
+            let mut q = stmt.query([])?;
+            while let Some(r) = q.next()? {
+                let v = r.get_ref(1)?.as_blob()?;
+                if v.len() == VEC_REC - 8 { buf.extend(r.get::<_, i64>(0)?.to_le_bytes()); buf.extend(v); rows += 1 }
+            }
+        }
+        write_private(&self.vec_path(), &buf, false)?;
+        self.conn.execute("INSERT INTO vector_state(k, v) VALUES ('rows', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [rows])?;
+        Ok(())
+    }
+
+    /// Whether the dense file holds as many records as the table has rows.
+    fn vec_fresh(&self) -> Result<bool> {
+        let rows = self.conn.query_row("SELECT v FROM vector_state WHERE k = 'rows'", [], |r| r.get::<_, i64>(0)).optional()?;
+        Ok(rows.is_some_and(|n| fs::metadata(self.vec_path()).is_ok_and(|m| m.len() == n as u64 * VEC_REC as u64)))
+    }
+
+    /// The dense file and its record count when it matches the table, else None.
+    fn vec_open(&self) -> Result<Option<(fs::File, usize)>> {
+        if !self.vec_fresh()? { return Ok(None) }
+        let Ok(f) = fs::File::open(self.vec_path()) else { return Ok(None) };
+        let n = f.metadata()?.len() as usize / VEC_REC;
+        Ok(Some((f, n)))
+    }
+
     /// Whether current memories wait for a vector beyond what a quick sync embeds.
     pub fn vectors_pending(&self) -> Result<bool> {
         let done: i64 = self.conn.query_row("SELECT v FROM vector_state WHERE k = 'seq'", [], |r| r.get(0)).optional()?.unwrap_or(0);
-        Ok(self.conn.query_row("SELECT 1 FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors) LIMIT 1", [done], |_| Ok(())).optional()?.is_some())
+        let stale_file = !self.vec_fresh()? && self.conn.query_row("SELECT 1 FROM vectors LIMIT 1", [], |_| Ok(())).optional()?.is_some();
+        Ok(stale_file || self.conn.query_row("SELECT 1 FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors) LIMIT 1", [done], |_| Ok(())).optional()?.is_some())
     }
 
     /// Embed current memories that have no vector yet. Only memories written since the last sync are looked at,
@@ -583,6 +684,13 @@ impl Store {
         let done: i64 = if full { 0 } else { self.conn.query_row("SELECT v FROM vector_state WHERE k = 'seq'", [], |r| r.get(0)).optional()?.unwrap_or(0) };
         if done >= head { return Ok(0) }
         if full { self.conn.execute("DELETE FROM vectors WHERE id NOT IN (SELECT id FROM memories WHERE valid_to IS NULL AND kind != 'event')", [])?; }
+        // Vectors earlier versions stored as four byte floats take the compact form in place; no model is needed.
+        if full {
+            let old: Vec<(i64, Vec<u8>)> = self.conn.prepare("SELECT id, v FROM vectors WHERE length(v) != 388")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            let tx = self.conn.transaction()?;
+            for (id, v) in old { tx.execute("UPDATE vectors SET v = ?2 WHERE id = ?1", params![id, semantic::to_blob(&semantic::from_blob(&v))])?; }
+            tx.commit()?;
+        }
         // `+kind` keeps SQLite on the seq index, so only the new part of the log is read.
         let rows: Vec<(i64, String, i64)> = self.conn.prepare_cached(
             "SELECT id, title, seq FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors) ORDER BY seq LIMIT ?2")?
@@ -592,10 +700,15 @@ impl Store {
             let texts = batch.iter().map(|(id, title, seq)| Ok(format!("{title}\n{}", memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or(""))))
                 .collect::<Result<Vec<String>>>()?;
             let vecs = self.embedder().context("the meaning search model is not installed; run mememory doctor --fix")?.documents(&texts)?;
+            let mut recs: Vec<(i64, Vec<u8>)> = batch.iter().zip(vecs).map(|((id, _, _), v)| (*id, semantic::to_blob(&v))).collect();
             let tx = self.conn.transaction()?;
-            for ((id, _, _), v) in batch.iter().zip(vecs) { tx.execute("INSERT OR REPLACE INTO vectors(id, v) VALUES (?1, ?2)", params![id, semantic::to_blob(&v)])?; }
+            // A sync running at the same time may have embedded some already; only rows inserted here count.
+            recs.retain(|(id, v)| tx.execute("INSERT OR IGNORE INTO vectors(id, v) VALUES (?1, ?2)", params![id, v]).is_ok_and(|n| n == 1));
+            tx.execute("INSERT INTO vector_state(k, v) VALUES ('rows', ?1) ON CONFLICT(k) DO UPDATE SET v = v + excluded.v", [recs.len() as i64])?;
             tx.commit()?;
+            self.vec_append(&recs)?;
         }
+        if full { self.vec_rebuild()? }
         // The checkpoint only moves forward, so a slow sync that ends late cannot undo a newer one. A sync cut
         // short by `limit` stops it at the last memory embedded, so the next one continues from there.
         let reached = if rows.len() == limit { rows.last().map_or(head, |r| r.2) } else { head };
@@ -866,7 +979,7 @@ impl Store {
         fs::create_dir_all(dir)?;
         // `+seq` lets SQLite read the small index of named current memories and sort them, instead of walking every
         // event in seq order: the cost follows the number of named memories, not the size of the log.
-        let mut stmt = self.conn.prepare("SELECT id, name, kind, title, seq, tags FROM memories WHERE valid_to IS NULL AND name IS NOT NULL ORDER BY +seq")?;
+        let mut stmt = self.conn.prepare("SELECT id, name, kind, title, seq, tags FROM memories WHERE valid_to IS NULL AND kind != 'event' AND name IS NOT NULL ORDER BY +seq")?;
         let rows: Vec<(i64, String, String, String, i64, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<rusqlite::Result<_>>()?;
         let (mut index, mut n) = (Vec::new(), 0);
         let mut written = std::collections::HashSet::new();
@@ -1286,4 +1399,9 @@ impl Store {
 fn stamp(m: &fs::Metadata) -> Value {
     use std::os::unix::fs::MetadataExt;
     json!([m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64), m.ctime(), m.ctime_nsec()])
+}
+
+/// Keep the `n` best scores, best first.
+fn top(best: &mut Vec<(f32, i64)>, n: usize) {
+    if best.len() > n { best.select_nth_unstable_by(n, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))); best.truncate(n) }
 }

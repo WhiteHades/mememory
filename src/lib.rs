@@ -484,8 +484,11 @@ impl Store {
     /// Current memories other than events written after event `since`, newest first; only `kinds` when given.
     pub fn facts(&self, kinds: &[&str], since: i64) -> Result<Vec<Fact>> {
         let kinds = format!(" {} ", kinds.join(" "));
-        Ok(self.conn.prepare_cached("SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND seq > ?1
-             AND (?2 = '  ' OR instr(?2, ' ' || kind || ' ') > 0) ORDER BY seq DESC")?
+        // Everything (`since` 0) reads the small index of current facts; a delta walks seq from `since`, so neither
+        // plan visits the events in between.
+        let order = if since == 0 { "+seq" } else { "seq" };
+        Ok(self.conn.prepare_cached(&format!("SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND {order} > ?1
+             AND (?2 = '  ' OR instr(?2, ' ' || kind || ' ') > 0) ORDER BY {order} DESC"))?
             .query_map(params![since, kinds], |r| Ok(Fact { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, seq: r.get(5)? }))?
             .collect::<rusqlite::Result<_>>()?)
     }
@@ -732,16 +735,24 @@ impl Store {
     /// Returns (stored from files, exported).
     pub fn sync_dir(&mut self, actor: &str, dir: &Path, scopes: Option<&[String]>, scope_tag: Option<&str>) -> Result<(usize, usize)> {
         fs::create_dir_all(dir)?;
-        let manifest: std::collections::HashMap<String, String> = fs::read_to_string(dir.join(".mem-export.json")).ok()
-            .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // The manifest keeps, per file this store wrote or read, its hash, size and change time, and `seq`, the newest
+        // event already exported. A file with the same size and time is unchanged, so a sync reads only what changed
+        // and writes only memories newer than `seq`.
+        let old: Value = fs::read_to_string(dir.join(".mem-export.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        let known = old.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
+        let since = old.get("seq").and_then(Value::as_i64);
+        let missing: std::collections::HashSet<String> = known.keys().filter(|f| !dir.join(f.as_str()).exists()).cloned().collect();
         let mut entries: Vec<PathBuf> = fs::read_dir(dir)?.flatten().map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md") && p.is_file()).collect();
         entries.sort();
         let mut stored = 0;
         for path in entries {
             let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            let seen = known.get(&file);
+            let st = stamp(&fs::metadata(&path)?);
+            if seen.is_some_and(|k| k[1] == st) { continue }
             let text = fs::read_to_string(&path)?;
-            if manifest.get(&file).is_some_and(|h| *h == hex(&Sha256::digest(text.as_bytes()))) { continue }
+            if seen.is_some_and(|k| k[0] == hex(&Sha256::digest(text.as_bytes()))) { continue }
             let Some((front, body)) = split_frontmatter(&text) else { continue };
             let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(|v| v.trim().trim_matches('"').replace("\\\"", "\"")));
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -775,25 +786,32 @@ impl Store {
             }
             stored += 1;
         }
-        let n = self.export_scoped(dir, scopes)?;
-        let mut hashes = serde_json::Map::new();
+        let n = self.export_since(dir, scopes, since, &missing)?;
+        let mut files = serde_json::Map::new();
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
-            if file.ends_with(".md") && e.file_type()?.is_file() { hashes.insert(file, json!(hex(&Sha256::digest(&fs::read(e.path())?)))); }
+            if !file.ends_with(".md") || !e.file_type()?.is_file() { continue }
+            let st = stamp(&e.metadata()?);
+            let hash = match known.get(&file) { Some(k) if k[1] == st => k[0].clone(), _ => json!(hex(&Sha256::digest(&fs::read(e.path())?))) };
+            files.insert(file, json!([hash, st]));
         }
-        write_if_changed(&dir.join(".mem-export.json"), &serde_json::to_string(&hashes)?)?;
+        write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": self.max_seq()?, "files": files}).to_string())?;
         Ok((stored, n))
     }
 
     /// Export every current memory of the exported kinds, whatever its scope.
-    pub fn export(&self, dir: &Path) -> Result<usize> { self.export_scoped(dir, None) }
+    pub fn export(&self, dir: &Path) -> Result<usize> { self.export_since(dir, None, None, &Default::default()) }
 
     /// Export the memories one project should see: global ones (no `in-` tag) plus those tagged
     /// `in-<scope>` for one of its scopes. Files this store generated earlier and no longer
     /// exports are removed; files it does not know are left for `import_md`.
-    pub fn export_scoped(&self, dir: &Path, scopes: Option<&[String]>) -> Result<usize> {
+    /// With `since`, only memories newer than that event and the files in `missing` are written again; the
+    /// index and the removal of files no longer exported always cover everything.
+    pub fn export_since(&self, dir: &Path, scopes: Option<&[String]>, since: Option<i64>, missing: &std::collections::HashSet<String>) -> Result<usize> {
         fs::create_dir_all(dir)?;
-        let mut stmt = self.conn.prepare("SELECT id, name, kind, title, seq, tags FROM memories WHERE valid_to IS NULL AND name IS NOT NULL ORDER BY seq")?;
+        // `+seq` lets SQLite read the small index of named current memories and sort them, instead of walking every
+        // event in seq order: the cost follows the number of named memories, not the size of the log.
+        let mut stmt = self.conn.prepare("SELECT id, name, kind, title, seq, tags FROM memories WHERE valid_to IS NULL AND name IS NOT NULL ORDER BY +seq")?;
         let rows: Vec<(i64, String, String, String, i64, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<rusqlite::Result<_>>()?;
         let (mut index, mut n) = (Vec::new(), 0);
         let mut written = std::collections::HashSet::new();
@@ -803,10 +821,13 @@ impl Store {
                 let own: Vec<String> = tags.split(' ').filter_map(|t| t.strip_prefix("in-")).map(str::to_lowercase).collect();
                 if !own.is_empty() && !own.iter().any(|s| scopes.contains(s)) { continue }
             }
-            written.insert(format!("{name}.md"));
+            let file = format!("{name}.md");
             ensure!(valid_word(&name) && !name.eq_ignore_ascii_case("memory"), "memory name {name:?} is not a safe file name");
-            let body = memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
-            write_if_changed(&dir.join(format!("{name}.md")), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(&title)))?;
+            if since.is_none_or(|w| seq > w) || missing.contains(&file) {
+                let body = memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
+                write_if_changed(&dir.join(format!("{name}.md")), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(&title)))?;
+            }
+            written.insert(file);
             index.push((EXPORT_KINDS.iter().position(|k| *k == kind).unwrap_or(9), seq, kind, name, title));
             n += 1;
         }
@@ -1183,4 +1204,9 @@ impl Store {
         if rest.len() < 9 || top - rest.iter().map(|h| h.1).sum::<f32>() / (rest.len() as f32) < gap { return Ok(Vec::new()) }
         Ok(hits.into_iter().filter(|h| h.1 >= top - 0.03).take(limit).collect())
     }
+}
+
+/// A file's size and change time, enough to tell it was not touched since the last sync.
+fn stamp(m: &fs::Metadata) -> Value {
+    json!([m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)])
 }

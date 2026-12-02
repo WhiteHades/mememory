@@ -838,7 +838,7 @@ impl Store {
         // Rank inside the index first and look up only the best `pool`: a common word matches most memories, and
         // reading each one's row to check the filter cost more than ranking them all. When at least `limit` of the
         // pool pass the filter they are exactly the best `limit` that pass; otherwise the full query runs.
-        let pool = (limit * 4 + 64).max(512);
+        let pool = limit.saturating_mul(4).saturating_add(64).clamp(512, i64::MAX as usize);
         let rank = format!("bm25({t}, 4.0, 1.0, 2.0, 3.0)");
         // A memory the filter turns away comes back as a row of nulls, so one pass both fills the hits and counts the
         // pool: a pool that was not full held every match.

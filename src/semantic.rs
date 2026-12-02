@@ -181,12 +181,23 @@ impl Embedder {
     /// Output rows `range` for every token, laid out token by token. Each weight row is widened once,
     /// its scale folded in, and every token reuses it while it is hot.
     fn rows(&self, l: &Linear, x: &[f32], t: usize, range: std::ops::Range<usize>) -> Vec<f32> {
-        let n = range.len();
+        let (n, c) = (range.len(), l.cols);
+        // Each token's activations become 12 bit integers with their own scale, so a product of two sums
+        // fits 32 bits over 1536 columns and the multiply adds run as integer pairs (pmaddwd).
+        let mut xq = vec![0i16; t * c];
+        let mut xs = vec![0f32; t];
+        for r in 0..t {
+            let row = &x[r * c..][..c];
+            let m = row.iter().fold(0f32, |a, v| a.max(v.abs()));
+            xs[r] = if m > 0.0 { m / 2047.0 } else { 1.0 };
+            let inv = 1.0 / xs[r];
+            for (q, v) in xq[r * c..][..c].iter_mut().zip(row) { *q = (v * inv + 0.5f32.copysign(*v)) as i16 }
+        }
         let mut y = vec![0f32; t * n];
-        let mut w = [0f32; FF];
+        let mut w = [0i16; FF];
         for (k, o) in range.enumerate() {
-            for (w, &b) in w.iter_mut().zip(&self.buf[l.off + o * l.cols..][..l.cols]) { *w = f32::from(b as i8) * l.scale[o] }
-            for r in 0..t { y[r * n + k] = dot(&x[r * l.cols..][..l.cols], &w[..l.cols]) + l.bias[o] }
+            for (w, &b) in w.iter_mut().zip(&self.buf[l.off + o * c..][..c]) { *w = i16::from(b as i8) }
+            for r in 0..t { y[r * n + k] = dot_i16(&xq[r * c..][..c], &w[..c]) as f32 * xs[r] * l.scale[o] + l.bias[o] }
         }
         y
     }
@@ -413,4 +424,13 @@ pub fn cosine_bytes(a: &[f32], b: &[u8]) -> f32 {
     let (mut d, mut na, mut nb) = (0f32, 0f32, 0f32);
     for (x, c) in a.iter().zip(b.chunks_exact(4)) { let y = f32::from_le_bytes([c[0], c[1], c[2], c[3]]); d += x * y; na += x * x; nb += y * y; }
     d / (na.sqrt() * nb.sqrt() + 1e-9)
+}
+
+/// Integer dot product in sixteen running sums; pairs of 16 bit products map to pmaddwd.
+fn dot_i16(a: &[i16], b: &[i16]) -> i32 {
+    let mut acc = [0i32; 16];
+    let (a, _) = a.as_chunks::<16>();
+    let (b, _) = b.as_chunks::<16>();
+    for (x, y) in a.iter().zip(b) { for i in 0..16 { acc[i] += i32::from(x[i]) * i32::from(y[i]) } }
+    acc.iter().sum()
 }

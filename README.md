@@ -53,7 +53,7 @@ Agents get memory without being asked:
 
 ### Viewer
 
-`viewer/` is a desktop window onto the same store, built with [Rune](https://github.com/anomalyco/rune): every current memory in a list you can search and filter by kind, the chosen one with its body, links and earlier versions, and the store's stats. It writes no memories. It is a separate crate, so the command line tool never builds its GPU stack.
+`viewer/` is a desktop window onto the same store, built with [Rune](https://github.com/anomalyco/rune): every current memory other than logged events in a list you can search and filter by kind, the chosen one with its body, links and earlier versions, and the store's stats. It only reads: it never creates, upgrades or writes a store. It is a separate crate, so the command line tool never builds its GPU stack.
 
 ```sh
 cargo run --release --manifest-path viewer/Cargo.toml

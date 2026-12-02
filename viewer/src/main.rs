@@ -1,11 +1,12 @@
 //! mememory-view: every current memory in a searchable list, the chosen one with its body, links and
 //! earlier versions, and the store's stats. It reads the store mememory uses (MEM_DB and the other settings
-//! apply), writes no memories, and never creates a store that is not there.
+//! apply) read only, so it never creates, upgrades or writes a store. Logged events stay out of the list.
 //! `--snap view.png --scene sample` renders it headless with sample data.
 
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 use rune::tok::{self, Theme, radius, type_};
 use rune::{Align, App, AppSpec, Cx, El, GrowthSpec, Latest, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
@@ -22,8 +23,8 @@ impl Item {
     }
 }
 
-/// What a background load hands back: every current memory and the store's stats lines.
-struct Loaded { items: Vec<Item>, stats: Vec<String>, path: String }
+/// What a background load hands back: every current memory and the store it came from.
+struct Loaded { items: Vec<Item>, path: PathBuf }
 
 enum Pane { Memory, Stats }
 
@@ -36,23 +37,26 @@ struct State {
     kind: Option<String>,
     query: TextEdit,
     selected: Option<String>,
-    detail: Option<Result<Value, String>>,
-    stats: Vec<String>,
-    path: String,
+    /// The id the detail belongs to, and the memory or why it could not be read.
+    detail: Option<(String, Result<Value, String>)>,
+    stats: Result<Vec<String>, String>,
+    /// The store the list came from; detail and stats read this same file.
+    path: Option<PathBuf>,
     pane: Pane,
     status: String,
     /// Bumped whenever `shown` changes, so the list knows its rows moved.
     version: u64,
     load: Latest<Result<Loaded, String>>,
     show: Latest<(String, Result<Value, String>)>,
+    stats_load: Latest<Result<Vec<String>, String>>,
 }
 
 impl Default for State {
     fn default() -> Self {
         State {
             items: Vec::new(), shown: Vec::new(), kinds: Vec::new(), kind: None, query: TextEdit::default(), selected: None,
-            detail: None, stats: Vec::new(), path: String::new(), pane: Pane::Memory, status: "Loading…".into(), version: 0,
-            load: Latest::default(), show: Latest::default(),
+            detail: None, stats: Err("Loading…".into()), path: None, pane: Pane::Memory, status: "Loading…".into(), version: 0,
+            load: Latest::default(), show: Latest::default(), stats_load: Latest::default(),
         }
     }
 }
@@ -66,8 +70,7 @@ impl State {
         kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         self.items = l.items;
         self.kinds = kinds;
-        self.stats = l.stats;
-        self.path = l.path;
+        self.path = Some(l.path);
         self.status = String::new();
         self.refilter();
     }
@@ -85,22 +88,27 @@ impl State {
     fn open(&mut self, id: String) {
         self.selected = Some(id.clone());
         self.pane = Pane::Memory;
-        self.show.request((mememory::db_path(), id), |(path, id)| { let r = show(path, &id); (id, r) });
+        let Some(path) = self.path.clone() else { return };
+        self.show.request((path, id), |(path, id)| { let r = show(path, &id); (id, r) });
     }
 }
 
-fn load(path: std::path::PathBuf) -> Result<Loaded, String> {
-    if !path.exists() { return Err(format!("No store at {}", path.display())) }
-    let store = mememory::Store::open_at(path).map_err(|e| e.to_string())?;
+fn load(path: PathBuf) -> Result<Loaded, String> {
+    let store = mememory::Store::open_read(path.clone()).map_err(|e| format!("{e:#}"))?;
     let facts = store.facts(&[], 0).map_err(|e| e.to_string())?;
     let items = facts.into_iter()
         .map(|f| Item::new(mememory::hex_id(f.id), f.name.unwrap_or_default(), f.kind, f.title, f.tags)).collect();
-    let stats = store.stats().map_err(|e| e.to_string())?;
-    Ok(Loaded { items, stats, path: store.path.display().to_string() })
+    Ok(Loaded { items, path })
 }
 
-fn show(path: std::path::PathBuf, id: &str) -> Result<Value, String> {
-    mememory::Store::open_at(path).and_then(|s| s.show(id)).map_err(|e| e.to_string())
+fn stats(path: PathBuf) -> Result<Vec<String>, String> {
+    mememory::Store::open_read(path).and_then(|s| s.stats()).map_err(|e| format!("{e:#}"))
+}
+
+/// The memory with exactly this 12 digit id, never one whose name happens to look like it.
+fn show(path: PathBuf, id: &str) -> Result<Value, String> {
+    let n = i64::from_str_radix(id, 16).map_err(|_| format!("{id} is not a memory id"))?;
+    mememory::Store::open_read(path).and_then(|s| s.show_id(n)).map_err(|e| format!("{e:#}"))
 }
 
 const LIST_W: f32 = 380.0;
@@ -111,19 +119,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let header = row().w_full().h(48.0).px(16.0).gap(12.0).center_y()
         .child(text("mememory").font(type_::TITLE).color(t.text))
         .child(text(format!("{} memories", s.items.len())).font(type_::LABEL).color(t.text_secondary).grow(1.0))
-        .child(tab("Memory", matches!(s.pane, Pane::Memory), t, dark, |s| s.pane = Pane::Memory))
-        .child(tab("Stats", matches!(s.pane, Pane::Stats), t, dark, |s| s.pane = Pane::Stats));
+        .child(row().key("tabs").role("tablist").label("View").focus_group().gap(4.0).center_y()
+            .child(tab("Memory", 1, matches!(s.pane, Pane::Memory), t, dark, |s| s.pane = Pane::Memory))
+            .child(tab("Stats", 2, matches!(s.pane, Pane::Stats), t, dark, |s| s.pane = Pane::Stats)));
     let right = match s.pane {
         Pane::Memory => detail(s, t, dark),
-        Pane::Stats => stats(s, t),
+        Pane::Stats => stats_pane(s, t),
     };
     col().w_full().h_full().fill(t.bg)
         .child(header)
         .child(row().w_full().grow(1.0).min_h(0.0).child(list(s, t, dark)).child(right))
 }
 
-fn tab(label: &'static str, on: bool, t: Theme, dark: bool, f: fn(&mut State)) -> El {
-    el().key(format!("tab-{label}")).role("tab").label(label).checked(on).focusable(true).h(30.0).px(12.0).center().radius(radius::SM)
+fn tab(label: &'static str, at: usize, on: bool, t: Theme, dark: bool, f: fn(&mut State)) -> El {
+    el().key(format!("tab-{label}")).role("tab").label(label).focus_selected(on).position_in_set(at, 2).focusable(true).h(30.0).px(12.0).center().radius(radius::SM)
         .fill(if on { t.card } else { t.bg })
         .child(text(label).font(type_::LABEL).color(if on { tok::accent(0, dark) } else { t.text_secondary }))
         .on_press(move |s: &mut State| f(s))
@@ -136,15 +145,15 @@ fn list(s: &State, t: Theme, dark: bool) -> El {
         .on_edit(|s: &mut State| &mut s.query)
         .on_input_change(|s: &mut State, _: &mut Tx| s.refilter());
     let mut chips = row().key("kinds").w_full().gap(6.0).flex_wrap()
-        .child(chip("all".into(), s.items.len(), s.kind.is_none(), t, dark));
-    for (k, n) in &s.kinds { chips = chips.child(chip(k.clone(), *n, s.kind.as_deref() == Some(k), t, dark)) }
-    let rows = col().key("rows").w_full().growth(GrowthSpec::default())
+        .child(chip(None, s.items.len(), s.kind.is_none(), t, dark));
+    for (k, n) in &s.kinds { chips = chips.child(chip(Some(k.clone()), *n, s.kind.as_deref() == Some(k), t, dark)) }
+    let rows = col().key("rows").role("listbox").label("Memories").w_full().growth(GrowthSpec::default())
         .virtual_rows(s.shown.len(), 52.0,
             |s: &State, i| Cow::Owned(s.items[s.shown[i]].id.clone()),
             move |s: &State, i| item_row(&s.items[s.shown[i]], s.selected.as_deref() == Some(s.items[s.shown[i]].id.as_str()), t, dark))
         .virtual_rows_version(s.version);
     let body: El = if !s.status.is_empty() {
-        text(s.status.clone()).font(type_::BODY).color(t.text_secondary)
+        text(s.status.clone()).font(type_::BODY).color(t.text_secondary).w_full().wrap().selectable(true)
     } else if s.shown.is_empty() {
         text("Nothing matches").font(type_::BODY).color(t.text_secondary)
     } else {
@@ -154,14 +163,16 @@ fn list(s: &State, t: Theme, dark: bool) -> El {
         .child(search).child(chips).child(body)
 }
 
-fn chip(kind: String, n: usize, on: bool, t: Theme, dark: bool) -> El {
-    let k = kind.clone();
-    row().key(format!("kind-{kind}")).role("button").label(kind.clone()).checked(on).focusable(true).h(26.0).px(10.0).gap(6.0).center_y()
+/// A kind filter; `None` is the chip that shows every kind, keyed apart from any kind's own name.
+fn chip(kind: Option<String>, n: usize, on: bool, t: Theme, dark: bool) -> El {
+    let key = kind.as_ref().map_or("all-kinds".into(), |k| format!("kind-{k}"));
+    let label = kind.clone().unwrap_or_else(|| "all".into());
+    row().key(key).role("button").label(label.clone()).checked(on).focusable(true).h(26.0).px(10.0).gap(6.0).center_y()
         .radius(13.0).fill(if on { tok::accent(0, dark).alpha(0.18) } else { t.card })
-        .child(text(kind).font(type_::LABEL).color(if on { tok::accent(0, dark) } else { t.text }))
+        .child(text(label).font(type_::LABEL).color(if on { tok::accent(0, dark) } else { t.text }))
         .child(text(n.to_string()).font(type_::LABEL).color(t.text_secondary))
         .on_press(move |s: &mut State| {
-            s.kind = if k == "all" { None } else { Some(k.clone()) };
+            s.kind = kind.clone();
             s.refilter();
         })
 }
@@ -169,7 +180,7 @@ fn chip(kind: String, n: usize, on: bool, t: Theme, dark: bool) -> El {
 fn item_row(it: &Item, on: bool, t: Theme, dark: bool) -> El {
     let id = it.id.clone();
     let name = if it.name.is_empty() { it.id.clone() } else { it.name.clone() };
-    col().role("button").label(name.clone()).checked(on).focusable(true).w_full().h(52.0).px(10.0).py(6.0).gap(2.0)
+    col().role("option").label(name.clone()).focus_selected(on).focusable(true).w_full().h(52.0).px(10.0).py(6.0).gap(2.0)
         .radius(radius::SM).fill(if on { tok::accent(0, dark).alpha(0.14) } else { t.bg })
         .hover_fill(t.card)
         .child(row().w_full().gap(8.0).center_y()
@@ -181,13 +192,18 @@ fn item_row(it: &Item, on: bool, t: Theme, dark: bool) -> El {
 
 fn detail(s: &State, t: Theme, dark: bool) -> El {
     let pane = col().key("detail").grow(1.0).h_full().min_w(0.0).padding(20.0).gap(14.0).fill(t.card);
-    let Some(d) = &s.detail else {
+    let Some(sel) = &s.selected else {
         let hint = if s.items.is_empty() { "" } else { "Choose a memory on the left" };
         return pane.center().child(text(hint).font(type_::BODY).color(t.text_secondary));
     };
+    // The previous memory never stands in for the one just chosen.
+    let d = match &s.detail {
+        Some((id, d)) if id == sel => d,
+        _ => return pane.center().child(text("Loading…").font(type_::BODY).color(t.text_secondary)),
+    };
     let d = match d {
         Ok(d) => d,
-        Err(e) => return pane.child(text(e.clone()).font(type_::BODY).color(t.text_secondary)),
+        Err(e) => return pane.child(text(e.clone()).font(type_::BODY).color(t.text_secondary).w_full().wrap().selectable(true)),
     };
     let str_of = |k: &str| d[k].as_str().unwrap_or_default().to_string();
     let name = d["name"].as_str().map(str::to_string).unwrap_or_else(|| str_of("id"));
@@ -237,11 +253,15 @@ fn link_row(lead: String, title: String, id: String, t: Theme, dark: bool) -> El
         .on_press(move |s: &mut State| s.open(id.clone()))
 }
 
-fn stats(s: &State, t: Theme) -> El {
+fn stats_pane(s: &State, t: Theme) -> El {
+    let path = s.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let mut c = col().key("stats").grow(1.0).h_full().min_w(0.0).padding(20.0).gap(6.0).fill(t.card)
         .child(text("Store").font(type_::TITLE).color(t.text))
-        .child(text(s.path.clone()).font(type_::LABEL).color(t.text_secondary).w_full());
-    for l in &s.stats { c = c.child(text(l.clone()).font(type_::BODY.mono()).color(t.text).w_full()) }
+        .child(text(path).font(type_::LABEL).color(t.text_secondary).w_full().wrap());
+    match &s.stats {
+        Ok(lines) => for l in lines { c = c.child(text(l.clone()).font(type_::BODY.mono()).color(t.text).w_full()) },
+        Err(e) => c = c.child(text(e.clone()).font(type_::BODY).color(t.text_secondary).w_full().wrap()),
+    }
     c.scroll(ScrollSpec { stick_bottom: false })
 }
 
@@ -255,37 +275,43 @@ fn sample(s: &mut State) {
             m("0000000000a4", "no-release", "decision", "Version stays at 0.1.0 until the owner says otherwise", "decision"),
             m("0000000000a5", "plain-writing", "feedback", "Short sentences, active voice, one idea each", "feedback"),
         ],
-        stats: vec!["feedback 2 current 3 total".into(), "reference 1 current 1 total".into(), "events 380, links 22, 1480 KB".into()],
         path: "~/.local/state/mememory/memory.db".into(),
     });
+    s.stats = Ok(vec!["feedback 2 current 3 total".into(), "reference 1 current 1 total".into(), "events 380, links 22, 1480 KB".into()]);
     s.selected = Some("0000000000a2".into());
-    s.detail = Some(Ok(serde_json::json!({
+    s.detail = Some(("0000000000a2".into(), Ok(serde_json::json!({
         "id": "0000000000a2", "name": "deploy-notes", "kind": "reference", "title": "Deploy checklist: run migrations, then restart the api",
         "tags": "ops", "body": "Run migrations first, then restart the api, then check the health page.", "source": "",
         "actor": "you", "valid_from": "2026-12-01T09:00:00Z", "valid_to": null, "superseded_by": null,
         "links": [{"dir": "out", "rel": "relates", "id": "0000000000a1", "title": "Show a status as the dashboard first, then a short reply"}],
         "history": [{"id": "0000000000b2", "valid_from": "2026-11-01T09:00:00Z", "valid_to": "2026-12-01T09:00:00Z"}],
-    })));
+    }))));
 }
 
 fn main() {
     let mut spec = AppSpec::new("mememory", (1040.0, 680.0), State::default, view);
     spec.scenes = &[("sample", sample), ("stats", |s| { sample(s); s.pane = Pane::Stats })];
-    spec.setup = Some(|s: &mut State, waker| { s.load.set_waker(waker.clone()); s.show.set_waker(waker) });
+    spec.setup = Some(|s: &mut State, waker| { s.load.set_waker(waker.clone()); s.show.set_waker(waker.clone()); s.stats_load.set_waker(waker) });
     spec.poll = Some(|s: &mut State, _, _: &mut Tx| {
         let mut changed = false;
         if let Some(r) = s.load.take() {
-            match r { Ok(l) => s.set(l), Err(e) => s.status = e }
+            match r {
+                // The list shows first; stats, which read every event, follow on their own.
+                Ok(l) => { s.stats_load.request(l.path.clone(), stats); s.set(l) }
+                Err(e) => { s.stats = Err(e.clone()); s.status = e }
+            }
             changed = true;
         }
+        if let Some(r) = s.stats_load.take() { s.stats = r; changed = true }
         if let Some((id, r)) = s.show.take() {
-            if s.selected.as_deref() == Some(id.as_str()) { s.detail = Some(r); changed = true }
+            if s.selected.as_deref() == Some(id.as_str()) { s.detail = Some((id, r)); changed = true }
         }
         changed
     });
     let app = App::new(spec);
     let handle = app.handle();
-    app.on_ready(move |_| handle.update(|s, _| { if s.items.is_empty() { s.load.request(mememory::db_path(), load) } })).run();
+    // The path resolves on the worker too, since it may read the config file.
+    app.on_ready(move |_| handle.update(|s, _| { if s.items.is_empty() { s.load.request((), |()| load(mememory::db_path())) } })).run();
 }
 
 #[cfg(test)]
@@ -306,6 +332,20 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.shown.len(), 2, "kind filter");
+        // A kind that is itself named all filters to that kind; the reset chip has its own key.
+        rt.update(|s, _| { let l = Loaded { items: vec![Item::new("0000000000c1".into(), "odd".into(), "all".into(), "A kind named all".into(), String::new())], path: "x".into() }; s.kind = None; s.set(l) });
+        rt.frame(1.0 / 60.0);
+        let (x, y) = rt.find("kind-all").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.kind.as_deref(), Some("all"), "the kind named all");
+        let (x, y) = rt.find("all-kinds").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.kind, None, "the reset chip");
+        rt.update(|s, _| sample(s));
         rt.update(|s, _| { s.kind = None; s.query = TextEdit::new("migrations api"); s.refilter() });
         assert_eq!(rt.state.shown.iter().map(|i| rt.state.items[*i].name.as_str()).collect::<Vec<_>>(), ["deploy-notes"], "every word must match");
         for _ in 0..3 { rt.frame(1.0 / 60.0); }
@@ -341,9 +381,26 @@ mod tests {
         let mut names: Vec<&str> = l.items.iter().map(|i| i.name.as_str()).collect();
         names.sort();
         assert_eq!(names, ["short-replies", "weekly-audit"]);
-        assert!(!l.stats.is_empty());
-        let d = show(path, "short-replies").unwrap();
+        assert!(!stats(path.clone()).unwrap().is_empty());
+        let id = &l.items.iter().find(|i| i.name == "short-replies").unwrap().id;
+        let d = show(path.clone(), id).unwrap();
         assert_eq!(d["body"], "Lead with the result");
         assert_eq!(d["history"].as_array().map(Vec::len), Some(1), "the first version is in history");
+        // A memory named with another's id never answers for it.
+        {
+            let mut s = mememory::Store::open_at(path.clone()).unwrap();
+            s.add("test", mememory::Fields { kind: Some("task".into()), name: Some(id.clone()), title: Some("Impostor".into()), ..Default::default() }).unwrap();
+        }
+        assert_eq!(show(path.clone(), id).unwrap()["title"], "Keep replies short");
+        // Reading never writes: the file is unchanged, and a store moved away is not made again.
+        let before = std::fs::read(&path).unwrap();
+        load(path.clone()).unwrap();
+        stats(path.clone()).unwrap();
+        show(path.clone(), id).unwrap();
+        assert!(std::fs::read(&path).unwrap() == before, "the store is unchanged");
+        let moved = path.with_extension("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        assert!(show(path.clone(), id).is_err() && load(path.clone()).is_err() && stats(path.clone()).is_err());
+        assert!(!path.exists(), "no store is created");
     }
 }

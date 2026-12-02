@@ -91,15 +91,15 @@ impl Embedder {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(texts.len().max(1));
         let chunk = texts.len().div_ceil(threads).max(1);
         std::thread::scope(|s| {
-            let parts: Vec<_> = texts.chunks(chunk).map(|c| s.spawn(move || c.iter().map(|t| this.embed(t)).collect::<Result<Vec<_>>>())).collect();
+            let parts: Vec<_> = texts.chunks(chunk).map(|c| s.spawn(move || c.iter().map(|t| this.embed(t, 1)).collect::<Result<Vec<_>>>())).collect();
             parts.into_iter().map(|p| p.join().map_err(|_| anyhow::anyhow!("an embedding thread failed"))?).collect::<Result<Vec<_>>>().map(|v| v.concat())
         })
     }
 
-    pub fn query(&mut self, q: &str) -> Result<Vec<f32>> { self.embed(&format!("{QUERY_PREFIX}{q}")) }
+    pub fn query(&mut self, q: &str) -> Result<Vec<f32>> { self.embed(&format!("{QUERY_PREFIX}{q}"), std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)) }
 
     /// The [CLS] vector of the encoder's last layer, unit length.
-    fn embed(&self, text: &str) -> Result<Vec<f32>> {
+    fn embed(&self, text: &str, threads: usize) -> Result<Vec<f32>> {
         let ids = self.tokens(text);
         let t = ids.len();
         let mut x = vec![0f32; t * D];
@@ -114,7 +114,7 @@ impl Embedder {
         let (dh, scale) = (D / HEADS, 1.0 / ((D / HEADS) as f32).sqrt());
         let mut scores = vec![0f32; t];
         for l in &self.layers {
-            let (q, k, v) = (self.apply(&l.q, &x, t), self.apply(&l.k, &x, t), self.apply(&l.v, &x, t));
+            let (q, k, v) = (self.apply(&l.q, &x, t, threads), self.apply(&l.k, &x, t, threads), self.apply(&l.v, &x, t, threads));
             let mut ctx = vec![0f32; t * D];
             for h in 0..HEADS {
                 let r = h * dh..(h + 1) * dh;
@@ -127,26 +127,44 @@ impl Embedder {
                     for (j, s) in scores.iter().enumerate() { let a = s / z; for (c, v) in c.iter_mut().zip(&v[j * D..][r.clone()]) { *c += a * v } }
                 }
             }
-            add(&mut x, &self.apply(&l.out, &ctx, t));
+            add(&mut x, &self.apply(&l.out, &ctx, t, threads));
             norm(&mut x, &l.ln1);
-            let mut up = self.apply(&l.up, &x, t);
+            let mut up = self.apply(&l.up, &x, t, threads);
             for z in &mut up { *z = 0.5 * *z * (1.0 + erf(*z * std::f32::consts::FRAC_1_SQRT_2)) }
-            add(&mut x, &self.apply(&l.down, &up, t));
+            add(&mut x, &self.apply(&l.down, &up, t, threads));
             norm(&mut x, &l.ln2);
         }
         let n = x[..D].iter().map(|z| z * z).sum::<f32>().sqrt().max(1e-12);
         Ok(x[..D].iter().map(|z| z / n).collect())
     }
 
-    /// `x` (t rows of `l.cols`) through the layer. Each weight row is read once and met by every token while hot.
-    fn apply(&self, l: &Linear, x: &[f32], t: usize) -> Vec<f32> {
+    /// `x` (t rows of `l.cols`) through the layer, its output rows split across `threads`.
+    fn apply(&self, l: &Linear, x: &[f32], t: usize, threads: usize) -> Vec<f32> {
         let rows = l.bias.len();
+        let threads = threads.min(rows / 64).max(1);
+        if threads == 1 { return self.rows(l, x, t, 0..rows) }
+        let part = rows.div_ceil(threads);
+        let parts: Vec<Vec<f32>> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..threads).map(|p| s.spawn(move || self.rows(l, x, t, p * part..((p + 1) * part).min(rows)))).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
         let mut y = vec![0f32; t * rows];
+        for (p, part_y) in parts.iter().enumerate() {
+            let n = part_y.len() / t;
+            for r in 0..t { y[r * rows + p * part..][..n].copy_from_slice(&part_y[r * n..][..n]) }
+        }
+        y
+    }
+
+    /// Output rows `range` for every token, laid out token by token. Each weight row is widened once,
+    /// its scale folded in, and every token reuses it while it is hot.
+    fn rows(&self, l: &Linear, x: &[f32], t: usize, range: std::ops::Range<usize>) -> Vec<f32> {
+        let n = range.len();
+        let mut y = vec![0f32; t * n];
         let mut w = [0f32; FF];
-        for o in 0..rows {
-            // Widen the row once, scale folded in, then every token reuses it.
+        for (k, o) in range.enumerate() {
             for (w, &b) in w.iter_mut().zip(&self.buf[l.off + o * l.cols..][..l.cols]) { *w = f32::from(b as i8) * l.scale[o] }
-            for r in 0..t { y[r * rows + o] = dot(&x[r * l.cols..][..l.cols], &w[..l.cols]) + l.bias[o] }
+            for r in 0..t { y[r * n + k] = dot(&x[r * l.cols..][..l.cols], &w[..l.cols]) + l.bias[o] }
         }
         y
     }

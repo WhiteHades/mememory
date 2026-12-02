@@ -1,9 +1,13 @@
 // End to end check for the mememory binary in an isolated database.
 use std::process::Command;
 
+/// The binary under test: MEM_TEST_BIN when set (an optimized build checked by a fast debug test build), else cargo's own.
+fn bin() -> String {
+    std::env::var("MEM_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_mememory").to_string())
+}
+
 fn mem(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
-    let bin = env!("CARGO_BIN_EXE_mememory").to_string();
-    let out = Command::new(bin)
+    let out = Command::new(bin())
         .args(args)
         .env("MEM_DB", dir.join("m.db"))
         .env("MEM_KEY", dir.join("key"))
@@ -78,10 +82,15 @@ fn end_to_end() {
     // A pipe at the log's path costs a count, not a hung command.
     let _ = std::fs::remove_file(&log);
     assert!(Command::new("mkfifo").arg(&log).status().unwrap().success());
-    let mut kid = Command::new(env!("CARGO_BIN_EXE_mememory")).args(["search", "deploy"]).env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key"))
+    let mut kid = Command::new(bin()).args(["search", "deploy"]).env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key"))
         .stdout(std::process::Stdio::null()).spawn().unwrap();
     let start = std::time::Instant::now();
-    while kid.try_wait().unwrap().is_none() { assert!(start.elapsed().as_secs() < 10, "search hung on a pipe"); std::thread::sleep(std::time::Duration::from_millis(20)) }
+    let status = loop {
+        if let Some(st) = kid.try_wait().unwrap() { break st }
+        assert!(start.elapsed().as_secs() < 10, "search hung on a pipe");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(status.success(), "search with a pipe at the usage log failed");
     std::fs::remove_file(&log).unwrap();
     assert!(ok(&dir, &["search", "deploy", "--as-of", "2026-11-15"]).contains(&a));
     assert!(!ok(&dir, &["search", "deploy"]).contains(&a), "superseded version hidden by default");
@@ -92,7 +101,7 @@ fn end_to_end() {
 
     ok(&dir, &["tag", "status-update", "team"]);
     // Concurrent writers queue on the write lock: one current version survives and the log verifies.
-    let kids: Vec<_> = (0..4).map(|i| Command::new(env!("CARGO_BIN_EXE_mememory")).args(["update", "status-update", "--body", &format!("v{i}")])
+    let kids: Vec<_> = (0..4).map(|i| Command::new(bin()).args(["update", "status-update", "--body", &format!("v{i}")])
         .env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key")).stdout(std::process::Stdio::null()).spawn().unwrap()).collect();
     for mut k in kids { assert!(k.wait().unwrap().success(), "every concurrent update succeeds"); }
     assert!(ok(&dir, &["search", "--kind", "feedback"]).lines().count() == 1, "one current version");
@@ -127,12 +136,25 @@ fn end_to_end() {
 
     std::fs::remove_dir_all(&dir).unwrap();
     shared_folders();
+    fresh_store_race();
     budget_holds();
     isolated_start();
     println!("mem e2e ok");
 }
 
 // The brief keeps its size however many memories there are, and still names every memory it folds away.
+/// Agents starting together on a new store: every first write lands, under one key and one schema.
+fn fresh_store_race() {
+    let dir = std::env::temp_dir().join(format!("mem-e2e-fresh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kids: Vec<_> = (0..8).map(|i| Command::new(bin()).args(["add", "--kind", "fact", "--title", &format!("first {i}")])
+        .env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key")).env("MEM_NO_VECTORS", "1")
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap()).collect();
+    for k in kids { let o = k.wait_with_output().unwrap(); assert!(o.status.success(), "a first write failed: {}", String::from_utf8_lossy(&o.stderr)); }
+    assert!(ok(&dir, &["verify"]).starts_with("ok: 8 events"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn budget_holds() {
     let dir = std::env::temp_dir().join(format!("mem-e2e-budget-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -155,7 +177,7 @@ fn shared_folders() {
     std::fs::write(claude.join("settings.json"), "{\"model\": \"x\"}").unwrap();
     std::fs::write(claude.join(".claude.json"), "{\"numStartups\": 3}").unwrap();
     let run = |args: &[&str], stdin: Option<&str>| -> String {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_mememory"));
+        let mut c = Command::new(bin());
         c.args(args).env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key")).env("MEM_ACTOR", "e2e")
             .env("MEM_CLAUDE_DIRS", &claude).env("CLAUDE_CONFIG_DIR", &claude).env("MEM_NO_VECTORS", "1").env("MEM_MODELS", dir.join("none"))
             .env("MEM_CODEX_CONFIG", dir.join("codex.toml")).env("MEM_OPENCODE_CONFIG", dir.join("opencode.json"))
@@ -309,7 +331,7 @@ fn isolated_start() {
     let dir = std::env::temp_dir().join(format!("mem-e2e-iso-{}", std::process::id()));
     let claude = dir.join("claude");
     std::fs::create_dir_all(&claude).unwrap();
-    let mut c = Command::new(env!("CARGO_BIN_EXE_mememory"));
+    let mut c = Command::new(bin());
     c.arg("hook").env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key")).env("MEM_NO_VECTORS", "1")
         .env("CLAUDE_CONFIG_DIR", &claude).env_remove("MEM_CLAUDE_DIRS").stdin(std::process::Stdio::piped());
     let mut child = c.spawn().unwrap();

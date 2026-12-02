@@ -217,6 +217,9 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
 }
 
 /// Create a directory as private only when this call creates it.
+/// The folder holding `path`: "." for a bare file name, which has an empty parent.
+fn folder(path: &Path) -> &Path { path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")) }
+
 fn private_dir(dir: &Path) -> Result<()> {
     if !dir.exists() {
         fs::create_dir_all(dir)?;
@@ -237,7 +240,7 @@ fn write_private(path: &Path, data: &[u8], durable: bool) -> Result<()> {
     if durable { f.sync_all()? }
     fs::rename(tmp, path)?;
     // The rename lives in the directory, so sync it too, or a power cut can bring back the old file.
-    if durable && let Some(dir) = path.parent() { fs::File::open(dir)?.sync_all()?; }
+    if durable { fs::File::open(folder(path))?.sync_all()?; }
     Ok(())
 }
 
@@ -268,7 +271,7 @@ impl Store {
     pub fn open() -> Result<Self> { Self::open_at(db_path()) }
 
     pub fn open_at(path: PathBuf) -> Result<Self> {
-        if let Some(dir) = path.parent() { private_dir(dir)? }
+        private_dir(folder(&path))?;
         if !path.exists() {
             match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
                 Ok(_) => {}
@@ -278,13 +281,36 @@ impl Store {
         }
         let conn = Connection::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;")?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let tables: i64 = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
-        let legacy = conn.query_row("SELECT 1 FROM pragma_table_info('events') WHERE name='prev'", [], |_| Ok(())).optional()?.is_some();
+        // Turning a new file into WAL needs it to itself, and SQLite answers busy at once instead of waiting, so wait
+        // here (within the same 10 s) while other processes open the same new store.
+        let started = std::time::Instant::now();
+        while let Err(e) = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;") {
+            let busy = e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy);
+            if !busy || started.elapsed() > std::time::Duration::from_secs(10) { return Err(e.into()) }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Version, tables and the legacy column from one snapshot, so a store another process is creating right now
+        // reads as either empty or complete.
+        conn.execute_batch("BEGIN")?;
+        let read = (|| -> rusqlite::Result<(i64, i64, bool)> {
+            Ok((conn.query_row("PRAGMA user_version", [], |r| r.get(0))?, conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?,
+                conn.query_row("SELECT 1 FROM pragma_table_info('events') WHERE name='prev'", [], |_| Ok(())).optional()?.is_some()))
+        })();
+        conn.execute_batch("COMMIT")?;
+        let (version, tables, legacy) = read?;
         match (version, tables) {
             (VERSION, _) => {}
-            (0, 0) => conn.execute_batch(&format!("BEGIN IMMEDIATE; {REPLAY_SCHEMA} {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;"))?,
+            // Several processes can open a new store at once: the first to hold the write lock creates the schema,
+            // the rest find it there and open again.
+            (0, 0) => {
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                if conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))? > 0 {
+                    conn.execute_batch("COMMIT")?;
+                    drop(conn);
+                    return Self::open_at(path);
+                }
+                conn.execute_batch(&format!("{REPLAY_SCHEMA} {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;"))?
+            }
             // Version 5 keeps every column the brief, exports and fact lists read in the facts index, ordered by kind then
             // time, so they read one compact index instead of rows scattered among the events.
             (3 | 4, _) => conn.execute_batch("BEGIN IMMEDIATE; DROP INDEX IF EXISTS memories_facts;
@@ -316,26 +342,69 @@ impl Store {
 
     /// The signing key. Created atomically on first use of an empty log; never regenerated for an existing one.
     fn key(&self) -> Result<Vec<u8>> {
-        match fs::read_to_string(&self.key_path) {
-            Ok(t) => {
-                let t = t.trim();
-                ensure!(t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()), "{} is not a 64 hex digit key", self.key_path.display());
-                Ok(t.as_bytes().to_vec())
+        let valid = |t: &str| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit());
+        let read = || -> Result<Option<String>> {
+            match fs::read_to_string(&self.key_path) {
+                Ok(t) => Ok(Some(t.trim().to_string())),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                let events: i64 = self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
-                ensure!(events == 0, "signing key {} is missing for a log with {events} events", self.key_path.display());
-                if let Some(dir) = self.key_path.parent() { private_dir(dir)? }
-                let mut raw = [0u8; 32];
-                fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
-                match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.key_path) {
-                    Ok(mut f) => { f.write_all(hex(&raw).as_bytes())?; f.sync_all()?; }
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e.into()),
+        };
+        if let Some(t) = read()? && valid(&t) { return Ok(t.into_bytes()) }
+        // Creating or repairing the key is serialized on a lock in the key's folder (stores can share a key),
+        // and everything is read again under it, so a key another process just published is used, not refused.
+        private_dir(folder(&self.key_path))?;
+        // The lock is the key's folder itself: every spelling of the key's name (a folder can ignore case) takes the
+        // same one, and no file is made that a key could be named after.
+        let dir = folder(&self.key_path);
+        let lock = fs::File::open(dir).with_context(|| format!("could not open {}", dir.display()))?;
+        lock.lock()?;
+        let events: i64 = self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
+        let mut random = fs::File::open("/dev/urandom")?;
+        match read()? {
+            Some(t) if valid(&t) => return Ok(t.into_bytes()),
+            // A key cut short by a crash of an earlier build while it was being created: nothing was signed with it.
+            Some(_) => {
+                ensure!(events == 0, "{} is not a 64 hex digit key", self.key_path.display());
+                let mut nonce = [0u8; 8];
+                random.read_exact(&mut nonce)?;
+                fs::rename(&self.key_path, self.key_path.with_file_name(format!(".key.broken.{}", hex(&nonce))))?;
+            }
+            None => {
+                match fs::symlink_metadata(&self.key_path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Ok(_) => bail!("{} exists but cannot be read as a key (a dangling link?)", self.key_path.display()),
+                    Err(e) => return Err(anyhow::Error::from(e).context(format!("could not check {}", self.key_path.display()))),
                 }
-                self.key()
+                ensure!(events == 0, "signing key {} is missing for a log with {events} events", self.key_path.display());
             }
-            Err(e) => Err(e.into()),
+        }
+        // Written and synced under a private name, then put in place: the key appears whole or not at all. A link
+        // never replaces anything; only where the filesystem has no hard links does a rename put it in place, which
+        // is safe here because the path was just seen empty under the lock every key creator takes.
+        let (mut raw, mut nonce) = ([0u8; 32], [0u8; 8]);
+        random.read_exact(&mut raw)?;
+        random.read_exact(&mut nonce)?;
+        let tmp = self.key_path.with_file_name(format!(".key.{}", hex(&nonce)));
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(hex(&raw).as_bytes())?;
+        f.sync_all()?;
+        let placed = match fs::hard_link(&tmp, &self.key_path) {
+            Ok(()) => fs::remove_file(&tmp).map_err(Into::into),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp);
+                Err(anyhow::anyhow!("{} exists but cannot be read as a key (a dangling link?)", self.key_path.display()))
+            }
+            Err(e) if e.kind() == ErrorKind::Unsupported || matches!(e.raw_os_error(), Some(1 | 95)) =>
+                fs::rename(&tmp, &self.key_path).with_context(|| format!("could not put the signing key at {}", self.key_path.display())),
+            Err(e) => Err(anyhow::Error::from(e).context(format!("could not put the signing key at {}", self.key_path.display()))),
+        };
+        if placed.is_err() { let _ = fs::remove_file(&tmp); }
+        placed?;
+        fs::File::open(folder(&self.key_path))?.sync_all()?;
+        match read()? {
+            Some(t) if valid(&t) => Ok(t.into_bytes()),
+            _ => bail!("the signing key at {} could not be read back", self.key_path.display()),
         }
     }
 
@@ -1343,7 +1412,7 @@ impl Store {
     /// Sealed logs, oldest first: `<db>.usage.<nanoseconds>-<pid>`, each name used once, regular files only.
     fn usage_segments(&self) -> Result<Vec<(String, PathBuf)>> {
         let base = format!("{}.usage.", self.path.file_name().unwrap_or_default().to_string_lossy());
-        let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let dir = folder(&self.path);
         let mut out: Vec<(String, PathBuf)> = fs::read_dir(dir)?.flatten().filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             let seg = name.strip_prefix(&base)?;

@@ -36,6 +36,43 @@ fn end_to_end() {
     assert!(shown.contains("relates from"), "incoming link kept: {shown}");
     assert!(ok(&dir, &["search", "health"]).contains(new.trim()));
     assert!(ok(&dir, &["search", "dashbord"]).contains("status-update"), "typo search");
+    ok(&dir, &["show", "status-update"]);
+    let stats = ok(&dir, &["stats"]);
+    assert!(stats.contains("last 7 days: ") && stats.contains("search 2 (4 memories)") && stats.contains("search 4 of 4 opened"), "every search counted: {stats}");
+    // Past 64 KB the log is sealed; a sealed log over two days old folds into lifetime totals, and stats count
+    // the totals, the sealed logs and the live one alike. A malformed line is skipped, never miscounted.
+    let log = dir.join("m.db.usage");
+    let id = std::fs::read_to_string(&log).unwrap().lines().find(|l| l.contains(" show ")).unwrap().rsplit(' ').next().unwrap().to_string();
+    let t0 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 40 * 86_400;
+    let old: String = (0..1500).map(|i| format!("{t0} search {id}\n{} show {id}\n", t0 + 60 + i)).collect();
+    let sealed = dir.join("m.db.usage.00000000000000000001-1");
+    std::fs::write(&sealed, &old).unwrap();
+    std::fs::write(&log, old + "raw\ngarbage line here\n" + &std::fs::read_to_string(&log).unwrap()).unwrap();
+    ok(&dir, &["show", "deploy-notes"]);
+    assert!(!sealed.exists() && dir.join("m.db.usage-total").exists() && !log.exists(), "old log folded, live log sealed");
+    let stats = ok(&dir, &["stats"]);
+    assert!(stats.contains(": search 3000, show 3000") && stats.contains("search 3002 (3004 memories)") && stats.contains("search 3004 of 3004 opened"), "lifetime kept: {stats}");
+    assert_eq!(stats, ok(&dir, &["stats"]), "stats are stable");
+    // A log an earlier build sealed as `.usage.old` and never folded still counts.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    std::fs::write(dir.join("m.db.usage.old"), format!("{now} search {id}\n")).unwrap();
+    assert!(ok(&dir, &["stats"]).contains("search 3003 (3005 memories)"), "the earlier sealed log counts");
+    // Once that build recorded the log's hash in the totals, it was counted: it never counts twice.
+    use sha2::Digest;
+    let total = dir.join("m.db.usage-total");
+    let hash: String = sha2::Sha256::digest(std::fs::read(dir.join("m.db.usage.old")).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
+    let t = std::fs::read_to_string(&total).unwrap();
+    let (head, rest) = t.split_once("\nfolded").unwrap();
+    std::fs::write(&total, format!("{head}\nfolded {hash}{rest}")).unwrap();
+    assert!(ok(&dir, &["stats"]).contains("search 3002 (3004 memories)"), "a log the totals hold is not counted again");
+    // A pipe at the log's path costs a count, not a hung command.
+    let _ = std::fs::remove_file(&log);
+    assert!(Command::new("mkfifo").arg(&log).status().unwrap().success());
+    let mut kid = Command::new(env!("CARGO_BIN_EXE_mememory")).args(["search", "deploy"]).env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key"))
+        .stdout(std::process::Stdio::null()).spawn().unwrap();
+    let start = std::time::Instant::now();
+    while kid.try_wait().unwrap().is_none() { assert!(start.elapsed().as_secs() < 10, "search hung on a pipe"); std::thread::sleep(std::time::Duration::from_millis(20)) }
+    std::fs::remove_file(&log).unwrap();
     assert!(ok(&dir, &["search", "deploy", "--as-of", "2026-11-15"]).contains(&a));
     assert!(!ok(&dir, &["search", "deploy"]).contains(&a), "superseded version hidden by default");
 

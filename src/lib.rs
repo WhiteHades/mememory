@@ -294,6 +294,7 @@ impl Store {
         ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
         let key = self.key()?;
         let anchor = self.anchor_path();
+        let spool = self.spool_dir();
         let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(anchor.with_extension("lock"))?;
         lock.lock()?;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -301,13 +302,72 @@ impl Store {
             let (last, cur): (i64, Option<Vec<u8>>) = tx.query_row("SELECT (SELECT coalesce(max(seq), 0) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
             ensure!(last > seq || (last == seq && cur.map(|c| hex(&c)) == Some(head)), "the log is older than the last write recorded outside it (rolled back or truncated); run `mem verify`");
         }
-        let Some((op, body)) = plan(&tx)? else { return Ok(None) };
-        let at = now();
-        let (seq, head) = append(&tx, &key, actor, op, &body, at)?;
-        apply(&tx, seq, at, op, &body)?;
+        let drained = Self::drain_into(&tx, &key, &spool)?;
+        let plan = plan(&tx)?;
+        let mut last = drained.last().map(|d| (d.0, d.1));
+        let mut seq = None;
+        if let Some((op, body)) = plan {
+            let at = now();
+            let (s, head) = append(&tx, &key, actor, op, &body, at)?;
+            apply(&tx, s, at, op, &body)?;
+            last = Some((s, head));
+            seq = Some(s);
+        }
+        let Some((s, head)) = last else { return Ok(None) };
         tx.commit()?;
-        write_private(&anchor, format!("{seq} {}\n", hex(&head)).as_bytes())?;
-        Ok(Some(seq))
+        write_private(&anchor, format!("{s} {}\n", hex(&head)).as_bytes())?;
+        for (_, _, file) in drained { let _ = fs::remove_file(file); }
+        Ok(seq)
+    }
+
+    /// Where auto logged events wait to be signed: one small file each, next to the database.
+    fn spool_dir(&self) -> PathBuf { self.path.with_extension("spool") }
+
+    /// Queue an auto logged event without signing or syncing it, so a hook returns at once. It is signed,
+    /// with its id and time kept, in the same transaction as the next write or session start. A file is
+    /// written under a dot name and renamed, so a reader never sees half of it.
+    pub fn spool(&self, actor: &str, f: Fields) -> Result<()> {
+        ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
+        let rec = record(&self.conn, f)?;
+        let dir = self.spool_dir();
+        private_dir(&dir)?;
+        let name = format!("{:020}-{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(), hex_id(rec["id"].as_i64().unwrap_or(0)));
+        let tmp = dir.join(format!(".{name}"));
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(json!({"actor": actor, "at": now(), "rec": rec}).to_string().as_bytes())?;
+        fs::rename(tmp, dir.join(name))?;
+        Ok(())
+    }
+
+    /// Sign every queued event now (session start does this, so the log is current for the session).
+    pub fn drain(&mut self, actor: &str) -> Result<()> { self.commit(actor, |_| Ok(None)).map(|_| ()) }
+
+    /// Append the queued events in time order. One already in the log (a crash after commit but before
+    /// the files went) is skipped by its id. Returns (seq, head, file) for each file to remove after commit.
+    fn drain_into(tx: &Connection, key: &[u8], dir: &Path) -> Result<Vec<(i64, [u8; 32], PathBuf)>> {
+        let mut files: Vec<PathBuf> = match fs::read_dir(dir) {
+            Ok(rd) => rd.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).map(|e| e.path()).collect(),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        files.sort();
+        let mut out = Vec::new();
+        let mut head: Option<[u8; 32]> = None;
+        for file in files {
+            let v: Value = serde_json::from_slice(&fs::read(&file)?).with_context(|| format!("{} is not a queued event", file.display()))?;
+            let (actor, at, rec) = (v["actor"].as_str().unwrap_or("?"), v["at"].as_i64().unwrap_or_else(now), &v["rec"]);
+            ensure!(rec["kind"] == "event" && valid_word(actor), "{} is not a queued event", file.display());
+            let id = rec["id"].as_i64().context("queued event without id")?;
+            if tx.query_row("SELECT 1 FROM memories WHERE id=?1", [id], |_| Ok(())).optional()?.is_some() {
+                let last: (i64, Vec<u8>) = tx.query_row("SELECT (SELECT max(seq) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                out.push((last.0, head.unwrap_or_else(|| last.1.try_into().unwrap_or([0; 32])), file));
+                continue;
+            }
+            let (seq, h) = append(tx, key, actor, "add", rec, at)?;
+            apply(tx, seq, at, "add", rec)?;
+            head = Some(h);
+            out.push((seq, h, file));
+        }
+        Ok(out)
     }
 
     pub fn add(&mut self, actor: &str, f: Fields) -> Result<(i64, bool)> {

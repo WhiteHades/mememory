@@ -213,9 +213,7 @@ fn clean(text: &str, max: usize) -> Option<String> {
 }
 
 fn log_event(actor: &str, title: String, body: String, source: String, tags: Vec<String>) -> Result<()> {
-    let mut store = Store::open()?;
-    store.add(actor, Fields { kind: Some("event".into()), title: Some(title), body: Some(body), source: Some(source), tags, ..Default::default() })?;
-    Ok(())
+    Store::open()?.spool(actor, Fields { kind: Some("event".into()), title: Some(title), body: Some(body), source: Some(source), tags, ..Default::default() })
 }
 
 fn hook(actor: &str) -> Result<()> {
@@ -383,6 +381,7 @@ fn remember_seq(session: &str, seq: i64) {
 fn session_start(actor: &str, session: &str, cwd: &str) -> Result<()> {
     let _ = doctor(true, true, false);
     let mut store = Store::open()?;
+    let _ = store.drain(actor);
     let (scopes, tag) = scopes_for(Path::new(cwd));
     let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude"));
     let _ = store.sync_dir(actor, &config.join("projects").join(project_key(cwd)).join("memory"), Some(&scopes), Some(&tag));

@@ -151,6 +151,7 @@ impl Embedder {
     }
 
     /// The encoder itself; `run` multiplies one input by several layers and returns their outputs.
+    #[allow(clippy::type_complexity)]
     fn encode<'a>(&'a self, text: &str, run: &dyn Fn(&[&'a Linear], &[f32], usize) -> Vec<Vec<f32>>) -> Result<Vec<f32>> {
         let ids = self.tokens(text);
         let t = ids.len();
@@ -279,8 +280,11 @@ fn read_linear(file: &File, at: u64, rows: usize, cols: usize, bias: bool) -> Re
 fn read_floats(file: &File, at: u64, n: usize) -> Result<Vec<f32>> {
     let mut b = vec![0u8; 4 * n];
     file.read_exact_at(&mut b, at)?;
-    Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    Ok(f32s(&b).collect())
 }
+
+/// Little endian floats read straight from bytes.
+fn f32s(b: &[u8]) -> impl Iterator<Item = f32> + '_ { b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)) }
 
 /// Sixteen running sums (four SSE registers) keep the adder busy while each product waits on the last.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -295,7 +299,7 @@ fn add(x: &mut [f32], y: &[f32]) { for (a, b) in x.iter_mut().zip(y) { *a += b }
 
 /// Layer norm over each row of `D` values.
 fn norm(x: &mut [f32], [g, b]: &[Vec<f32>; 2]) {
-    for r in x.chunks_exact_mut(D) {
+    for r in x.as_chunks_mut::<D>().0 {
         let m = r.iter().sum::<f32>() / D as f32;
         let v = r.iter().map(|z| (z - m) * (z - m)).sum::<f32>() / D as f32;
         let s = 1.0 / (v + 1e-12).sqrt();
@@ -372,7 +376,7 @@ fn convert(weights: &Path, vocab: &Path, out: &Path) -> Result<()> {
         let t = &head[name];
         ensure!(t["dtype"] == "F32", "{name} is not float32");
         let (s, e) = (t["data_offsets"][0].as_u64().context(name.to_string())? as usize, t["data_offsets"][1].as_u64().context(name.to_string())? as usize);
-        Ok(b[8 + n + s..8 + n + e].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        Ok(f32s(&b[8 + n + s..8 + n + e]).collect())
     };
     let quant = |w: &[f32], cols: usize| -> (Vec<f32>, Vec<u8>) {
         let mut scales = Vec::new();
@@ -400,7 +404,7 @@ fn convert(weights: &Path, vocab: &Path, out: &Path) -> Result<()> {
     f.extend(text);
     let (s, q) = quant(&get("embeddings.word_embeddings.weight")?, D);
     ensure!(s.len() == words.split('\n').count(), "vocabulary and weights disagree");
-    for (s, row) in s.iter().zip(q.chunks_exact(D)) { f.extend(s.to_le_bytes()); f.extend(row) }
+    for (s, row) in s.iter().zip(q.as_chunks::<D>().0) { f.extend(s.to_le_bytes()); f.extend(row) }
     let lin = |f: &mut Vec<u8>, w: &str, cols: usize, bias: Option<&str>| -> Result<()> {
         let (s, q) = quant(&get(w)?, cols);
         put(f, &s);
@@ -433,7 +437,7 @@ pub fn to_blob(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).co
 /// Cosine against a stored little endian vector, read in place: no decoded copy per row.
 pub fn cosine_bytes(a: &[f32], b: &[u8]) -> f32 {
     let (mut d, mut na, mut nb) = (0f32, 0f32, 0f32);
-    for (x, c) in a.iter().zip(b.chunks_exact(4)) { let y = f32::from_le_bytes([c[0], c[1], c[2], c[3]]); d += x * y; na += x * x; nb += y * y; }
+    for (x, y) in a.iter().zip(f32s(b)) { d += x * y; na += x * x; nb += y * y; }
     d / (na.sqrt() * nb.sqrt() + 1e-9)
 }
 

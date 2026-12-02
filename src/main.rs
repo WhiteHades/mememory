@@ -386,7 +386,7 @@ fn session_start(actor: &str, session: &str, cwd: &str) -> Result<()> {
     let (scopes, tag) = scopes_for(Path::new(cwd));
     let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude"));
     let _ = store.sync_dir(actor, &config.join("projects").join(project_key(cwd)).join("memory"), Some(&scopes), Some(&tag));
-    if !mememory::semantic::installed() && !mememory::flag("MEM_NO_VECTORS") { spawn_model_install() }
+    if !mememory::flag("MEM_NO_VECTORS") && (!mememory::semantic::installed() || store.vectors_pending().unwrap_or(false)) { spawn_model_install() }
     remember_seq(session, store.max_seq()?);
     // Tasks and decisions, then the newest audit; rules and facts already arrive through MEMORY.md.
     let mut audits = 0;
@@ -444,7 +444,7 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     hook_context("UserPromptSubmit", fence(&lines))
 }
 
-/// Start a background `mem doctor --fix` to fetch the model, at most once an hour.
+/// Start a background `mememory doctor --fix` to fetch the model or embed waiting memories, at most once an hour.
 fn spawn_model_install() {
     let stamp = state_dir().join("model-install.attempt");
     let fresh = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e.as_secs() < 3600);
@@ -681,7 +681,7 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
         let got = !installed && fix && mememory::semantic::Embedder::load(true).is_ok_and(|e| e.is_some());
         say(installed, got, "meaning model", mememory::semantic::cache_dir().display().to_string());
         if installed || got {
-            match Store::open().and_then(|mut s| s.sync_vectors(true)) {
+            match Store::open().and_then(|mut s| s.sync_vectors(true, usize::MAX)) {
                 Ok(n) => say(true, n > 0, "vectors", format!("{n} embedded now")),
                 Err(e) => say(false, false, "vectors", format!("{e:#}")),
             }

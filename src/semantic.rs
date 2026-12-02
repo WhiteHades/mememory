@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -43,13 +43,13 @@ pub fn installed() -> bool {
     File::open(cache_dir().join(FILE)).and_then(|f| f.read_exact_at(&mut m, 0)).is_ok() && &m == MAGIC
 }
 
-/// A linear layer: `rows` outputs over `cols` inputs, int8 weights at `off` in the shared buffer.
-struct Linear { off: usize, cols: usize, scale: Vec<f32>, bias: Vec<f32>, gelu: bool }
+/// A linear layer: `rows` outputs over `cols` inputs, its int8 weights row by row.
+struct Linear { w: Vec<u8>, cols: usize, scale: Vec<f32>, bias: Vec<f32>, gelu: bool }
 
 struct Layer { q: Linear, k: Linear, v: Linear, out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
 
 /// `voc` holds the vocabulary sorted by bytes: `count + 1` offsets, `count` ids, then the text, searched in place.
-pub struct Embedder { voc: Vec<u8>, count: usize, file: File, words: u64, buf: Vec<u8>, pos: Linear, kind: Vec<f32>, ln: [Vec<f32>; 2], layers: Vec<Layer> }
+pub struct Embedder { voc: Vec<u8>, count: usize, file: File, words: u64, pos: Linear, kind: Vec<f32>, ln: [Vec<f32>; 2], layers: Vec<Layer> }
 
 impl Embedder {
     /// Load the model; downloads and converts it first only when `download` is set.
@@ -66,26 +66,39 @@ impl Embedder {
         let count = u32::from_le_bytes(head[8..12].try_into()?) as usize;
         let mut voc = vec![0u8; 8 * count + 4 + u32::from_le_bytes(head[12..16].try_into()?) as usize];
         file.read_exact_at(&mut voc, 16)?;
-        // Word rows are read one at a time when a text needs them; everything after them is read once.
+        // Word rows are read one at a time when a text needs them. The 37 matrices after them are read by
+        // eight threads into their own buffers, so the page faults of 11 MB spread over cores.
         let words = 16 + voc.len() as u64;
-        let dense = words + (count * ROW) as u64;
-        // One read into reserved space: no zero fill of the 11 MB first.
-        let mut buf = Vec::with_capacity((file.metadata()?.len() - dense) as usize);
-        let mut f = &file;
-        f.seek(SeekFrom::Start(dense))?;
-        f.read_to_end(&mut buf)?;
-        let mut at = 0;
-        let pos = linear(&buf, &mut at, MAX_TOKENS, D, false);
-        let kind = floats(&buf, &mut at, D);
-        let ln = [floats(&buf, &mut at, D), floats(&buf, &mut at, D)];
-        let layers = (0..LAYERS).map(|_| Layer {
-            q: linear(&buf, &mut at, D, D, true), k: linear(&buf, &mut at, D, D, true), v: linear(&buf, &mut at, D, D, true), out: linear(&buf, &mut at, D, D, true),
-            ln1: [floats(&buf, &mut at, D), floats(&buf, &mut at, D)],
-            up: Linear { gelu: true, ..linear(&buf, &mut at, FF, D, true) }, down: linear(&buf, &mut at, D, FF, true),
-            ln2: [floats(&buf, &mut at, D), floats(&buf, &mut at, D)],
-        }).collect();
-        ensure!(at == buf.len(), "{} is damaged; delete it and run mememory doctor --fix", path.display());
-        Ok(Some(Embedder { voc, count, file, words, buf, pos, kind, ln, layers }))
+        let mut at = words + (count * ROW) as u64;
+        let mut plan = Vec::new();
+        let mut floats_at = Vec::new();
+        let mut lin = |at: &mut u64, rows: usize, cols: usize, bias: bool| { plan.push((*at, rows, cols, bias)); *at += (4 * rows * (1 + usize::from(bias)) + rows * cols) as u64 };
+        let mut flo = |at: &mut u64| { floats_at.push(*at); *at += 4 * D as u64 };
+        lin(&mut at, MAX_TOKENS, D, false);
+        for _ in 0..3 { flo(&mut at) }
+        for _ in 0..LAYERS {
+            for _ in 0..4 { lin(&mut at, D, D, true) }
+            for _ in 0..2 { flo(&mut at) }
+            lin(&mut at, FF, D, true);
+            lin(&mut at, D, FF, true);
+            for _ in 0..2 { flo(&mut at) }
+        }
+        ensure!(at == file.metadata()?.len(), "{} is damaged; delete it and run mememory doctor --fix", path.display());
+        let parts: Vec<Result<Vec<Linear>>> = std::thread::scope(|s| {
+            let hs: Vec<_> = plan.chunks(plan.len().div_ceil(8)).map(|c| { let file = &file; s.spawn(move || c.iter().map(|&(o, r, cols, b)| read_linear(file, o, r, cols, b)).collect()) }).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a loading thread failed")))).collect()
+        });
+        let mut lins = parts.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten();
+        let mut fl = floats_at.iter().map(|&o| read_floats(&file, o, D));
+        let mut next = || lins.next().context("model layout");
+        let mut nf = || fl.next().context("model layout")?;
+        let pos = next()?;
+        let (kind, ln) = (nf()?, [nf()?, nf()?]);
+        let layers = (0..LAYERS).map(|_| Ok(Layer {
+            q: next()?, k: next()?, v: next()?, out: next()?, ln1: [nf()?, nf()?],
+            up: Linear { gelu: true, ..next()? }, down: next()?, ln2: [nf()?, nf()?],
+        })).collect::<Result<Vec<_>>>()?;
+        Ok(Some(Embedder { voc, count, file, words, pos, kind, ln, layers }))
     }
 
     /// Embed documents, one thread per core.
@@ -146,7 +159,7 @@ impl Embedder {
         for (i, &id) in ids.iter().enumerate() {
             self.file.read_exact_at(&mut row, self.words + (id as usize * ROW) as u64)?;
             let s = f32::from_le_bytes(row[..4].try_into()?);
-            let p = &self.buf[self.pos.off + i * D..][..D];
+            let p = &self.pos.w[i * D..][..D];
             for j in 0..D { x[i * D + j] = s * f32::from(row[4 + j] as i8) + self.pos.scale[i] * f32::from(p[j] as i8) + self.kind[j] }
         }
         norm(&mut x, &self.ln);
@@ -192,7 +205,7 @@ impl Embedder {
         let mut y = vec![0f32; t * n];
         let mut w = [0i16; FF];
         for (k, o) in range.enumerate() {
-            for (w, &b) in w.iter_mut().zip(&self.buf[l.off + o * c..][..c]) { *w = i16::from(b as i8) }
+            for (w, &b) in w.iter_mut().zip(&l.w[o * c..][..c]) { *w = i16::from(b as i8) }
             for r in 0..t { y[r * n + k] = dot_i16(&x.q[r * c..][..c], &w[..c]) as f32 * x.s[r] * l.scale[o] + l.bias[o] }
         }
         if l.gelu { for z in &mut y { *z = 0.5 * *z * (1.0 + erf(*z * std::f32::consts::FRAC_1_SQRT_2)) } }
@@ -254,18 +267,19 @@ impl Embedder {
 }
 
 /// Read a linear layer laid out as scales, then (when `bias`) biases, then int8 rows.
-fn linear(buf: &[u8], at: &mut usize, rows: usize, cols: usize, bias: bool) -> Linear {
-    let scale = floats(buf, at, rows);
-    let bias = if bias { floats(buf, at, rows) } else { vec![0.0; rows] };
-    let l = Linear { off: *at, cols, scale, bias, gelu: false };
-    *at += rows * cols;
-    l
+fn read_linear(file: &File, at: u64, rows: usize, cols: usize, bias: bool) -> Result<Linear> {
+    let scale = read_floats(file, at, rows)?;
+    let bias_at = at + 4 * rows as u64;
+    let (bias, w_at) = if bias { (read_floats(file, bias_at, rows)?, bias_at + 4 * rows as u64) } else { (vec![0.0; rows], bias_at) };
+    let mut w = vec![0u8; rows * cols];
+    file.read_exact_at(&mut w, w_at)?;
+    Ok(Linear { w, cols, scale, bias, gelu: false })
 }
 
-fn floats(buf: &[u8], at: &mut usize, n: usize) -> Vec<f32> {
-    let v = buf[*at..*at + 4 * n].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    *at += 4 * n;
-    v
+fn read_floats(file: &File, at: u64, n: usize) -> Result<Vec<f32>> {
+    let mut b = vec![0u8; 4 * n];
+    file.read_exact_at(&mut b, at)?;
+    Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
 /// Sixteen running sums (four SSE registers) keep the adder busy while each product waits on the last.

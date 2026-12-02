@@ -346,8 +346,10 @@ impl Store {
         // Creating or repairing the key is serialized on a lock in the key's folder (stores can share a key),
         // and everything is read again under it, so a key another process just published is used, not refused.
         if let Some(dir) = self.key_path.parent() { private_dir(dir)? }
-        // One lock for the whole folder: every spelling of the key's name (a folder can ignore case) takes the same one.
-        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(self.key_path.with_file_name(".mememory-key.lock"))?;
+        // The lock is the key's folder itself: every spelling of the key's name (a folder can ignore case) takes the
+        // same one, and no file is made that a key could be named after.
+        let folder = self.key_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let lock = fs::File::open(folder).with_context(|| format!("could not open {}", folder.display()))?;
         lock.lock()?;
         let events: i64 = self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
         let mut random = fs::File::open("/dev/urandom")?;

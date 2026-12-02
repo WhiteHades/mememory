@@ -281,9 +281,15 @@ impl Store {
             if !busy || started.elapsed() > std::time::Duration::from_secs(10) { return Err(e.into()) }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let tables: i64 = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
-        let legacy = conn.query_row("SELECT 1 FROM pragma_table_info('events') WHERE name='prev'", [], |_| Ok(())).optional()?.is_some();
+        // Version, tables and the legacy column from one snapshot, so a store another process is creating right now
+        // reads as either empty or complete.
+        conn.execute_batch("BEGIN")?;
+        let read = (|| -> rusqlite::Result<(i64, i64, bool)> {
+            Ok((conn.query_row("PRAGMA user_version", [], |r| r.get(0))?, conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?,
+                conn.query_row("SELECT 1 FROM pragma_table_info('events') WHERE name='prev'", [], |_| Ok(())).optional()?.is_some()))
+        })();
+        conn.execute_batch("COMMIT")?;
+        let (version, tables, legacy) = read?;
         match (version, tables) {
             (VERSION, _) => {}
             // Several processes can open a new store at once: the first to hold the write lock creates the schema,
@@ -329,46 +335,55 @@ impl Store {
     /// The signing key. Created atomically on first use of an empty log; never regenerated for an existing one.
     fn key(&self) -> Result<Vec<u8>> {
         let valid = |t: &str| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit());
-        let events = || -> Result<i64> { Ok(self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?) };
-        match fs::read_to_string(&self.key_path) {
-            Ok(t) if valid(t.trim()) => Ok(t.trim().as_bytes().to_vec()),
-            Ok(_) => {
-                // A key cut short by a crash of an earlier build, while it was being created. Nothing was signed with it
-                // when the log is still empty, so set it aside (under the write lock, rechecked) and make a new one.
-                ensure!(events()? == 0, "{} is not a 64 hex digit key", self.key_path.display());
-                let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(self.anchor_path().with_extension("lock"))?;
-                lock.lock()?;
-                if fs::read_to_string(&self.key_path).is_ok_and(|t| !valid(t.trim())) && events()? == 0 {
-                    let mut nonce = [0u8; 8];
-                    fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-                    fs::rename(&self.key_path, self.key_path.with_file_name(format!(".key.broken.{}", hex(&nonce))))?;
-                }
-                drop(lock);
-                self.key()
+        let read = || -> Result<Option<String>> {
+            match fs::read_to_string(&self.key_path) {
+                Ok(t) => Ok(Some(t.trim().to_string())),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                ensure!(events()? == 0, "signing key {} is missing for a log with {} events", self.key_path.display(), events()?);
-                if let Some(dir) = self.key_path.parent() { private_dir(dir)? }
-                // Written and synced under a private name, then linked into place: the key appears whole or not at all,
-                // and a link never replaces a key another process published first.
-                let (mut raw, mut nonce) = ([0u8; 32], [0u8; 8]);
-                let mut random = fs::File::open("/dev/urandom")?;
-                random.read_exact(&mut raw)?;
+        };
+        if let Some(t) = read()? && valid(&t) { return Ok(t.into_bytes()) }
+        // Creating or repairing the key is serialized on a lock beside the key itself (stores can share a key),
+        // and everything is read again under it, so a key another process just published is used, not refused.
+        if let Some(dir) = self.key_path.parent() { private_dir(dir)? }
+        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(self.key_path.with_extension("lock"))?;
+        lock.lock()?;
+        let events: i64 = self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
+        let mut random = fs::File::open("/dev/urandom")?;
+        match read()? {
+            Some(t) if valid(&t) => return Ok(t.into_bytes()),
+            // A key cut short by a crash of an earlier build while it was being created: nothing was signed with it.
+            Some(_) => {
+                ensure!(events == 0, "{} is not a 64 hex digit key", self.key_path.display());
+                let mut nonce = [0u8; 8];
                 random.read_exact(&mut nonce)?;
-                let tmp = self.key_path.with_file_name(format!(".key.{}", hex(&nonce)));
-                let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-                f.write_all(hex(&raw).as_bytes())?;
-                f.sync_all()?;
-                let linked = fs::hard_link(&tmp, &self.key_path);
-                let _ = fs::remove_file(&tmp);
-                match linked {
-                    Ok(()) => if let Some(dir) = self.key_path.parent() { fs::File::open(dir)?.sync_all()? },
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e.into()),
-                }
-                self.key()
+                fs::rename(&self.key_path, self.key_path.with_file_name(format!(".key.broken.{}", hex(&nonce))))?;
             }
-            Err(e) => Err(e.into()),
+            None => ensure!(events == 0, "signing key {} is missing for a log with {events} events", self.key_path.display()),
+        }
+        // Written and synced under a private name, then put in place: the key appears whole or not at all. A link
+        // never replaces anything; where the filesystem has no hard links, a rename does the same under the lock.
+        let (mut raw, mut nonce) = ([0u8; 32], [0u8; 8]);
+        random.read_exact(&mut raw)?;
+        random.read_exact(&mut nonce)?;
+        let tmp = self.key_path.with_file_name(format!(".key.{}", hex(&nonce)));
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(hex(&raw).as_bytes())?;
+        f.sync_all()?;
+        let placed = match fs::hard_link(&tmp, &self.key_path) {
+            Ok(()) => fs::remove_file(&tmp).map_err(Into::into),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp);
+                Err(anyhow::anyhow!("{} exists but cannot be read as a key (a dangling link?)", self.key_path.display()))
+            }
+            Err(_) => fs::rename(&tmp, &self.key_path).with_context(|| format!("could not put the signing key at {}", self.key_path.display())),
+        };
+        if placed.is_err() { let _ = fs::remove_file(&tmp); }
+        placed?;
+        if let Some(dir) = self.key_path.parent() { fs::File::open(dir)?.sync_all()? }
+        match read()? {
+            Some(t) if valid(&t) => Ok(t.into_bytes()),
+            _ => bail!("the signing key at {} could not be read back", self.key_path.display()),
         }
     }
 

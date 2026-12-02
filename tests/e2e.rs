@@ -81,10 +81,15 @@ fn end_to_end() {
     // A pipe at the log's path costs a count, not a hung command.
     let _ = std::fs::remove_file(&log);
     assert!(Command::new("mkfifo").arg(&log).status().unwrap().success());
-    let mut kid = Command::new(env!("CARGO_BIN_EXE_mememory")).args(["search", "deploy"]).env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key"))
+    let mut kid = Command::new(bin()).args(["search", "deploy"]).env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key"))
         .stdout(std::process::Stdio::null()).spawn().unwrap();
     let start = std::time::Instant::now();
-    while kid.try_wait().unwrap().is_none() { assert!(start.elapsed().as_secs() < 10, "search hung on a pipe"); std::thread::sleep(std::time::Duration::from_millis(20)) }
+    let status = loop {
+        if let Some(st) = kid.try_wait().unwrap() { break st }
+        assert!(start.elapsed().as_secs() < 10, "search hung on a pipe");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(status.success(), "search with a pipe at the usage log failed");
     std::fs::remove_file(&log).unwrap();
     assert!(ok(&dir, &["search", "deploy", "--as-of", "2026-11-15"]).contains(&a));
     assert!(!ok(&dir, &["search", "deploy"]).contains(&a), "superseded version hidden by default");

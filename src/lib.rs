@@ -634,7 +634,7 @@ impl Store {
 
     /// The dense copy of the vectors that meaning search scans: a header (magic, then the generation it holds),
     /// then per memory its id and stored vector, one fixed size record each, in a file beside the database.
-    /// Every change to the vectors table bumps `gen` in `vector_state` in the same transaction, and the file is
+    /// Every change to the vectors table gives `gen` a new random value in `vector_state` in the same transaction, and the file is
     /// written before that transaction commits, so a file whose generation or length disagrees with the table
     /// (a crash, a writer that lost a race, an old copy) is stale: search then reads the table, and the next
     /// full sync rebuilds the file. Writers of the table and the file hold `<db>.vec.lock`.
@@ -648,9 +648,10 @@ impl Store {
         Ok(lock)
     }
 
-    /// Bump the table's generation inside `tx` and return the new one.
+    /// Give the table a new random generation inside `tx` and return it. Random, not counted, so a file written
+    /// for a transaction that never committed (a crash) matches a later generation only by a 1 in 2^64 chance.
     fn vec_bump(tx: &Connection) -> Result<i64> {
-        Ok(tx.query_row("INSERT INTO vector_state(k, v) VALUES ('gen', 1) ON CONFLICT(k) DO UPDATE SET v = v + 1 RETURNING v", [], |r| r.get(0))?)
+        Ok(tx.query_row("INSERT INTO vector_state(k, v) VALUES ('gen', random()) ON CONFLICT(k) DO UPDATE SET v = random() RETURNING v", [], |r| r.get(0))?)
     }
 
     fn vec_head(generation: i64) -> [u8; VEC_HEAD] {

@@ -84,6 +84,7 @@ fn end_to_end() {
     std::fs::remove_file(&log).unwrap();
     assert!(ok(&dir, &["search", "deploy", "--as-of", "2026-11-15"]).contains(&a));
     assert!(!ok(&dir, &["search", "deploy"]).contains(&a), "superseded version hidden by default");
+    assert!(ok(&dir, &["search", "--everywhere", "deploy", "-n", "2305843009213693952"]).contains("deploy"), "a huge limit still searches");
 
     let (good, text) = mem(&dir, &["add", "--kind", "reference", "--title", "token", "--body", "ghp_abcdefabcdefabcdef"]);
     assert!(!good && text.contains("secret"), "secrets refused");

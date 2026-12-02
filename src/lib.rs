@@ -838,7 +838,27 @@ impl Store {
         }
         // Auto-logged events have their own index, so a growing log never slows fact search.
         let t = if kind == Some("event") { "fts_events" } else { "fts" };
-        let hits = run(&format!("SELECT {cols} FROM {t} JOIN memories m ON m.id = {t}.rowid WHERE {t} MATCH ? AND {filter} ORDER BY bm25({t}, 4.0, 1.0, 2.0, 3.0) LIMIT ?"), Some(words.join(" ")))?;
+        // Rank inside the index first and look up only the best `pool`: a common word matches most memories, and
+        // reading each one's row to check the filter cost more than ranking them all. When at least `limit` of the
+        // pool pass the filter they are exactly the best `limit` that pass; otherwise the full query runs.
+        let pool = limit.saturating_mul(4).saturating_add(64).clamp(512, i64::MAX as usize);
+        let rank = format!("bm25({t}, 4.0, 1.0, 2.0, 3.0)");
+        // A memory the filter turns away comes back as a row of nulls, so one pass both fills the hits and counts the
+        // pool: a pool that was not full held every match.
+        let matched = words.join(" ");
+        let mut stmt = self.conn.prepare_cached(&format!("WITH f AS MATERIALIZED (SELECT rowid AS id, {rank} AS r FROM {t} WHERE {t} MATCH ? ORDER BY r LIMIT {pool})
+             SELECT {cols} FROM f LEFT JOIN memories m ON m.id = f.id AND {filter} ORDER BY f.r"))?;
+        let mut rows = stmt.query(params_from_iter(std::iter::once(&matched as &dyn ToSql).chain(args.iter().map(|b| b.as_ref()))))?;
+        let (mut hits, mut seen) = (Vec::new(), 0);
+        while hits.len() < limit && let Some(r) = rows.next()? {
+            seen += 1;
+            if r.get_ref(0)?.data_type() != rusqlite::types::Type::Null { hits.push(hit(r)?) }
+        }
+        drop(rows);
+        drop(stmt);
+        let hits = if hits.len() >= limit || seen < pool { hits } else {
+            run(&format!("SELECT {cols} FROM {t} JOIN memories m ON m.id = {t}.rowid WHERE {t} MATCH ? AND {filter} ORDER BY {rank} LIMIT ?"), Some(words.join(" ")))?
+        };
         if !hits.is_empty() || kind == Some("event") { return Ok(hits) }
         // Nothing matched exactly: typo tolerant pass with neo_frizbee, the matcher fff uses, over eligible facts.
         let mut stmt = self.conn.prepare_cached(&format!("SELECT {cols}, coalesce(m.name,'') || ' ' || m.title || ' ' || m.tags FROM memories m WHERE {filter}"))?;

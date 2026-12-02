@@ -382,8 +382,11 @@ fn session_start(actor: &str, session: &str, cwd: &str) -> Result<()> {
     let mut store = Store::open()?;
     let _ = store.drain(actor);
     let (scopes, tag) = scopes_for(Path::new(cwd));
+    // Only a config folder doctor wires: an isolated store (MEM_DB) never writes into a real agent folder.
     let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude"));
-    let _ = store.sync_dir(actor, &config.join("projects").join(project_key(cwd)).join("memory"), Some(&scopes), Some(&tag));
+    if claude_dirs().contains(&config) {
+        let _ = store.sync_dir(actor, &config.join("projects").join(project_key(cwd)).join("memory"), Some(&scopes), Some(&tag));
+    }
     if !mememory::semantic::installed() && !mememory::flag("MEM_NO_VECTORS") { spawn_model_install() }
     remember_seq(session, store.max_seq()?);
     // Tasks and decisions, then the newest audit; rules and facts already arrive through MEMORY.md.

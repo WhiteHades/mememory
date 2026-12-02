@@ -69,6 +69,7 @@ fn end_to_end() {
     std::fs::remove_dir_all(&dir).unwrap();
     shared_folders();
     budget_holds();
+    isolated_start();
     println!("mem e2e ok");
 }
 
@@ -157,4 +158,20 @@ fn shared_folders() {
 // Edit the database behind mem's back with the sqlite3 CLI.
 fn sqlite(db: &std::path::Path, sql: &str) {
     assert!(Command::new("sqlite3").arg(db).arg(sql).status().unwrap().success(), "sqlite3 ran");
+}
+
+// A store chosen with MEM_DB never writes into the real agent's memory folders at session start.
+fn isolated_start() {
+    let dir = std::env::temp_dir().join(format!("mem-e2e-iso-{}", std::process::id()));
+    let claude = dir.join("claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_mememory"));
+    c.arg("hook").env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key")).env("MEM_NO_VECTORS", "1")
+        .env("CLAUDE_CONFIG_DIR", &claude).env_remove("MEM_CLAUDE_DIRS").stdin(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(br#"{"hook_event_name":"SessionStart","session_id":"iso","cwd":"/tmp/work/iso"}"#).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(!claude.join("projects").exists(), "an isolated store left the real memory folders alone");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

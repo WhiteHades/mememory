@@ -120,6 +120,11 @@ pub fn in_scope(tags: &str, scopes: &[String]) -> bool {
     own.is_empty() || own.iter().any(|o| scopes.contains(o))
 }
 
+/// A memory's name, or its id when it has none.
+pub fn label(name: Option<String>, id: i64) -> String { name.unwrap_or_else(|| hex_id(id)) }
+
+pub fn esc(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }
+
 pub fn hex_id(id: i64) -> String { format!("{id:012x}") }
 fn home() -> PathBuf { PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())) }
 /// An XDG base directory: the variable when set, else the fallback under HOME.
@@ -1009,15 +1014,90 @@ impl Store {
         Ok(format!("ok: {seen} events, chain, signatures and anchor valid, replay matches"))
     }
 
+    /// Sync the folder and return the scoped session lines within the given byte budget.
+    /// Reuse them while the signed head, settings and export files match.
+    pub fn session_lines(&mut self, actor: &str, dir: Option<&Path>, scopes: &[String], tag: &str, bytes: Option<usize>) -> Result<(i64, Vec<String>)> {
+        let view = json!([scopes, tag, bytes, setting("MEM_INDEX_TOKENS")]);
+        let mut location = Sha256::new();
+        location.update(self.path.as_os_str().as_encoded_bytes());
+        location.update([0]);
+        if let Some(d) = dir { location.update(d.as_os_str().as_encoded_bytes()); }
+        location.update(serde_json::to_vec(scopes)?);
+        let cache = self.path.with_file_name(format!("start-{}.json", hex(&location.finalize()[..12])));
+        let lock = dir.and_then(|d| lock_export_dir(d).ok());
+        let ready = dir.is_none() || lock.is_some();
+        let before = bytes.filter(|_| ready).and_then(|_| self.start_snapshot(dir, &view).ok());
+        let key = before.as_ref().filter(|(seq, _)| *seq > 0).and_then(|_| self.key().ok());
+        let signature = |key: &[u8], snapshot: &str, lines: &[String]| {
+            hex(&hmac(key, json!(["session", snapshot, lines]).to_string().as_bytes()))
+        };
+        if let (Some((seq, snapshot)), Some(key)) = (&before, &key)
+            && let Ok(file) = fs::OpenOptions::new().read(true).custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32).open(&cache)
+            && file.metadata().is_ok_and(|m| m.is_file())
+            && let Ok((saved, lines)) = serde_json::from_reader::<_, (String, Vec<String>)>(std::io::BufReader::new(file))
+            && saved == signature(key, snapshot, &lines) {
+            return Ok((*seq, lines))
+        }
+        let synced = ready && dir.is_none_or(|d| self.sync_locked(actor, d, Some(scopes), Some(tag)).is_ok());
+        let seq = self.max_seq()?;
+        let limit = if bytes.is_some() { BRIEF_SCAN } else { usize::MAX };
+        let facts = self.facts(&["task", "decision", "audit"], 0, limit, |f| in_scope(&f.tags, scopes))?;
+        let more = if facts.len() == limit { vec![("task".to_string(), String::new(), String::new()), ("decision".to_string(), String::new(), String::new())] } else { Vec::new() };
+        let mut audits = 0;
+        let items = facts.into_iter()
+            .filter(|f| f.kind != "audit" || { audits += 1; audits == 1 })
+            .map(|f| (f.kind, label(f.name, f.id), f.title)).chain(more);
+        let line = |kind: &str, name: &str, title: String| format!("{kind} {name}: {}", esc(&clip(&title, 100)));
+        let lines = match bytes {
+            Some(b) => fit(items, b, line),
+            None => items.map(|(k, n, t)| line(&k, &n, t)).collect(),
+        };
+        // A change during sync or rendering needs another full pass.
+        if let (Some(before), Some(key)) = (before, key) && synced && self.start_snapshot(dir, &view).ok().as_ref() == Some(&before) {
+            let bytes = serde_json::to_vec(&(signature(&key, &before.1, &lines), &lines))?;
+            let _ = write_private(&cache, &bytes, false);
+        }
+        Ok((seq, lines))
+    }
+
+    fn start_snapshot(&self, dir: Option<&Path>, view: &Value) -> Result<(i64, String)> {
+        let (seq, mac): (i64, String) = self.conn.query_row("SELECT seq, hex(mac) FROM events ORDER BY seq DESC LIMIT 1",
+            [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.unwrap_or_default();
+        let mut hash = Sha256::new();
+        hash.update(view.to_string());
+        hash.update(mac);
+        hash.update(stamp(&fs::metadata(std::env::current_exe()?)?).to_string());
+        if let Some(dir) = dir {
+            let mut files = std::collections::BTreeMap::new();
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if Path::new(&name).extension().is_none_or(|ext| ext != "md") && name != ".mem-export.json" { continue }
+                // Ordinary sync follows a linked note to its target.
+                let meta = entry.metadata()?;
+                ensure!(!meta.is_symlink(), "linked export");
+                files.insert(name, stamp(&meta));
+            }
+            for (name, stamp) in files {
+                hash.update(name.as_encoded_bytes());
+                hash.update([0]);
+                hash.update(stamp.to_string());
+            }
+        }
+        Ok((seq, hex(&hash.finalize())))
+    }
+
     /// Two-way sync of one agent memory folder. Files still matching what this store last wrote
     /// (recorded in `.mem-export.json`) are refreshed from the store; any other file is an edit or a
     /// new memory written by an agent or a person, and is stored first: an edit becomes a new version,
     /// a new name becomes a memory tagged `in-<scope_tag>`. Then the scoped export is written.
     /// Returns (stored from files, exported).
     pub fn sync_dir(&mut self, actor: &str, dir: &Path, scopes: Option<&[String]>, scope_tag: Option<&str>) -> Result<(usize, usize)> {
-        fs::create_dir_all(dir)?;
-        // One sync of a folder at a time: two with different budgets could each remove files the other just named.
-        let _lock = folder_lock(dir)?;
+        let _lock = lock_export_dir(dir)?;
+        self.sync_locked(actor, dir, scopes, scope_tag)
+    }
+
+    fn sync_locked(&mut self, actor: &str, dir: &Path, scopes: Option<&[String]>, scope_tag: Option<&str>) -> Result<(usize, usize)> {
         // The manifest keeps, per file this store wrote or read, its hash, size and change time, and `seq`, the newest
         // event already exported. A file with the same size and time is unchanged, so a sync reads only what changed
         // and writes only memories newer than `seq`.
@@ -1113,7 +1193,7 @@ impl Store {
     }
 
     /// Export every current memory of the exported kinds, whatever its scope.
-    pub fn export(&self, dir: &Path) -> Result<usize> { fs::create_dir_all(dir)?; let _lock = folder_lock(dir)?; self.export_since(dir, None, None, &Default::default(), &Default::default(), None) }
+    pub fn export(&self, dir: &Path) -> Result<usize> { let _lock = lock_export_dir(dir)?; self.export_since(dir, None, None, &Default::default(), &Default::default(), None) }
 
     /// Export the memories one project should see (global ones, with no `in-` tag, plus those tagged `in-<scope>`
     /// for one of its scopes) as a `MEMORY.md` index kept to a token budget, and one file for each memory the index
@@ -1845,11 +1925,10 @@ impl Store {
     }
 }
 
-/// A file's size, change time and inode change time: an edit that keeps the size and restores the change time
-/// still moves the inode change time, which no program can set.
+/// A replacement changes the inode. Editing a file and restoring its modification time still changes its inode change time.
 fn stamp(m: &fs::Metadata) -> Value {
     use std::os::unix::fs::MetadataExt;
-    json!([m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64), m.ctime(), m.ctime_nsec()])
+    json!([m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()])
 }
 
 /// Keep the `n` best scores, best first.
@@ -1859,7 +1938,8 @@ fn top(best: &mut Vec<(f32, i64)>, n: usize) {
 
 /// An exclusive lock on a memory folder, held until the returned file closes. The lock file is never followed
 /// through a link or waited on as a pipe, and another sync is waited for two seconds at most.
-fn folder_lock(dir: &Path) -> Result<fs::File> {
+fn lock_export_dir(dir: &Path) -> Result<fs::File> {
+    fs::create_dir_all(dir)?;
     let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
     let f = fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(flags).open(dir.join(".mem-export.lock"))?;
     ensure!(f.metadata()?.is_file(), "{} is not a regular file", dir.join(".mem-export.lock").display());

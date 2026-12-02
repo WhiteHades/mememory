@@ -220,25 +220,38 @@ impl Embedder {
     /// BERT word pieces for lower case English: clean, split CJK, strip accents, split on spaces and
     /// punctuation, then longest match first. Truncated to the model's 512 positions.
     fn tokens(&self, text: &str) -> Vec<u32> {
-        use unicode_categories::UnicodeCategories;
-        use unicode_normalization::UnicodeNormalization;
+        // The model's own markers count as themselves wherever they appear, before any cleaning.
+        const MARKERS: [(&str, u32); 5] = [("[PAD]", 0), ("[UNK]", UNK), ("[CLS]", CLS), ("[SEP]", SEP), ("[MASK]", 103)];
         let mut ids = vec![CLS];
-        let mut word = String::new();
-        // The reference order: drop control and format characters (tab, newline and return are spaces),
-        // decompose, drop nonspacing marks (accents), then lower case.
-        let clean = text.chars().filter(|&c| !(c == '\0' || c == '\u{fffd}' || (!matches!(c, '\t' | '\n' | '\r') && c.is_other())));
-        for c in clean.nfd().filter(|c| !c.is_mark_nonspacing()).flat_map(char::to_lowercase) {
-            if c.is_whitespace() || c.is_ascii_punctuation() || c.is_punctuation() || is_cjk(c) {
-                self.pieces(&word, &mut ids);
-                word.clear();
-                if !c.is_whitespace() { self.pieces(c.encode_utf8(&mut [0; 4]), &mut ids) }
-            } else { word.push(c) }
-            if ids.len() >= MAX_TOKENS - 1 { break }
+        let mut rest = text;
+        while let Some((at, m, id)) = MARKERS.iter().filter_map(|&(m, id)| rest.find(m).map(|at| (at, m, id))).min_by_key(|x| x.0) {
+            self.words(&rest[..at], &mut ids);
+            ids.push(id);
+            rest = &rest[at + m.len()..];
         }
-        self.pieces(&word, &mut ids);
+        self.words(rest, &mut ids);
         ids.truncate(MAX_TOKENS - 1);
         ids.push(SEP);
         ids
+    }
+
+    /// Word pieces of plain text in the reference order: drop control and format characters (tab, newline and
+    /// return are spaces), decompose, drop nonspacing marks (accents), lower case, then split on spaces,
+    /// punctuation and CJK characters.
+    fn words(&self, text: &str, ids: &mut Vec<u32>) {
+        use unicode_categories::UnicodeCategories;
+        use unicode_normalization::UnicodeNormalization;
+        let mut word = String::new();
+        let clean = text.chars().filter(|&c| !(c == '\0' || c == '\u{fffd}' || (!matches!(c, '\t' | '\n' | '\r') && c.is_other())));
+        for c in clean.nfd().filter(|c| !c.is_mark_nonspacing()).flat_map(char::to_lowercase) {
+            if ids.len() >= MAX_TOKENS - 1 { return }
+            if c.is_whitespace() || c.is_ascii_punctuation() || c.is_punctuation() || is_cjk(c) {
+                self.pieces(&word, ids);
+                word.clear();
+                if !c.is_whitespace() { self.pieces(c.encode_utf8(&mut [0; 4]), ids) }
+            } else { word.push(c) }
+        }
+        self.pieces(&word, ids);
     }
 
     /// Binary search over the sorted vocabulary, reading the file bytes in place.
@@ -321,8 +334,9 @@ fn erf(x: f32) -> f32 {
     y.copysign(x)
 }
 
+/// CJK ideographs as the reference tokenizer lists them, including its gap at U+2B820 to U+2B91F.
 fn is_cjk(c: char) -> bool {
-    matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{20000}'..='\u{2a6df}' | '\u{2a700}'..='\u{2ceaf}' | '\u{f900}'..='\u{faff}' | '\u{2f800}'..='\u{2fa1f}')
+    matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{20000}'..='\u{2a6df}' | '\u{2a700}'..='\u{2b81f}' | '\u{2b920}'..='\u{2ceaf}' | '\u{f900}'..='\u{faff}' | '\u{2f800}'..='\u{2fa1f}')
 }
 
 /// Fetch the pinned files, check their hashes, convert them to the int8 model file, then drop the

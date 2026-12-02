@@ -170,6 +170,10 @@ fn shared_folders() {
     let codex = std::fs::read_to_string(dir.join("codex.toml")).unwrap();
     assert!(codex.contains(&format!("\"{bin}/mememory\", \"codex-notify\"")) && codex.contains(&format!("command = \"{bin}/mememory\"")) && codex.contains("enabled = false"), "codex command moved, options kept: {codex}");
     assert!(fixed.contains("another mem server") && std::fs::read_to_string(dir.join("opencode.json")).unwrap().contains("remote"), "a remote server is left alone: {fixed}");
+    // A renamed memory's old file goes, because its name now lives only in history.
+    run(&["update", "lab-rule", "--name", "lab-rule-renamed", "--body", "renamed"], None);
+    run(&["sync"], None);
+    assert!(!research.join("lab-rule.md").exists() && research.join("lab-rule-renamed.md").exists(), "old name's file removed: {}", index(&research));
     assert!(run(&["verify"], None).starts_with("ok:"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

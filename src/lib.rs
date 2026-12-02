@@ -151,7 +151,10 @@ fn key_path() -> PathBuf { setting("MEM_KEY").map(PathBuf::from).unwrap_or_else(
 /// A folded group: its name, how many items folded, the first names, and whether more lie beyond what was read.
 type Fold = (String, usize, Vec<String>, bool);
 
-pub fn fit<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> Vec<String> {
+pub fn fit<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> Vec<String> { fit_named(items, max, line).0 }
+
+/// `fit`, also returning the names its lines show, kept or folded.
+pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> (Vec<String>, Vec<String>) {
     const NAMES: usize = 320;
     let reserve = (max / 4).min(240);
     let (mut kept, mut used): (Vec<(String, String, String)>, usize) = (Vec::new(), 0);
@@ -180,10 +183,11 @@ pub fn fit<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, 
     }
     if used + need(&folded) > max {
         let all = format!("+{}{} more", folded.iter().map(|f| f.1).sum::<usize>(), if folded.iter().any(|f| f.3) { "+" } else { "" });
-        return if all.len() < max { vec![all] } else { Vec::new() };
+        return (if all.len() < max { vec![all] } else { Vec::new() }, Vec::new());
     }
     // Share what is left between the count lines for names.
     let mut spare = max - used - need(&folded);
+    let mut names: Vec<String> = kept.iter().map(|k| k.1.clone()).collect();
     let mut out: Vec<String> = kept.into_iter().map(|k| k.2).collect();
     let left = folded.len();
     for (i, f) in folded.iter().enumerate() {
@@ -195,13 +199,14 @@ pub fn fit<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, 
             if l.len() + 1 + n.len() + if shown + 1 < f.1 { 4 } else { 0 } > room { break }
             l.push(' ');
             l.push_str(n);
+            names.push(n.clone());
             shown += 1;
         }
         if (shown < f.1 || f.3) && l.len() + 4 <= room { l.push_str(" …") }
         spare -= l.len() - start;
         out.push(l);
     }
-    out
+    (out, names)
 }
 
 /// Create a directory as private only when this call creates it.
@@ -1028,55 +1033,73 @@ impl Store {
     /// Export every current memory of the exported kinds, whatever its scope.
     pub fn export(&self, dir: &Path) -> Result<usize> { self.export_since(dir, None, None, &Default::default(), &Default::default()) }
 
-    /// Export the memories one project should see: global ones (no `in-` tag) plus those tagged
-    /// `in-<scope>` for one of its scopes. Files this store generated earlier and no longer
-    /// exports are removed; files it does not know are left for `import_md`.
-    /// With `since`, only memories newer than that event, the ids in `tagged` and the files in `rewrite` are written
-    /// again; the index and the removal of files no longer exported always cover everything.
+    /// Export the memories one project should see (global ones, with no `in-` tag, plus those tagged `in-<scope>`
+    /// for one of its scopes) as a `MEMORY.md` index kept to a token budget, and one file for each memory the index
+    /// names. Each kind is read newest first, at most `BRIEF_SCAN` rows, so a sync costs the same at any number of
+    /// memories; the rest stay one `mememory show` away. Files this store generated earlier and no longer names are
+    /// removed; files it does not know are left for `import_md`. With `since`, a named file is written again only
+    /// when its memory is newer than that event, was tagged since (`tagged`), is in `rewrite`, or is missing.
+    /// A budget of 0 exports every memory.
     pub fn export_since(&self, dir: &Path, scopes: Option<&[String]>, since: Option<i64>, rewrite: &std::collections::HashSet<String>, tagged: &std::collections::HashSet<i64>) -> Result<usize> {
         fs::create_dir_all(dir)?;
-        // `+seq` lets SQLite read the small index of named current memories and sort them, instead of walking every
-        // event in seq order: the cost follows the number of named memories, not the size of the log.
-        let mut stmt = self.conn.prepare("SELECT id, name, kind, title, seq, tags FROM memories WHERE valid_to IS NULL AND kind != 'event' AND name IS NOT NULL ORDER BY +seq")?;
-        let rows: Vec<(i64, String, String, String, i64, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<rusqlite::Result<_>>()?;
-        let (mut index, mut n) = (Vec::new(), 0);
-        let mut written = std::collections::HashSet::new();
-        for (id, name, kind, title, seq, tags) in rows {
-            if !EXPORT_KINDS.contains(&kind.as_str()) { continue }
-            if let Some(scopes) = scopes {
-                let own: Vec<String> = tags.split(' ').filter_map(|t| t.strip_prefix("in-")).map(str::to_lowercase).collect();
-                if !own.is_empty() && !own.iter().any(|s| scopes.contains(s)) { continue }
-            }
-            let file = format!("{name}.md");
-            ensure!(valid_word(&name) && !name.eq_ignore_ascii_case("memory"), "memory name {name:?} is not a safe file name");
-            if since.is_none_or(|w| seq > w) || rewrite.contains(&file) || tagged.contains(&id) {
-                let body = memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
-                write_if_changed(&dir.join(format!("{name}.md")), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(&title)))?;
-            }
-            written.insert(file);
-            index.push((EXPORT_KINDS.iter().position(|k| *k == kind).unwrap_or(9), seq, kind, name, title));
-            n += 1;
-        }
-        // Rules first, then the person, projects and references; newest first within each; kept to a token budget.
-        index.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-        const FOOTER: &str = "Every memory is a file here; open one by name. More: mememory search WORDS.";
         let budget: usize = setting("MEM_INDEX_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(500);
-        let line = |_: &str, name: &str, title: String| format!("* [{name}]({name}.md): {}", clip(&title, 100));
-        let items = index.into_iter().map(|(_, _, k, name, title)| (k, name, title));
-        // The footer is kept only when it fits; otherwise the whole budget goes to memories.
+        let limit = if budget == 0 { -1 } else { BRIEF_SCAN as i64 + 1 };
+        // Rules first, then the person, projects and references; newest first within each.
+        let mut stmt = self.conn.prepare_cached("SELECT id, name, title, seq, tags FROM memories
+            WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND name IS NOT NULL ORDER BY seq DESC LIMIT ?2")?;
+        let mut rows: Vec<(String, String, (i64, String, i64))> = Vec::new();
+        for kind in EXPORT_KINDS {
+            let found: Vec<(i64, String, String, i64, String)> = stmt.query_map(params![kind, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+            let more = limit > 0 && found.len() as i64 == limit;
+            for (i, (id, name, title, seq, tags)) in found.into_iter().enumerate() {
+                if more && i as i64 == limit - 1 { rows.push((kind.to_string(), String::new(), (0, String::new(), 0))); break }
+                if scopes.is_some_and(|s| !in_scope(&tags, s)) { continue }
+                ensure!(valid_word(&name) && !name.eq_ignore_ascii_case("memory"), "memory name {name:?} is not a safe file name");
+                rows.push((kind.to_string(), name, (id, title, seq)));
+            }
+        }
+        const FOOTER: &str = "Memories named here are files; open one by name. Any other: mememory show NAME, or mememory search WORDS.";
+        let line = |_: &str, name: &str, (_, title, _): (i64, String, i64)| format!("* [{name}]({name}.md): {}", clip(&title, 100));
         let max = budget.saturating_mul(4);
         let footer = budget == 0 || FOOTER.len() < max;
-        let mut lines = if budget == 0 { items.map(|(k, n, t)| line(&k, &n, t)).collect() } else { fit(items, if footer { max - FOOTER.len() - 1 } else { max }, line) };
+        let meta: std::collections::HashMap<String, (String, i64, String, i64)> = rows.iter().filter(|r| !r.1.is_empty()).map(|(k, n, (id, t, s))| (n.clone(), (k.clone(), *id, t.clone(), *s))).collect();
+        let (mut lines, named) = if budget == 0 {
+            let names = meta.keys().cloned().collect();
+            (rows.into_iter().filter(|r| !r.1.is_empty()).map(|(k, n, d)| line(&k, &n, d)).collect(), names)
+        } else {
+            fit_named(rows, if footer { max - FOOTER.len() - 1 } else { max }, line)
+        };
         if footer { lines.push(FOOTER.into()) }
         write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
+        let mut written = std::collections::HashSet::new();
+        for name in &named {
+            let Some((kind, id, title, seq)) = meta.get(name) else { continue };
+            let file = format!("{name}.md");
+            if since.is_none_or(|w| *seq > w) || rewrite.contains(&file) || tagged.contains(id) || !dir.join(&file).exists() {
+                let body = memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
+                write_if_changed(&dir.join(&file), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(title)))?;
+            }
+            written.insert(file);
+        }
+        // A current name is one indexed lookup. A name only in history would need the whole log, so those are
+        // checked together in one pass instead of one scan per file.
+        let mut past = std::collections::HashMap::new();
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
             let Some(stem) = file.strip_suffix(".md") else { continue };
             if file == "MEMORY.md" || written.contains(&file) || !e.file_type()?.is_file() { continue }
-            let known = self.conn.prepare_cached("SELECT 1 FROM memories WHERE name=?1 LIMIT 1")?.query_row([stem], |_| Ok(())).optional()?.is_some();
-            if known { fs::remove_file(e.path())? }
+            let current = self.conn.prepare_cached("SELECT 1 FROM memories WHERE name=?1 AND valid_to IS NULL LIMIT 1")?.query_row([stem], |_| Ok(())).optional()?.is_some();
+            if current { fs::remove_file(e.path())? } else { past.insert(stem.to_string(), e.path()); }
         }
-        Ok(n)
+        if !past.is_empty() {
+            let mut stmt = self.conn.prepare("SELECT name FROM memories WHERE name IS NOT NULL AND valid_to IS NOT NULL")?;
+            let mut names = stmt.query([])?;
+            while let Some(r) = names.next()? {
+                if let Some(path) = past.remove(r.get_ref(0)?.as_str()?) { fs::remove_file(path)? }
+                if past.is_empty() { break }
+            }
+        }
+        Ok(written.len())
     }
 
     pub fn import_md(&mut self, actor: &str, dir: &Path) -> Result<usize> {

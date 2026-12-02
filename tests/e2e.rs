@@ -380,5 +380,11 @@ fn isolated_start() {
     std::fs::write(spool.join(queued(7)), legacy).unwrap();
     ok(&dir, &later);
     assert!(ok(&dir, &["verify"]).starts_with("ok: 8 events"));
+    // A renamed store records its new place on the next write, even one that adds nothing.
+    let moved = dir.with_extension("moved");
+    std::fs::rename(&dir, &moved).unwrap();
+    assert_eq!(ok(&moved, &later).trim(), "ae4f929e6eac (exists)");
+    assert!(ok(&moved, &["verify"]).starts_with("ok: 8 events"));
+    std::fs::rename(&moved, &dir).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }

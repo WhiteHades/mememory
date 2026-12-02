@@ -432,7 +432,10 @@ impl Store {
         let queues = [self.queue_dir(&self.path), self.queue_dir(&self.canonical_path)];
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (last, cur): (i64, Option<Vec<u8>>) = tx.query_row("SELECT (SELECT coalesce(max(seq), 0) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        match read_anchor(&anchor)? {
+        let found = read_anchor(&anchor)?;
+        // A store with events and no anchor at its path was moved or renamed; this write records where it is now.
+        let moved = found.is_none() && last > 0;
+        match found {
             Some((seq, head)) => ensure!(last > seq || (last == seq && (cur.map(|c| hex(&c)) == Some(head.clone()) || (seq == 0 && head == GENESIS))), "the log is older than the last write recorded outside it (rolled back or truncated); run `mememory verify`"),
             // Before the first event, publish the empty chain, so a process that ends between the first commit
             // and its anchor leaves a store that still verifies.
@@ -447,7 +450,7 @@ impl Store {
             Some((s, head))
         } else { None };
         let last = match signed {
-            None if !drained.is_empty() => Some(tx.query_row("SELECT max(seq), (SELECT v FROM meta WHERE k='head') FROM events",
+            None if !drained.is_empty() || moved => Some(tx.query_row("SELECT max(seq), (SELECT v FROM meta WHERE k='head') FROM events",
                 [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, [u8; 32]>(1)?)))?),
             _ => signed,
         };

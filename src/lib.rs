@@ -346,7 +346,8 @@ impl Store {
         // Creating or repairing the key is serialized on a lock beside the key itself (stores can share a key),
         // and everything is read again under it, so a key another process just published is used, not refused.
         if let Some(dir) = self.key_path.parent() { private_dir(dir)? }
-        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(self.key_path.with_extension("lock"))?;
+        let name = self.key_path.file_name().context("the key path names no file")?.to_string_lossy().into_owned();
+        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(self.key_path.with_file_name(format!(".{name}.lock")))?;
         lock.lock()?;
         let events: i64 = self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
         let mut random = fs::File::open("/dev/urandom")?;
@@ -359,10 +360,14 @@ impl Store {
                 random.read_exact(&mut nonce)?;
                 fs::rename(&self.key_path, self.key_path.with_file_name(format!(".key.broken.{}", hex(&nonce))))?;
             }
-            None => ensure!(events == 0, "signing key {} is missing for a log with {events} events", self.key_path.display()),
+            None => {
+                ensure!(fs::symlink_metadata(&self.key_path).is_err(), "{} exists but cannot be read as a key (a dangling link?)", self.key_path.display());
+                ensure!(events == 0, "signing key {} is missing for a log with {events} events", self.key_path.display());
+            }
         }
         // Written and synced under a private name, then put in place: the key appears whole or not at all. A link
-        // never replaces anything; where the filesystem has no hard links, a rename does the same under the lock.
+        // never replaces anything; only where the filesystem has no hard links does a rename put it in place, which
+        // is safe here because the path was just seen empty under the lock every key creator takes.
         let (mut raw, mut nonce) = ([0u8; 32], [0u8; 8]);
         random.read_exact(&mut raw)?;
         random.read_exact(&mut nonce)?;
@@ -376,7 +381,9 @@ impl Store {
                 let _ = fs::remove_file(&tmp);
                 Err(anyhow::anyhow!("{} exists but cannot be read as a key (a dangling link?)", self.key_path.display()))
             }
-            Err(_) => fs::rename(&tmp, &self.key_path).with_context(|| format!("could not put the signing key at {}", self.key_path.display())),
+            Err(e) if e.kind() == ErrorKind::Unsupported || matches!(e.raw_os_error(), Some(1 | 95)) =>
+                fs::rename(&tmp, &self.key_path).with_context(|| format!("could not put the signing key at {}", self.key_path.display())),
+            Err(e) => Err(anyhow::Error::from(e).context(format!("could not put the signing key at {}", self.key_path.display()))),
         };
         if placed.is_err() { let _ = fs::remove_file(&tmp); }
         placed?;

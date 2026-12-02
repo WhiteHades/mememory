@@ -800,7 +800,7 @@ impl Store {
             let text = fs::read_to_string(&path)?;
             if seen.is_some_and(|k| k[0] == hex(&Sha256::digest(text.as_bytes()))) { continue }
             let Some((front, body)) = split_frontmatter(&text) else { if seen.is_some() { rewrite.insert(file); } continue };
-            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(|v| v.trim().trim_matches('"').replace("\\\"", "\"")));
+            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(yaml_unstr));
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
             let name = get("name").filter(|n| valid_word(n)).unwrap_or(stem);
             let (title, body) = (get("description").unwrap_or_else(|| name.clone()), body.trim().to_string());
@@ -916,7 +916,7 @@ impl Store {
         for path in &entries {
             let text = fs::read_to_string(path)?;
             let Some((front, body)) = split_frontmatter(&text) else { continue };
-            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(|v| v.trim().trim_matches('"').replace("\\\"", "\"")));
+            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(yaml_unstr));
             let name = get("name").unwrap_or_else(|| path.file_stem().unwrap().to_string_lossy().into_owned());
             if self.resolve(&name).is_ok() { continue }
             let kind = get("type").unwrap_or_else(|| "reference".into());
@@ -1167,7 +1167,44 @@ fn wiki_links(body: &str) -> Vec<String> {
 }
 
 fn yaml_str(s: &str) -> String {
-    if s.contains(['"', ':', '#']) || s.starts_with(['-', '[', '{', '*', '&', '!', '|', '>', '\'']) { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")) } else { s.to_string() }
+    let plain = !s.contains(['"', ':', '#']) && !s.starts_with(['-', '[', '{', '*', '&', '!', '|', '>', '\'']) && !s.chars().any(char::is_control);
+    if plain { return s.to_string() }
+    // Double quoted, with every control character escaped, so the value stays on one line.
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The value `yaml_str` wrote, or an agent wrote in YAML's double quoted form: exactly the outer quotes go, and
+/// each escape (`\"`, `\\`, `\n`, `\t`, `\xXX`, `\uXXXX`, `\UXXXXXXXX` and the rest) becomes its character.
+fn yaml_unstr(v: &str) -> String {
+    let v = v.trim();
+    let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else { return v.to_string() };
+    let (mut out, mut chars) = (String::with_capacity(inner.len()), inner.chars());
+    while let Some(c) = chars.next() {
+        if c != '\\' { out.push(c); continue }
+        let Some(e) = chars.next() else { break };
+        let hex = |n: usize, chars: &mut std::str::Chars| { let h: String = chars.by_ref().take(n).collect(); u32::from_str_radix(&h, 16).ok().and_then(char::from_u32) };
+        out.extend(match e {
+            'n' => Some('\n'), 't' => Some('\t'), 'r' => Some('\r'), '0' => Some('\0'), 'a' => Some('\x07'), 'b' => Some('\x08'),
+            'e' => Some('\x1b'), 'f' => Some('\x0c'), 'v' => Some('\x0b'), '_' => Some('\u{a0}'), 'N' => Some('\u{85}'),
+            'L' => Some('\u{2028}'), 'P' => Some('\u{2029}'), 'x' => hex(2, &mut chars), 'u' => hex(4, &mut chars), 'U' => hex(8, &mut chars),
+            other => Some(other),
+        });
+    }
+    out
 }
 
 /// Atomic replace; a symlink at the destination is replaced, never followed.

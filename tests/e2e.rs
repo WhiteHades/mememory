@@ -120,6 +120,25 @@ fn shared_folders() {
     run(&["sync"], None);
     let shown = run(&["show", "lab-rule"], None);
     assert!(shown.contains("an edited research rule") && shown.contains("earlier:"), "edit stored as a new version: {shown}");
+    // Titles ending in a quote or holding a backslash survive the round trip through a file unchanged.
+    run(&["add", "--kind", "feedback", "--name", "quoted", "--title", r#"say "n×" and a\b, never "x""#], None);
+    let q = research.join("quoted.md");
+    std::fs::write(&q, std::fs::read_to_string(&q).unwrap() + "edited body\n").unwrap();
+    run(&["sync"], None);
+    let shown = run(&["show", "quoted"], None);
+    assert!(shown.contains("edited body") && shown.contains(r#"a\b, never "x""#) && !shown.contains(r#""x\"#), "quoted title kept: {shown}");
+    // A title with control characters is written escaped, so it cannot add a line to the file's header.
+    run(&["add", "--kind", "feedback", "--name", "lines", "--title", "line one\ninjected line\ttab"], None);
+    let l = research.join("lines.md");
+    std::fs::write(&l, std::fs::read_to_string(&l).unwrap() + "edited body\n").unwrap();
+    run(&["sync"], None);
+    let shown = run(&["show", "lines"], None);
+    assert!(shown.contains("edited body") && shown.contains("line one\ninjected line\ttab"), "control characters kept: {shown}");
+    let header = std::fs::read_to_string(&l).unwrap();
+    assert_eq!(header.lines().nth(2), Some(r#"description: "line one\ninjected line\ttab""#), "one header line per field: {header}");
+    std::fs::write(research.join("accent.md"),"---\nname: accent\ndescription: \"say \\u00E9\\tok\"\nmetadata:\n  type: feedback\n---\n\nbody\n").unwrap();
+    run(&["sync"], None);
+    assert!(run(&["show", "accent"], None).contains("say é\tok"), "yaml escapes decoded");
     // Session start gives this project's tasks; a later prompt gives only what changed, escaped as data.
     let start = run(&["hook"], Some(r#"{"hook_event_name":"SessionStart","session_id":"e2e","cwd":"/tmp/work/research"}"#));
     assert!(start.contains("lab-task") && start.contains("additionalContext"), "session context: {start}");

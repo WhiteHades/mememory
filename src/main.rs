@@ -213,9 +213,7 @@ fn clean(text: &str, max: usize) -> Option<String> {
 }
 
 fn log_event(actor: &str, title: String, body: String, source: String, tags: Vec<String>) -> Result<()> {
-    let mut store = Store::open()?;
-    store.add(actor, Fields { kind: Some("event".into()), title: Some(title), body: Some(body), source: Some(source), tags, ..Default::default() })?;
-    Ok(())
+    Store::open()?.spool(actor, Fields { kind: Some("event".into()), title: Some(title), body: Some(body), source: Some(source), tags, ..Default::default() })
 }
 
 fn hook(actor: &str) -> Result<()> {
@@ -231,12 +229,11 @@ fn hook(actor: &str) -> Result<()> {
         "SessionStart" => return session_start(actor, &session, &cwd),
         "UserPromptSubmit" => {
             let prompt = v["prompt"].as_str().unwrap_or("");
-            if let (Some(title), Some(body)) = (clean(prompt.lines().next().unwrap_or(""), 160), clean(prompt, 4000)) {
-                if !title.is_empty() {
+            if let (Some(title), Some(body)) = (clean(prompt.lines().next().unwrap_or(""), 160), clean(prompt, 4000))
+                && !title.is_empty() {
                     tags.push("prompt".into());
                     let _ = log_event(actor, title, body, source, tags);
                 }
-            }
             return prompt_delta(&session, &cwd, prompt);
         }
         _ => {}
@@ -273,7 +270,7 @@ fn claude_dirs() -> Vec<PathBuf> {
         accounts.sort();
         dirs.extend(accounts);
     }
-    if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) { if !dirs.contains(&d) { dirs.push(d) } }
+    if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) && !dirs.contains(&d) { dirs.push(d) }
     dirs
 }
 
@@ -293,7 +290,7 @@ fn project_path(key: &str) -> Option<PathBuf> {
             let joined = parts[..take].join("-");
             for name in [joined.clone(), format!(".{joined}"), joined.replace('-', "_"), joined.replace('-', ".")] {
                 let next = base.join(&name);
-                if next.is_dir() { if let Some(p) = walk(next, &parts[take..]) { return Some(p) } }
+                if next.is_dir() && let Some(p) = walk(next, &parts[take..]) { return Some(p) }
             }
         }
         None
@@ -383,9 +380,13 @@ fn remember_seq(session: &str, seq: i64) {
 fn session_start(actor: &str, session: &str, cwd: &str) -> Result<()> {
     let _ = doctor(true, true, false);
     let mut store = Store::open()?;
+    let _ = store.drain(actor);
     let (scopes, tag) = scopes_for(Path::new(cwd));
+    // Only a config folder doctor wires: an isolated store (MEM_DB) never writes into a real agent folder.
     let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude"));
-    let _ = store.sync_dir(actor, &config.join("projects").join(project_key(cwd)).join("memory"), Some(&scopes), Some(&tag));
+    if claude_dirs().contains(&config) {
+        let _ = store.sync_dir(actor, &config.join("projects").join(project_key(cwd)).join("memory"), Some(&scopes), Some(&tag));
+    }
     if !mememory::flag("MEM_NO_VECTORS") && (!mememory::semantic::installed() || store.vectors_pending().unwrap_or(false)) { spawn_model_install() }
     remember_seq(session, store.max_seq()?);
     // Tasks and decisions, then the newest audit; rules and facts already arrive through MEMORY.md.
@@ -440,6 +441,9 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
             lines.extend(fresh.into_iter().map(|(h, _)| format!("{} {}: {}", h.kind, h.name.unwrap_or_else(|| hex_id(h.id)), esc(&mememory::clip(&h.title, 100)))));
         }
     }
+    // The process ends right after this: leave closing the database and freeing the model to the OS, so a
+    // read only hook skips the checkpoint SQLite runs when its last connection closes.
+    std::mem::forget(store);
     if lines.is_empty() { return Ok(()) }
     hook_context("UserPromptSubmit", fence(&lines))
 }
@@ -537,7 +541,8 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
     }
     let bin = link.display().to_string();
     // The store itself.
-    match Store::open().and_then(|s| s.quick_check()) {
+    // The structural check reads the whole file, so it runs only in a full doctor, not at every session start.
+    match Store::open().and_then(|s| if quick { Ok(()) } else { s.quick_check() }) {
         Ok(()) => say(true, false, "store", mememory::db_path().display().to_string()),
         Err(e) => say(false, false, "store", format!("{e:#}")),
     }

@@ -47,9 +47,8 @@ pub fn looks_secret(text: &str) -> bool {
     for w in SECRET_WORDS {
         for (i, _) in lower.match_indices(w) {
             let rest = lower[i + w.len()..].trim_start_matches(['"', '\'', ' ']);
-            if let Some(v) = rest.strip_prefix(['=', ':']) {
-                if v.trim_start().chars().take_while(|c| !c.is_whitespace()).count() >= 6 { return true }
-            }
+            if let Some(v) = rest.strip_prefix(['=', ':'])
+                && v.trim_start().chars().take_while(|c| !c.is_whitespace()).count() >= 6 { return true }
         }
     }
     text.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
@@ -199,18 +198,24 @@ fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write a private file atomically: a freshly created, unpredictable temp file
-/// (mode 0600, never an existing path or symlink), fsync, then rename over the target.
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+/// Write a private file atomically: a freshly created, unpredictable temp file (mode 0600, never an existing
+/// path or symlink), then a rename over the target. `durable` files (the anchor) are synced, file and folder;
+/// derived files such as exports are not, since the store rebuilds them and each sync costs milliseconds.
+fn write_private(path: &Path, data: &[u8], durable: bool) -> Result<()> {
     let mut nonce = [0u8; 8];
     fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     let tmp = path.with_file_name(format!(".{}.{}", path.file_name().unwrap_or_default().to_string_lossy(), hex(&nonce)));
     let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
     f.write_all(data)?;
-    f.sync_all()?;
+    if durable { f.sync_all()? }
     fs::rename(tmp, path)?;
+    // The rename lives in the directory, so sync it too, or a power cut can bring back the old file.
+    if durable && let Some(dir) = path.parent() { fs::File::open(dir)?.sync_all()?; }
     Ok(())
 }
+
+/// The head of an empty chain, as the anchor records it before the first event.
+const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Read the anchor: None only when it has never been written.
 fn read_anchor(path: &Path) -> Result<Option<(i64, String)>> {
@@ -300,20 +305,91 @@ impl Store {
         ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
         let key = self.key()?;
         let anchor = self.anchor_path();
+        let spool = self.spool_dir();
         let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(anchor.with_extension("lock"))?;
         lock.lock()?;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some((seq, head)) = read_anchor(&anchor)? {
-            let (last, cur): (i64, Option<Vec<u8>>) = tx.query_row("SELECT (SELECT coalesce(max(seq), 0) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            ensure!(last > seq || (last == seq && cur.map(|c| hex(&c)) == Some(head)), "the log is older than the last write recorded outside it (rolled back or truncated); run `mem verify`");
+        let (last, cur): (i64, Option<Vec<u8>>) = tx.query_row("SELECT (SELECT coalesce(max(seq), 0) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        match read_anchor(&anchor)? {
+            Some((seq, head)) => ensure!(last > seq || (last == seq && (cur.map(|c| hex(&c)) == Some(head.clone()) || (seq == 0 && head == GENESIS))), "the log is older than the last write recorded outside it (rolled back or truncated); run `mememory verify`"),
+            // Before the first event, publish the empty chain, so a process that ends between the first commit
+            // and its anchor leaves a store that still verifies.
+            None if last == 0 => write_private(&anchor, format!("0 {GENESIS}\n").as_bytes(), true)?,
+            None => {}
         }
-        let Some((op, body)) = plan(&tx)? else { return Ok(None) };
-        let at = now();
-        let (seq, head) = append(&tx, &key, actor, op, &body, at)?;
-        apply(&tx, seq, at, op, &body)?;
+        let drained = Self::drain_into(&tx, &key, &spool)?;
+        let plan = plan(&tx)?;
+        let mut last = drained.last().map(|d| (d.0, d.1));
+        let mut seq = None;
+        if let Some((op, body)) = plan {
+            let at = now();
+            let (s, head) = append(&tx, &key, actor, op, &body, at)?;
+            apply(&tx, s, at, op, &body)?;
+            last = Some((s, head));
+            seq = Some(s);
+        }
+        let Some((s, head)) = last else { return Ok(None) };
         tx.commit()?;
-        write_private(&anchor, format!("{seq} {}\n", hex(&head)).as_bytes())?;
-        Ok(Some(seq))
+        write_private(&anchor, format!("{s} {}\n", hex(&head)).as_bytes(), true)?;
+        for (_, _, file) in drained { let _ = fs::remove_file(file); }
+        Ok(seq)
+    }
+
+    /// Where auto logged events wait to be signed: one small file each, in a folder named after the whole
+    /// database file name, so `notes.db` and `notes.sqlite` never share a queue.
+    fn spool_dir(&self) -> PathBuf { let mut p = self.path.clone().into_os_string(); p.push(".spool"); PathBuf::from(p) }
+
+    /// Queue an auto logged event without signing or syncing it, so a hook returns at once. It is signed,
+    /// with its id and time kept, in the same transaction as the next write or session start. A file is
+    /// written under a dot name and renamed, so a reader never sees half of it.
+    pub fn spool(&self, actor: &str, f: Fields) -> Result<()> {
+        ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
+        let rec = record(&self.conn, f)?;
+        let dir = self.spool_dir();
+        private_dir(&dir)?;
+        let name = format!("{:020}-{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(), hex_id(rec["id"].as_i64().unwrap_or(0)));
+        let tmp = dir.join(format!(".{name}"));
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(json!({"actor": actor, "at": now(), "rec": rec}).to_string().as_bytes())?;
+        fs::rename(tmp, dir.join(name))?;
+        Ok(())
+    }
+
+    /// Sign every queued event now (session start does this, so the log is current for the session).
+    pub fn drain(&mut self, actor: &str) -> Result<()> { self.commit(actor, |_| Ok(None)).map(|_| ()) }
+
+    /// Append the queued events in time order. One already in the log (a crash after commit but before
+    /// the files went) is skipped by its id. Returns (seq, head, file) for each file to remove after commit.
+    fn drain_into(tx: &Connection, key: &[u8], dir: &Path) -> Result<Vec<(i64, [u8; 32], PathBuf)>> {
+        let mut files: Vec<PathBuf> = match fs::read_dir(dir) {
+            Ok(rd) => rd.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).map(|e| e.path()).collect(),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        files.sort();
+        let mut out = Vec::new();
+        let mut head: Option<[u8; 32]> = None;
+        for file in files {
+            // A file that is not a queued event is set aside under a hidden name, so it never blocks a write.
+            let parsed = fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .filter(|v| v["rec"]["kind"] == "event" && v["actor"].as_str().is_some_and(valid_word) && v["rec"]["id"].is_i64());
+            let Some(v) = parsed else {
+                let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let _ = fs::rename(&file, file.with_file_name(format!(".bad-{name}")));
+                continue;
+            };
+            let (actor, at, rec) = (v["actor"].as_str().unwrap_or("?"), v["at"].as_i64().unwrap_or_else(now), &v["rec"]);
+            let id = rec["id"].as_i64().unwrap_or(0);
+            if tx.query_row("SELECT 1 FROM memories WHERE id=?1", [id], |_| Ok(())).optional()?.is_some() {
+                let last: (i64, Vec<u8>) = tx.query_row("SELECT (SELECT max(seq) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                out.push((last.0, head.unwrap_or_else(|| last.1.try_into().unwrap_or([0; 32])), file));
+                continue;
+            }
+            let (seq, h) = append(tx, key, actor, "add", rec, at)?;
+            apply(tx, seq, at, "add", rec)?;
+            head = Some(h);
+            out.push((seq, h, file));
+        }
+        Ok(out)
     }
 
     pub fn add(&mut self, actor: &str, f: Fields) -> Result<(i64, bool)> {
@@ -419,8 +495,11 @@ impl Store {
     /// Current memories other than events written after event `since`, newest first; only `kinds` when given.
     pub fn facts(&self, kinds: &[&str], since: i64) -> Result<Vec<Fact>> {
         let kinds = format!(" {} ", kinds.join(" "));
-        Ok(self.conn.prepare_cached("SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND seq > ?1
-             AND (?2 = '  ' OR instr(?2, ' ' || kind || ' ') > 0) ORDER BY seq DESC")?
+        // Everything (`since` 0) reads the small index of current facts; a delta walks seq from `since`, so neither
+        // plan visits the events in between.
+        let order = if since == 0 { "+seq" } else { "seq" };
+        Ok(self.conn.prepare_cached(&format!("SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND {order} > ?1
+             AND (?2 = '  ' OR instr(?2, ' ' || kind || ' ') > 0) ORDER BY {order} DESC"))?
             .query_map(params![since, kinds], |r| Ok(Fact { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, seq: r.get(5)? }))?
             .collect::<rusqlite::Result<_>>()?)
     }
@@ -451,6 +530,13 @@ impl Store {
             if self.scopes.as_deref().is_none_or(|sc| in_scope(&h.tags, sc)) { hits.push((h, s)) }
         }
         Ok(hits)
+    }
+
+    /// Ids of memories tagged after event `seq`.
+    fn tagged_since(&self, seq: i64) -> Result<std::collections::HashSet<i64>> {
+        let bodies: Vec<Vec<u8>> = self.conn.prepare_cached("SELECT body FROM events WHERE seq > ?1 AND op = 'tag'")?
+            .query_map([seq], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        bodies.iter().map(|b| Ok(serde_json::from_slice::<Value>(&unpack(b)?)?["id"].as_i64().unwrap_or(0))).collect()
     }
 
     /// Names (or titles) of memories retired after event `seq`.
@@ -645,7 +731,8 @@ impl Store {
         let tx = self.conn.transaction()?;
         let replay = Connection::open_in_memory()?;
         replay.execute_batch(SCHEMA)?;
-        let (mut head, mut seen, mut anchored) = ([0u8; 32], 0i64, false);
+        // An anchor at the empty chain is the one published before the first write; any later log extends it.
+        let (mut head, mut seen, mut anchored) = ([0u8; 32], 0i64, anchor.as_deref() == Some(&format!("0 {GENESIS}\n")));
         {
             let mut stmt = tx.prepare("SELECT seq, at, actor, op, body, mac FROM events ORDER BY seq")?;
             let mut rows = stmt.query([])?;
@@ -681,17 +768,30 @@ impl Store {
     /// Returns (stored from files, exported).
     pub fn sync_dir(&mut self, actor: &str, dir: &Path, scopes: Option<&[String]>, scope_tag: Option<&str>) -> Result<(usize, usize)> {
         fs::create_dir_all(dir)?;
-        let manifest: std::collections::HashMap<String, String> = fs::read_to_string(dir.join(".mem-export.json")).ok()
-            .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // The manifest keeps, per file this store wrote or read, its hash, size and change time, and `seq`, the newest
+        // event already exported. A file with the same size and time is unchanged, so a sync reads only what changed
+        // and writes only memories newer than `seq`.
+        let old: Value = fs::read_to_string(dir.join(".mem-export.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        let known = old.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
+        let since = old.get("seq").and_then(Value::as_i64);
+        // The mark is read before anything else, so a write that lands during this sync stays newer than it.
+        let upto = self.max_seq()?;
+        // Files to write again: those that went missing, and below, exports a crash left empty or stale.
+        let mut rewrite: std::collections::HashSet<String> = known.keys().filter(|f| !dir.join(f.as_str()).exists()).cloned().collect();
+        // A tag changes a memory in place, without a newer seq, so memories tagged since the mark count as changed.
+        let tagged = since.map(|w| self.tagged_since(w)).transpose()?.unwrap_or_default();
         let mut entries: Vec<PathBuf> = fs::read_dir(dir)?.flatten().map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md") && p.is_file()).collect();
         entries.sort();
         let mut stored = 0;
         for path in entries {
             let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            let seen = known.get(&file);
+            let st = stamp(&fs::metadata(&path)?);
+            if seen.is_some_and(|k| k[1] == st) { continue }
             let text = fs::read_to_string(&path)?;
-            if manifest.get(&file).is_some_and(|h| *h == hex(&Sha256::digest(text.as_bytes()))) { continue }
-            let Some((front, body)) = split_frontmatter(&text) else { continue };
+            if seen.is_some_and(|k| k[0] == hex(&Sha256::digest(text.as_bytes()))) { continue }
+            let Some((front, body)) = split_frontmatter(&text) else { if seen.is_some() { rewrite.insert(file); } continue };
             let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(|v| v.trim().trim_matches('"').replace("\\\"", "\"")));
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
             let name = get("name").filter(|n| valid_word(n)).unwrap_or(stem);
@@ -705,7 +805,9 @@ impl Store {
                     let visible = scopes.is_none_or(|s| own.is_empty() || own.iter().any(|o| s.contains(o)));
                     if visible {
                         if old_title == title && memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim() == body { continue }
-                        self.update(actor, &name, Fields { title: Some(title), body: Some(body), ..Default::default() })?;
+                        // An edit the store refuses (such as an older export a crash brought back) is replaced by the
+                        // store's version instead of stopping the sync.
+                        if self.update(actor, &name, Fields { title: Some(title), body: Some(body), ..Default::default() }).is_err() { rewrite.insert(file); continue }
                     } else {
                         // Same name as another project's memory: keep both under a scoped name.
                         let Some(tag) = scope_tag else { continue };
@@ -724,25 +826,35 @@ impl Store {
             }
             stored += 1;
         }
-        let n = self.export_scoped(dir, scopes)?;
-        let mut hashes = serde_json::Map::new();
+        let n = self.export_since(dir, scopes, since, &rewrite, &tagged)?;
+        let mut files = serde_json::Map::new();
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
-            if file.ends_with(".md") && e.file_type()?.is_file() { hashes.insert(file, json!(hex(&Sha256::digest(&fs::read(e.path())?)))); }
+            if !file.ends_with(".md") || !e.file_type()?.is_file() { continue }
+            let st = stamp(&e.metadata()?);
+            let hash = match known.get(&file) { Some(k) if k[1] == st => k[0].clone(), _ => json!(hex(&Sha256::digest(&fs::read(e.path())?))) };
+            files.insert(file, json!([hash, st]));
         }
-        write_if_changed(&dir.join(".mem-export.json"), &serde_json::to_string(&hashes)?)?;
+        // Rewritten only when a file changed: an older `seq` is always safe, it only means a few more checks next time.
+        if since.is_none() || files != known {
+            write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": upto, "files": files}).to_string())?;
+        }
         Ok((stored, n))
     }
 
     /// Export every current memory of the exported kinds, whatever its scope.
-    pub fn export(&self, dir: &Path) -> Result<usize> { self.export_scoped(dir, None) }
+    pub fn export(&self, dir: &Path) -> Result<usize> { self.export_since(dir, None, None, &Default::default(), &Default::default()) }
 
     /// Export the memories one project should see: global ones (no `in-` tag) plus those tagged
     /// `in-<scope>` for one of its scopes. Files this store generated earlier and no longer
     /// exports are removed; files it does not know are left for `import_md`.
-    pub fn export_scoped(&self, dir: &Path, scopes: Option<&[String]>) -> Result<usize> {
+    /// With `since`, only memories newer than that event, the ids in `tagged` and the files in `rewrite` are written
+    /// again; the index and the removal of files no longer exported always cover everything.
+    pub fn export_since(&self, dir: &Path, scopes: Option<&[String]>, since: Option<i64>, rewrite: &std::collections::HashSet<String>, tagged: &std::collections::HashSet<i64>) -> Result<usize> {
         fs::create_dir_all(dir)?;
-        let mut stmt = self.conn.prepare("SELECT id, name, kind, title, seq, tags FROM memories WHERE valid_to IS NULL AND name IS NOT NULL ORDER BY seq")?;
+        // `+seq` lets SQLite read the small index of named current memories and sort them, instead of walking every
+        // event in seq order: the cost follows the number of named memories, not the size of the log.
+        let mut stmt = self.conn.prepare("SELECT id, name, kind, title, seq, tags FROM memories WHERE valid_to IS NULL AND name IS NOT NULL ORDER BY +seq")?;
         let rows: Vec<(i64, String, String, String, i64, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<rusqlite::Result<_>>()?;
         let (mut index, mut n) = (Vec::new(), 0);
         let mut written = std::collections::HashSet::new();
@@ -752,10 +864,13 @@ impl Store {
                 let own: Vec<String> = tags.split(' ').filter_map(|t| t.strip_prefix("in-")).map(str::to_lowercase).collect();
                 if !own.is_empty() && !own.iter().any(|s| scopes.contains(s)) { continue }
             }
-            written.insert(format!("{name}.md"));
+            let file = format!("{name}.md");
             ensure!(valid_word(&name) && !name.eq_ignore_ascii_case("memory"), "memory name {name:?} is not a safe file name");
-            let body = memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
-            write_if_changed(&dir.join(format!("{name}.md")), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(&title)))?;
+            if since.is_none_or(|w| seq > w) || rewrite.contains(&file) || tagged.contains(&id) {
+                let body = memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
+                write_if_changed(&dir.join(format!("{name}.md")), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(&title)))?;
+            }
+            written.insert(file);
             index.push((EXPORT_KINDS.iter().position(|k| *k == kind).unwrap_or(9), seq, kind, name, title));
             n += 1;
         }
@@ -1046,7 +1161,7 @@ fn yaml_str(s: &str) -> String {
 /// Atomic replace; a symlink at the destination is replaced, never followed.
 fn write_if_changed(path: &Path, text: &str) -> Result<()> {
     if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) && fs::read_to_string(path).ok().as_deref() == Some(text) { return Ok(()) }
-    write_private(path, text.as_bytes())
+    write_private(path, text.as_bytes(), false)
 }
 
 /// Version 1 to 3: verify the old chain with the existing key and, while holding the old
@@ -1110,7 +1225,7 @@ fn migrate_v1_into(path: &Path, tmp: &Path) -> Result<()> {
     fs::rename(tmp, path)?;
     drop(old);
     if let (Some(seq), Some(head)) = (seq, head) {
-        write_private(&Store::open_at(path.to_path_buf())?.anchor_path(), format!("{seq} {}\n", hex(&head)).as_bytes())?;
+        write_private(&Store::open_at(path.to_path_buf())?.anchor_path(), format!("{seq} {}\n", hex(&head)).as_bytes(), true)?;
     }
     Ok(())
 }
@@ -1132,4 +1247,11 @@ impl Store {
         if rest.len() < 9 || top - rest.iter().map(|h| h.1).sum::<f32>() / (rest.len() as f32) < gap { return Ok(Vec::new()) }
         Ok(hits.into_iter().filter(|h| h.1 >= top - 0.03).take(limit).collect())
     }
+}
+
+/// A file's size, change time and inode change time: an edit that keeps the size and restores the change time
+/// still moves the inode change time, which no program can set.
+fn stamp(m: &fs::Metadata) -> Value {
+    use std::os::unix::fs::MetadataExt;
+    json!([m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64), m.ctime(), m.ctime_nsec()])
 }

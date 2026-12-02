@@ -234,13 +234,16 @@ impl Embedder {
         // The model's own markers count as themselves wherever they appear, before any cleaning.
         const MARKERS: [(&str, u32); 5] = [("[PAD]", 0), ("[UNK]", UNK), ("[CLS]", CLS), ("[SEP]", SEP), ("[MASK]", 103)];
         let mut ids = vec![CLS];
+        // One forward pass over the `[` characters, stopping once the token budget is full.
         let mut rest = text;
-        while let Some((at, m, id)) = MARKERS.iter().filter_map(|&(m, id)| rest.find(m).map(|at| (at, m, id))).min_by_key(|x| x.0) {
+        while ids.len() < MAX_TOKENS - 1 {
+            let next = rest.match_indices('[').find_map(|(at, _)| MARKERS.iter().find(|(m, _)| rest[at..].starts_with(m)).map(|&(m, id)| (at, m, id)));
+            let Some((at, m, id)) = next else { break };
             self.words(&rest[..at], &mut ids);
             ids.push(id);
             rest = &rest[at + m.len()..];
         }
-        self.words(rest, &mut ids);
+        if ids.len() < MAX_TOKENS - 1 { self.words(rest, &mut ids) }
         ids.truncate(MAX_TOKENS - 1);
         ids.push(SEP);
         ids

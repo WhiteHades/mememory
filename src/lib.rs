@@ -328,8 +328,9 @@ impl Store {
         Ok(seq)
     }
 
-    /// Where auto logged events wait to be signed: one small file each, next to the database.
-    fn spool_dir(&self) -> PathBuf { self.path.with_extension("spool") }
+    /// Where auto logged events wait to be signed: one small file each, in a folder named after the whole
+    /// database file name, so `notes.db` and `notes.sqlite` never share a queue.
+    fn spool_dir(&self) -> PathBuf { let mut p = self.path.clone().into_os_string(); p.push(".spool"); PathBuf::from(p) }
 
     /// Queue an auto logged event without signing or syncing it, so a hook returns at once. It is signed,
     /// with its id and time kept, in the same transaction as the next write or session start. A file is
@@ -361,10 +362,16 @@ impl Store {
         let mut out = Vec::new();
         let mut head: Option<[u8; 32]> = None;
         for file in files {
-            let v: Value = serde_json::from_slice(&fs::read(&file)?).with_context(|| format!("{} is not a queued event", file.display()))?;
+            // A file that is not a queued event is set aside under a hidden name, so it never blocks a write.
+            let parsed = fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .filter(|v| v["rec"]["kind"] == "event" && v["actor"].as_str().is_some_and(valid_word) && v["rec"]["id"].is_i64());
+            let Some(v) = parsed else {
+                let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let _ = fs::rename(&file, file.with_file_name(format!(".bad-{name}")));
+                continue;
+            };
             let (actor, at, rec) = (v["actor"].as_str().unwrap_or("?"), v["at"].as_i64().unwrap_or_else(now), &v["rec"]);
-            ensure!(rec["kind"] == "event" && valid_word(actor), "{} is not a queued event", file.display());
-            let id = rec["id"].as_i64().context("queued event without id")?;
+            let id = rec["id"].as_i64().unwrap_or(0);
             if tx.query_row("SELECT 1 FROM memories WHERE id=?1", [id], |_| Ok(())).optional()?.is_some() {
                 let last: (i64, Vec<u8>) = tx.query_row("SELECT (SELECT max(seq) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 out.push((last.0, head.unwrap_or_else(|| last.1.try_into().unwrap_or([0; 32])), file));

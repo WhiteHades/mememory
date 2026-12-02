@@ -22,7 +22,7 @@ cargo install --locked --git https://github.com/WhiteHades/mememory
 mememory doctor --fix
 ```
 
-`mememory doctor --fix` links the command, creates the store and signing key, adds the hooks and MCP server to Claude Code, Codex and OpenCode, and downloads the 87 MB meaning model once. After that everything runs offline. Run it again after an update; it also repairs paths that changed.
+`mememory doctor --fix` links the command, creates the store and signing key, adds the hooks and MCP server to Claude Code, Codex and OpenCode, and downloads the meaning model once (90 MB, kept as a 23 MB int8 file that mememory runs itself, with no runtime). After that everything runs offline. Run it again after an update; it also repairs paths that changed.
 
 ## Use
 
@@ -69,10 +69,11 @@ Each setting is an environment variable, or the same key in lower case in `~/.co
 | `MEM_DB` | `$XDG_STATE_HOME/mememory/memory.db` |
 | `MEM_KEY` | `$XDG_CONFIG_HOME/mememory/key` |
 | `MEM_MODELS` | `$XDG_DATA_HOME/mememory/models` |
+| `MEM_MODEL_FILES` | none; a folder that already holds the pinned model files, to install without network |
 | `MEM_INDEX_TOKENS` | 500, the budget of each `MEMORY.md` index |
 | `MEM_START_TOKENS` | 250, the budget of the session start context |
 | `MEM_BRIEF_TOKENS` | 400, the budget of `brief`; 0 means no limit |
-| `MEM_RECALL` | off; `true` adds matching memories to prompts |
+| `MEM_RECALL` | on; adds up to three memories clearly about a prompt to it; `false` turns it off |
 | `MEM_RECALL_GAP` | 0.06, how far the best match must stand out |
 | `MEM_PATH_TAGS` | none; `tag=text,...` tags work in any path containing that text |
 | `MEM_CLAUDE_ACCOUNTS` | none; a folder whose subfolders are extra Claude Code config folders |
@@ -86,4 +87,4 @@ Each setting is an environment variable, or the same key in lower case in `~/.co
 Run `mememory doctor` to check setup or `mememory doctor --fix` to repair it, and `mememory verify` to check the store.
 See [security](SECURITY.md) or [report an issue](https://github.com/WhiteHades/mememory/issues).
 
-mememory thanks [OptMem](https://github.com/VictorTaelin/OptMem) for the fixed reading budget, [Graphiti](https://github.com/getzep/graphiti) for facts with valid and invalid times, [A-MEM](https://github.com/agiresearch/A-mem) for linked notes, [Mem0](https://github.com/mem0ai/mem0) for memories that are only added, [agentmemory](https://github.com/rohitg00/agentmemory) for recall on each prompt, [SQLite](https://sqlite.org) and [rusqlite](https://github.com/rusqlite/rusqlite), [fastembed](https://github.com/Anush008/fastembed-rs) with [Snowflake Arctic Embed XS](https://huggingface.co/Snowflake/snowflake-arctic-embed-xs), [neo_frizbee](https://github.com/saghen/frizbee) as used by [fff](https://github.com/dmtrKovalenko/fff), and [zstd](https://github.com/gyscos/zstd-rs). Licensed under [MIT](LICENSE).
+mememory thanks [OptMem](https://github.com/VictorTaelin/OptMem) for the fixed reading budget, [Graphiti](https://github.com/getzep/graphiti) for facts with valid and invalid times, [A-MEM](https://github.com/agiresearch/A-mem) for linked notes, [Mem0](https://github.com/mem0ai/mem0) for memories that are only added, [agentmemory](https://github.com/rohitg00/agentmemory) for recall on each prompt, [SQLite](https://sqlite.org) and [rusqlite](https://github.com/rusqlite/rusqlite), [Snowflake Arctic Embed XS](https://huggingface.co/Snowflake/snowflake-arctic-embed-xs), [PyTorch](https://pytorch.org/blog/introduction-to-quantization-on-pytorch/) for dynamic int8 quantization, [unicode-normalization](https://github.com/unicode-rs/unicode-normalization), [neo_frizbee](https://github.com/saghen/frizbee) as used by [fff](https://github.com/dmtrKovalenko/fff), and [zstd](https://github.com/gyscos/zstd-rs). Licensed under [MIT](LICENSE).

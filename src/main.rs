@@ -422,7 +422,8 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     // Recall: up to three memories clearly about this prompt, each shown once per session, so the agent
     // needs no search call for them. A memory is claimed by creating its marker file, so two prompts at
     // once never both show it.
-    if mememory::flag("MEM_RECALL") {
+    // On unless turned off: recall costs about 10 ms per prompt with the built in encoder.
+    if mememory::setting("MEM_RECALL").is_none_or(|_| mememory::flag("MEM_RECALL")) {
         let seen = session_file(session).with_extension("seen");
         // An earlier build kept the marker as a file of shown ids, one per line; they move into the folder.
         if let Ok(old) = std::fs::read_to_string(&seen).map(|t| t.lines().map(str::to_string).collect::<Vec<_>>()).inspect(|_| { let _ = std::fs::remove_file(&seen); }) {

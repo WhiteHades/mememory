@@ -161,6 +161,16 @@ fn shared_folders() {
     run(&["sync"], None);
     assert!(std::fs::read_to_string(other.join("far-0.md")).is_ok_and(|t| t.contains("ghp_")), "a newer version never writes over a refused edit");
     assert!(other.join("plain-notes.md").exists(), "plain note kept");
+    // A sync mark past the log's end is not trusted: a newer version still reaches its file.
+    let m = research.join(".mem-export.json");
+    let mark = std::fs::read_to_string(&m).unwrap();
+    let at = mark.find("\"seq\":").unwrap() + 6;
+    let end = at + mark[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+    std::fs::write(&m, format!("{}{}{}", &mark[..at], i64::MAX, &mark[end..])).unwrap();
+    run(&["update", "global-rule", "--body", "a body after a future mark"], None);
+    run(&["sync"], None);
+    assert!(std::fs::read_to_string(research.join("global-rule.md")).unwrap().contains("a body after a future mark"), "future mark ignored");
+    assert!(!std::fs::read_to_string(&m).unwrap().contains(&i64::MAX.to_string()), "the mark is rewritten");
     // Session start already repaired the wiring; an app update that rewrites the files drops it again,
     // and doctor restores the hooks and MCP entries while leaving other tools' entries and options alone.
     assert!(std::fs::read_to_string(claude.join("settings.json")).unwrap().contains("SessionStart"), "session start heals itself the hooks");

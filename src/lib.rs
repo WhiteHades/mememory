@@ -975,14 +975,15 @@ impl Store {
         // The manifest keeps, per file this store wrote or read, its hash, size and change time, and `seq`, the newest
         // event already exported. A file with the same size and time is unchanged, so a sync reads only what changed
         // and writes only memories newer than `seq`.
+        // The mark is read before anything else, so a write that lands during this sync stays newer than it.
+        let upto = self.max_seq()?;
         // A manifest of the wrong shape counts as none, so every file is read again and nothing is taken as settled.
+        // So does one marked past this log's end: it came from another store or an older copy of this one.
         let old: Value = fs::read_to_string(dir.join(".mem-export.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .filter(|v| v["files"].is_object() && v["seq"].is_i64() && (v.get("keep").is_none() || v["keep"].as_array().is_some_and(|k| k.iter().all(Value::is_string))))
+            .filter(|v| v["files"].is_object() && v["seq"].as_i64().is_some_and(|s| (0..=upto).contains(&s)) && (v.get("keep").is_none() || v["keep"].as_array().is_some_and(|k| k.iter().all(Value::is_string))))
             .unwrap_or(Value::Null);
         let known = old.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
         let since = old.get("seq").and_then(Value::as_i64);
-        // The mark is read before anything else, so a write that lands during this sync stays newer than it.
-        let upto = self.max_seq()?;
         // Files to write again: those that went missing, and below, exports a crash left empty or stale.
         let mut rewrite: std::collections::HashSet<String> = known.keys().filter(|f| !dir.join(f.as_str()).exists()).cloned().collect();
         // A tag changes a memory in place, without a newer seq, so memories tagged since the mark count as changed.

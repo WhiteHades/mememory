@@ -1482,19 +1482,26 @@ impl Store {
     /// Usage for all time and for the last 7 days: how often each action ran, how many memories it touched, and
     /// how often a memory that recall or search showed was opened with show within a day; then each month. Reads
     /// the small totals file and the logs not yet folded, about two days of lines however long the store is used.
-    fn usage(&self) -> Result<Vec<String>> {
-        // Under the fold lock, so a fold never removes a log between reading the totals and reading the logs.
-        let lock = fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(no_wait()).open(self.usage_path(".usage.lock"))?;
-        ensure!(lock.metadata()?.is_file(), "usage lock is not a file");
-        ensure!(try_for(&lock, false, 200, std::time::Duration::from_millis(10)), "a fold is still running");
-        let mut t = Usage::read(&read_plain(&self.usage_path(".usage-total"))?);
-        let mut lines = std::mem::take(&mut t.raw);
-        for (name, path) in self.usage_segments()? {
-            if !t.folded.contains(&segment_key(&name, &path)?) { lines.extend(read_plain(&path)?.lines().filter_map(use_line)) }
+    /// Lifetime usage per day up to today, oldest first, at least the last 30 days, with days of no use as zero:
+    /// (day, times any action ran).
+    pub fn usage_days(&self) -> Result<Vec<(String, u64)>> {
+        let t = self.usage_totals()?;
+        let mut per: std::collections::BTreeMap<&str, u64> = Default::default();
+        for ((day, _), c) in &t.days { *per.entry(day.as_str()).or_default() += c[0] }
+        let Some((&first, _)) = per.first_key_value() else { return Ok(Vec::new()) };
+        let end = parse_time(&fmt_time(now())[..10])?;
+        let mut at = parse_time(first)?.min(end - 29 * 86_400);
+        let mut out = Vec::new();
+        while at <= end {
+            let day = fmt_time(at)[..10].to_string();
+            out.push((day.clone(), per.get(day.as_str()).copied().unwrap_or(0)));
+            at += 86_400;
         }
-        lines.extend(read_plain(&self.usage_path(".usage"))?.lines().filter_map(use_line));
-        let shows = Shows::new(lines.iter());
-        for l in &lines { t.count(l, &shows) }
+        Ok(out)
+    }
+
+    fn usage(&self) -> Result<Vec<String>> {
+        let t = self.usage_totals()?;
         if t.days.is_empty() { return Ok(Vec::new()) }
         let week = fmt_time(now() - 6 * 86_400)[..10].to_string();
         let sum = |since: &str| {
@@ -1513,6 +1520,23 @@ impl Store {
         for ((day, what), c) in &t.days { *months.entry(&day[..7]).or_default().entry(what.as_str()).or_default() += c[0] }
         if months.len() > 1 { out.extend(months.iter().map(|(m, c)| format!("  {m}: {}", c.iter().map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")))) }
         Ok(out)
+    }
+
+    /// Every use ever counted: the folded totals plus the logs not folded yet.
+    fn usage_totals(&self) -> Result<Usage> {
+        // Under the fold lock, so a fold never removes a log between reading the totals and reading the logs.
+        let lock = fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(no_wait()).open(self.usage_path(".usage.lock"))?;
+        ensure!(lock.metadata()?.is_file(), "usage lock is not a file");
+        ensure!(try_for(&lock, false, 200, std::time::Duration::from_millis(10)), "a fold is still running");
+        let mut t = Usage::read(&read_plain(&self.usage_path(".usage-total"))?);
+        let mut lines = std::mem::take(&mut t.raw);
+        for (name, path) in self.usage_segments()? {
+            if !t.folded.contains(&segment_key(&name, &path)?) { lines.extend(read_plain(&path)?.lines().filter_map(use_line)) }
+        }
+        lines.extend(read_plain(&self.usage_path(".usage"))?.lines().filter_map(use_line));
+        let shows = Shows::new(lines.iter());
+        for l in &lines { t.count(l, &shows) }
+        Ok(t)
     }
 }
 

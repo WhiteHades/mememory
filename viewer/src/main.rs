@@ -39,7 +39,7 @@ struct State {
     selected: Option<String>,
     /// The id the detail belongs to, and the memory or why it could not be read.
     detail: Option<(String, Result<Value, String>)>,
-    stats: Result<Vec<String>, String>,
+    stats: Result<Stats, String>,
     /// The store the list came from; detail and stats read this same file.
     path: Option<PathBuf>,
     pane: Pane,
@@ -48,7 +48,7 @@ struct State {
     version: u64,
     load: Latest<Result<Loaded, String>>,
     show: Latest<(String, Result<Value, String>)>,
-    stats_load: Latest<Result<Vec<String>, String>>,
+    stats_load: Latest<Result<Stats, String>>,
 }
 
 impl Default for State {
@@ -101,8 +101,37 @@ fn load(path: PathBuf) -> Result<Loaded, String> {
     Ok(Loaded { items, path })
 }
 
-fn stats(path: PathBuf) -> Result<Vec<String>, String> {
-    mememory::Store::open_read(path).and_then(|s| s.stats()).map_err(|e| format!("{e:#}"))
+/// The store's counts as text, and how many times agents used it on each day since the first use.
+struct Stats { lines: Vec<String>, days: Vec<(String, u64)> }
+
+fn stats(path: PathBuf) -> Result<Stats, String> {
+    mememory::Store::open_read(path).and_then(|s| Ok(Stats { lines: s.stats()?, days: s.usage_days()? })).map_err(|e| format!("{e:#}"))
+}
+
+const CHART_H: f32 = 96.0;
+
+/// Use per day as bars, every day since the first; past 120 days each bar is a week.
+fn usage_chart(days: &[(String, u64)], t: Theme, dark: bool) -> El {
+    let step = if days.len() > 120 { 7 } else { 1 };
+    let bars: Vec<(&str, u64)> = days.chunks(step).map(|c| (c[0].0.as_str(), c.iter().map(|d| d.1).sum())).collect();
+    let most = bars.iter().map(|b| b.1).max().unwrap_or(0).max(1);
+    let unit = if step == 1 { "day" } else { "week" };
+    let mut chart = row().key("usage-chart").role("img")
+        .label(format!("Uses per {unit}, {} to {}, most {most}", days[0].0, days[days.len() - 1].0))
+        .w_full().h(CHART_H).gap(2.0).items_end();
+    for (start, n) in &bars {
+        let h = if *n == 0 { 1.0 } else { (CHART_H * *n as f32 / most as f32).max(3.0) };
+        chart = chart.child(el().key(format!("bar-{start}")).grow(1.0).h(h).radius(radius::SM)
+            .fill(if *n == 0 { t.card_border } else { tok::accent(0, dark) }));
+    }
+    col().w_full().gap(4.0).pb(12.0)
+        .child(row().w_full().center_y()
+            .child(text(format!("Uses per {unit}")).font(type_::LABEL).color(t.text).grow(1.0))
+            .child(text(format!("most {most}")).font(type_::LABEL).color(t.text_secondary)))
+        .child(chart)
+        .child(row().w_full()
+            .child(text(days[0].0.clone()).font(type_::LABEL).color(t.text_secondary).grow(1.0))
+            .child(text(days[days.len() - 1].0.clone()).font(type_::LABEL).color(t.text_secondary)))
 }
 
 /// The memory with exactly this 12 digit id, never one whose name happens to look like it.
@@ -124,7 +153,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(tab("Stats", 2, matches!(s.pane, Pane::Stats), t, dark, |s| s.pane = Pane::Stats)));
     let right = match s.pane {
         Pane::Memory => detail(s, t, dark),
-        Pane::Stats => stats_pane(s, t),
+        Pane::Stats => stats_pane(s, t, dark),
     };
     col().w_full().h_full().fill(t.bg)
         .child(header)
@@ -254,13 +283,16 @@ fn link_row(lead: String, title: String, id: String, t: Theme, dark: bool) -> El
         .on_press(move |s: &mut State| s.open(id.clone()))
 }
 
-fn stats_pane(s: &State, t: Theme) -> El {
+fn stats_pane(s: &State, t: Theme, dark: bool) -> El {
     let path = s.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let mut c = col().key("stats").grow(1.0).h_full().min_w(0.0).padding(20.0).gap(6.0).fill(t.card)
         .child(text("Store").font(type_::TITLE).color(t.text))
         .child(text(path).font(type_::LABEL).color(t.text_secondary).w_full().wrap());
     match &s.stats {
-        Ok(lines) => for l in lines { c = c.child(text(l.clone()).font(type_::BODY.mono()).color(t.text).w_full()) },
+        Ok(st) => {
+            if !st.days.is_empty() { c = c.child(usage_chart(&st.days, t, dark)) }
+            for l in &st.lines { c = c.child(text(l.clone()).font(type_::BODY.mono()).color(t.text).w_full()) }
+        }
         Err(e) => c = c.child(text(e.clone()).font(type_::BODY).color(t.text_secondary).w_full().wrap()),
     }
     c.scroll(ScrollSpec { stick_bottom: false })
@@ -278,7 +310,8 @@ fn sample(s: &mut State) {
         ],
         path: "~/.local/state/mememory/memory.db".into(),
     });
-    s.stats = Ok(vec!["feedback 2 current 3 total".into(), "reference 1 current 1 total".into(), "events 380, links 22, 1480 KB".into()]);
+    let days = (0..30u64).map(|i| (format!("2026-11-{:02}", i + 1), (i * 7 + 3) % 11 * (i % 5 + 1))).collect();
+    s.stats = Ok(Stats { lines: vec!["feedback 2 current 3 total".into(), "reference 1 current 1 total".into(), "events 380, links 22, 1480 KB".into()], days });
     s.selected = Some("0000000000a2".into());
     s.detail = Some(("0000000000a2".into(), Ok(serde_json::json!({
         "id": "0000000000a2", "name": "deploy-notes", "kind": "reference", "title": "Deploy checklist: run migrations, then restart the api",
@@ -383,7 +416,7 @@ mod tests {
         let mut names: Vec<&str> = l.items.iter().map(|i| i.name.as_str()).collect();
         names.sort();
         assert_eq!(names, ["short-replies", "weekly-audit"]);
-        assert!(!stats(path.clone()).unwrap().is_empty());
+        assert!(!stats(path.clone()).unwrap().lines.is_empty());
         let id = &l.items.iter().find(|i| i.name == "short-replies").unwrap().id;
         let d = show(path.clone(), id).unwrap();
         assert_eq!(d["body"], "Lead with the result");

@@ -1170,12 +1170,23 @@ fn yaml_str(s: &str) -> String {
     if s.contains(['"', ':', '#']) || s.starts_with(['-', '[', '{', '*', '&', '!', '|', '>', '\'']) { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")) } else { s.to_string() }
 }
 
-/// The value `yaml_str` wrote: a quoted value loses exactly its outer quotes, and each escaped character its backslash.
+/// The value `yaml_str` wrote, or an agent wrote in YAML's double quoted form: exactly the outer quotes go, and
+/// each escape (`\"`, `\\`, `\n`, `\t`, `\xXX`, `\uXXXX`, `\UXXXXXXXX` and the rest) becomes its character.
 fn yaml_unstr(v: &str) -> String {
     let v = v.trim();
     let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else { return v.to_string() };
     let (mut out, mut chars) = (String::with_capacity(inner.len()), inner.chars());
-    while let Some(c) = chars.next() { out.extend(if c == '\\' { chars.next() } else { Some(c) }) }
+    while let Some(c) = chars.next() {
+        if c != '\\' { out.push(c); continue }
+        let Some(e) = chars.next() else { break };
+        let hex = |n: usize, chars: &mut std::str::Chars| { let h: String = chars.by_ref().take(n).collect(); u32::from_str_radix(&h, 16).ok().and_then(char::from_u32) };
+        out.extend(match e {
+            'n' => Some('\n'), 't' => Some('\t'), 'r' => Some('\r'), '0' => Some('\0'), 'a' => Some('\x07'), 'b' => Some('\x08'),
+            'e' => Some('\x1b'), 'f' => Some('\x0c'), 'v' => Some('\x0b'), '_' => Some('\u{a0}'), 'N' => Some('\u{85}'),
+            'L' => Some('\u{2028}'), 'P' => Some('\u{2029}'), 'x' => hex(2, &mut chars), 'u' => hex(4, &mut chars), 'U' => hex(8, &mut chars),
+            other => Some(other),
+        });
+    }
     out
 }
 

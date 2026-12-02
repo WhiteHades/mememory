@@ -127,6 +127,9 @@ fn shared_folders() {
     run(&["sync"], None);
     let shown = run(&["show", "quoted"], None);
     assert!(shown.contains("edited body") && shown.contains(r#"a\b, never "x""#) && !shown.contains(r#""x\"#), "quoted title kept: {shown}");
+    std::fs::write(research.join("accent.md"), "---\nname: accent\ndescription: \"say \\u00E9\\tok\"\nmetadata:\n  type: feedback\n---\n\nbody\n").unwrap();
+    run(&["sync"], None);
+    assert!(run(&["show", "accent"], None).contains("say é\tok"), "yaml escapes decoded");
     // Session start gives this project's tasks; a later prompt gives only what changed, escaped as data.
     let start = run(&["hook"], Some(r#"{"hook_event_name":"SessionStart","session_id":"e2e","cwd":"/tmp/work/research"}"#));
     assert!(start.contains("lab-task") && start.contains("additionalContext"), "session context: {start}");

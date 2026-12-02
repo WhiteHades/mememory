@@ -1257,7 +1257,8 @@ impl Store {
         let mut still = Vec::new();
         for (name, path) in self.usage_segments()? {
             let key = segment_key(&name, &path)?;
-            if !t.folded.contains(&key) { segs.push((name, path)) } else if fs::remove_file(&path).is_err() { still.push(key) }
+            // A log folds under the key readers look for, so a fold stopped before the removal never counts it twice.
+            if !t.folded.contains(&key) { segs.push((key, path)) } else if fs::remove_file(&path).is_err() { still.push(key) }
         }
         let log = self.usage_path(".usage");
         if fs::symlink_metadata(&log).is_ok_and(|m| m.is_file() && m.len() > 0) {

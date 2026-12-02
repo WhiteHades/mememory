@@ -65,6 +65,15 @@ fn end_to_end() {
     let (head, rest) = t.split_once("\nfolded").unwrap();
     std::fs::write(&total, format!("{head}\nfolded {hash}{rest}")).unwrap();
     assert!(ok(&dir, &["stats"]).contains("search 3002 (3004 memories)"), "a log the totals hold is not counted again");
+    // This build folds such a log under the same hash, so a fold stopped before the removal never counts it twice.
+    let old_log = format!("{t0} search {id}\n");
+    std::fs::write(dir.join("m.db.usage.old"), &old_log).unwrap();
+    std::fs::write(&log, "x\n".repeat(40_000)).unwrap();
+    ok(&dir, &["show", "deploy-notes"]);
+    assert!(!dir.join("m.db.usage.old").exists(), "the earlier sealed log folded");
+    let folded = ok(&dir, &["stats"]);
+    std::fs::write(dir.join("m.db.usage.old"), &old_log).unwrap();
+    assert_eq!(ok(&dir, &["stats"]), folded, "a folded log left behind is not counted again");
     // A pipe at the log's path costs a count, not a hung command.
     let _ = std::fs::remove_file(&log);
     assert!(Command::new("mkfifo").arg(&log).status().unwrap().success());

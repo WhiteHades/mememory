@@ -114,6 +114,12 @@ fn end_to_end() {
     assert!(!good && text.contains("SELECT rowid FROM fts "), "missing search row for an old version: {text}");
 
     std::fs::copy(dir.join("newer.db"), dir.join("m.db")).unwrap();
+    rusqlite::Connection::open(dir.join("m.db")).unwrap()
+        .execute("UPDATE fts_idx SET pgno=2147483647 WHERE (segid,term)=(SELECT segid,term FROM fts_idx ORDER BY segid,term LIMIT 1)", []).unwrap();
+    let (good, text) = mem(&dir, &["verify"]);
+    assert!(!good && (text.contains("fts") || text.contains("malformed")), "damaged search index: {text}");
+
+    std::fs::copy(dir.join("newer.db"), dir.join("m.db")).unwrap();
     sqlite(&dir.join("m.db"), "DROP TRIGGER events_no_update; UPDATE events SET at = at + 1 WHERE seq = 1;");
     let (good, text) = mem(&dir, &["verify"]);
     assert!(!good && text.contains("event 1"), "tampering detected: {text}");

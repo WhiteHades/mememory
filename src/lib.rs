@@ -1004,8 +1004,12 @@ impl Store {
         }
         let ok: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         ensure!(ok == "ok", "sqlite integrity_check: {ok}");
+        let mut unchecked = Vec::new();
+        for t in ["fts", "fts_events"] {
+            if !pragma_checks_fts(&tx, t)? { unchecked.push(t) }
+        }
         drop(tx);
-        for t in ["fts", "fts_events"] { self.conn.execute(&format!("INSERT INTO {t}({t}) VALUES('integrity-check')"), [])?; }
+        for t in unchecked { self.conn.execute(&format!("INSERT INTO {t}({t}) VALUES('integrity-check')"), [])?; }
         Ok(format!("ok: {seen} events, chain, signatures and anchor valid, replay matches"))
     }
 
@@ -1463,6 +1467,21 @@ impl Usage {
             c[3] += ids.iter().filter(|id| shows.opened(id, *at)).count() as u64;
         }
     }
+}
+
+// SQLite emits VCheck only for virtual tables with an integrity callback.
+// For FTS5 that callback runs the same check as the explicit command.
+fn pragma_checks_fts(conn: &Connection, table: &str) -> Result<bool> {
+    let fts5: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name=?1 AND sql GLOB 'CREATE VIRTUAL TABLE ' || ?1 || ' USING fts5(*)')",
+        [table], |r| r.get(0))?;
+    if !fts5 { return Ok(false) }
+    let Ok(mut plan) = conn.prepare(&format!("EXPLAIN PRAGMA main.integrity_check('{table}')")) else { return Ok(false) };
+    let mut rows = plan.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get_ref(1)?.as_str()? == "VCheck" { return Ok(true) }
+    }
+    Ok(false)
 }
 
 fn rows_match(stored: &Connection, replay: &Connection, sql: &str) -> Result<bool> {

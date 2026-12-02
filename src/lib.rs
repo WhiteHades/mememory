@@ -87,6 +87,10 @@ pub struct Fact {
     pub seq: i64,
 }
 
+/// How many new memories a search or recall embeds itself; more wait for doctor, which session start runs in
+/// the background. The prompt hook embeds none, so a large unembedded store never blocks a prompt.
+const QUICK_EMBED: usize = 8;
+
 pub struct Store {
     conn: Connection,
     pub path: PathBuf,
@@ -95,6 +99,8 @@ pub struct Store {
     embedder: Option<Option<semantic::Embedder>>,
     /// When set, search and brief show only global memories and those tagged `in-<scope>` for one of these.
     pub scopes: Option<Vec<String>>,
+    /// Set by a long running process (the MCP server): the model widens its weights once on load.
+    pub warm: bool,
 }
 
 /// A memory is global unless it has `in-` tags; then it belongs to those scopes only.
@@ -252,7 +258,7 @@ impl Store {
         // Meaning-search vectors: a cache outside the signed log, rebuilt from current memories.
         conn.execute_batch("CREATE TABLE IF NOT EXISTS vectors(id INTEGER PRIMARY KEY, v BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS vector_state(k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;")?;
-        Ok(Store { conn, path, key_path: key_path(), embedder: None, scopes: None })
+        Ok(Store { conn, path, key_path: key_path(), embedder: None, scopes: None, warm: false })
     }
 
     /// The signing key. Created atomically on first use of an empty log; never regenerated for an existing one.
@@ -387,7 +393,7 @@ impl Store {
             return Ok(self.keyword_search(query, kind, tag, as_of, all, wide)?.into_iter().filter(visible).take(limit).collect());
         }
         let keyword: Vec<Hit> = self.keyword_search(query, kind, tag, None, false, wide.max(20))?.into_iter().filter(visible).take(limit.max(20)).collect();
-        let Ok(q) = self.sync_vectors(false).and_then(|_| self.embedder().context("model unloaded")?.query(query)) else {
+        let Ok(q) = self.sync_vectors(false, QUICK_EMBED).and_then(|_| self.embedder().context("model unloaded")?.query(query)) else {
             return Ok(keyword.into_iter().take(limit).collect());
         };
         let eligible = self.nearest(&q, kind, tag, 20, f32::MIN)?;
@@ -400,7 +406,11 @@ impl Store {
     }
 
     fn embedder(&mut self) -> Option<&mut semantic::Embedder> {
-        if self.embedder.is_none() { self.embedder = Some(semantic::Embedder::load(false).ok().flatten()) }
+        if self.embedder.is_none() {
+            let mut e = semantic::Embedder::load(false).ok().flatten();
+            if self.warm && let Some(e) = e.as_mut() { e.widen() }
+            self.embedder = Some(e);
+        }
         self.embedder.as_mut().and_then(Option::as_mut)
     }
 
@@ -463,19 +473,26 @@ impl Store {
     /// Whether meaning search can run now (the model is installed and loads).
     pub fn meaning_ready(&mut self) -> bool { self.embedder().is_some() }
 
+    /// Whether current memories wait for a vector beyond what a quick sync embeds.
+    pub fn vectors_pending(&self) -> Result<bool> {
+        let done: i64 = self.conn.query_row("SELECT v FROM vector_state WHERE k = 'seq'", [], |r| r.get(0)).optional()?.unwrap_or(0);
+        Ok(self.conn.query_row("SELECT 1 FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors) LIMIT 1", [done], |_| Ok(())).optional()?.is_some())
+    }
+
     /// Embed current memories that have no vector yet. Only memories written since the last sync are looked at,
     /// so a sync with nothing new costs one lookup at any size; `full` looks at every memory and also drops
     /// vectors of memories that ended, which search already ignores. Returns how many were embedded.
     /// Safe to call any time; it only touches the cache.
-    pub fn sync_vectors(&mut self, full: bool) -> Result<usize> {
+    pub fn sync_vectors(&mut self, full: bool, limit: usize) -> Result<usize> {
+        if limit == 0 { return Ok(0) }
         let head = self.max_seq()?;
         let done: i64 = if full { 0 } else { self.conn.query_row("SELECT v FROM vector_state WHERE k = 'seq'", [], |r| r.get(0)).optional()?.unwrap_or(0) };
         if done >= head { return Ok(0) }
         if full { self.conn.execute("DELETE FROM vectors WHERE id NOT IN (SELECT id FROM memories WHERE valid_to IS NULL AND kind != 'event')", [])?; }
         // `+kind` keeps SQLite on the seq index, so only the new part of the log is read.
         let rows: Vec<(i64, String, i64)> = self.conn.prepare_cached(
-            "SELECT id, title, seq FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors)")?
-            .query_map([done], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            "SELECT id, title, seq FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors) ORDER BY seq LIMIT ?2")?
+            .query_map(params![done, i64::try_from(limit).unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         // Batches of 256 keep a cold cache from holding every text and vector at once.
         for batch in rows.chunks(256) {
             let texts = batch.iter().map(|(id, title, seq)| Ok(format!("{title}\n{}", memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or(""))))
@@ -485,8 +502,10 @@ impl Store {
             for ((id, _, _), v) in batch.iter().zip(vecs) { tx.execute("INSERT OR REPLACE INTO vectors(id, v) VALUES (?1, ?2)", params![id, semantic::to_blob(&v)])?; }
             tx.commit()?;
         }
-        // The checkpoint only moves forward, so a slow sync that ends late cannot undo a newer one.
-        self.conn.execute("INSERT INTO vector_state(k, v) VALUES ('seq', ?1) ON CONFLICT(k) DO UPDATE SET v = max(v, excluded.v)", [head])?;
+        // The checkpoint only moves forward, so a slow sync that ends late cannot undo a newer one. A sync cut
+        // short by `limit` stops it at the last memory embedded, so the next one continues from there.
+        let reached = if rows.len() == limit { rows.last().map_or(head, |r| r.2) } else { head };
+        self.conn.execute("INSERT INTO vector_state(k, v) VALUES ('seq', ?1) ON CONFLICT(k) DO UPDATE SET v = max(v, excluded.v)", [reached])?;
         Ok(rows.len())
     }
 
@@ -570,7 +589,13 @@ impl Store {
     /// Empty when the meaning model is not installed: recall never guesses from keywords.
     pub fn recall(&mut self, query: &str, limit: usize, min: f32) -> Result<Vec<(Hit, f32)>> {
         if query.trim().is_empty() || flag("MEM_NO_VECTORS") || self.embedder().is_none() { return Ok(Vec::new()) }
-        self.sync_vectors(false)?;
+        self.sync_vectors(false, QUICK_EMBED)?;
+        self.recall_made(query, limit, min)
+    }
+
+    /// Recall over the vectors already made, embedding nothing: what a prompt hook can afford.
+    fn recall_made(&mut self, query: &str, limit: usize, min: f32) -> Result<Vec<(Hit, f32)>> {
+        if query.trim().is_empty() || flag("MEM_NO_VECTORS") || self.embedder().is_none() { return Ok(Vec::new()) }
         let q = self.embedder().context("model unloaded")?.query(query)?;
         self.nearest(&q, None, None, limit, min)
     }
@@ -1101,7 +1126,7 @@ impl Store {
     /// Recall only when one memory clearly stands out: the best score must beat the mean of the next nine by
     /// `gap`, so fewer than ten memories never recall. Small talk scores flat, a real question peaks. Returns the best match and any within 0.03 of it.
     pub fn recall_peak(&mut self, query: &str, limit: usize, gap: f32) -> Result<Vec<(Hit, f32)>> {
-        let hits = self.recall(query, 10, f32::MIN)?;
+        let hits = self.recall_made(query, 10, f32::MIN)?;
         let Some(top) = hits.first().map(|h| h.1) else { return Ok(hits) };
         let rest = &hits[1..];
         if rest.len() < 9 || top - rest.iter().map(|h| h.1).sum::<f32>() / (rest.len() as f32) < gap { return Ok(Vec::new()) }

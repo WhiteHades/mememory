@@ -1601,7 +1601,8 @@ impl Usage {
     /// action ran). Empty before the first use.
     fn per_day(&self) -> Result<DayCounts> {
         let mut per: std::collections::BTreeMap<&str, u64> = Default::default();
-        for ((day, _), c) in &self.days { *per.entry(day.as_str()).or_default() += c[0] }
+        // A damaged totals line with an impossible date is left out, never the rest.
+        for ((day, _), c) in self.days.iter().filter(|((day, _), _)| parse_time(day).is_ok()) { *per.entry(day.as_str()).or_default() += c[0] }
         let Some((&first, _)) = per.first_key_value() else { return Ok(Vec::new()) };
         let end = parse_time(&fmt_time(now())[..10])?;
         let mut at = parse_time(first)?.min(end - 29 * 86_400);

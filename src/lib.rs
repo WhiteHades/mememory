@@ -532,6 +532,13 @@ impl Store {
         Ok(hits)
     }
 
+    /// Ids of memories tagged after event `seq`.
+    fn tagged_since(&self, seq: i64) -> Result<std::collections::HashSet<i64>> {
+        let bodies: Vec<Vec<u8>> = self.conn.prepare_cached("SELECT body FROM events WHERE seq > ?1 AND op = 'tag'")?
+            .query_map([seq], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        bodies.iter().map(|b| Ok(serde_json::from_slice::<Value>(&unpack(b)?)?["id"].as_i64().unwrap_or(0))).collect()
+    }
+
     /// Names (or titles) of memories retired after event `seq`.
     pub fn retired_since(&self, seq: i64) -> Result<Vec<String>> {
         let bodies: Vec<Vec<u8>> = self.conn.prepare_cached("SELECT body FROM events WHERE seq > ?1 AND op = 'retire' ORDER BY seq")?
@@ -767,7 +774,12 @@ impl Store {
         let old: Value = fs::read_to_string(dir.join(".mem-export.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
         let known = old.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
         let since = old.get("seq").and_then(Value::as_i64);
-        let missing: std::collections::HashSet<String> = known.keys().filter(|f| !dir.join(f.as_str()).exists()).cloned().collect();
+        // The mark is read before anything else, so a write that lands during this sync stays newer than it.
+        let upto = self.max_seq()?;
+        // Files to write again: those that went missing, and below, exports a crash left empty or stale.
+        let mut rewrite: std::collections::HashSet<String> = known.keys().filter(|f| !dir.join(f.as_str()).exists()).cloned().collect();
+        // A tag changes a memory in place, without a newer seq, so memories tagged since the mark count as changed.
+        let tagged = since.map(|w| self.tagged_since(w)).transpose()?.unwrap_or_default();
         let mut entries: Vec<PathBuf> = fs::read_dir(dir)?.flatten().map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md") && p.is_file()).collect();
         entries.sort();
@@ -779,7 +791,7 @@ impl Store {
             if seen.is_some_and(|k| k[1] == st) { continue }
             let text = fs::read_to_string(&path)?;
             if seen.is_some_and(|k| k[0] == hex(&Sha256::digest(text.as_bytes()))) { continue }
-            let Some((front, body)) = split_frontmatter(&text) else { continue };
+            let Some((front, body)) = split_frontmatter(&text) else { if seen.is_some() { rewrite.insert(file); } continue };
             let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(|v| v.trim().trim_matches('"').replace("\\\"", "\"")));
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
             let name = get("name").filter(|n| valid_word(n)).unwrap_or(stem);
@@ -793,7 +805,9 @@ impl Store {
                     let visible = scopes.is_none_or(|s| own.is_empty() || own.iter().any(|o| s.contains(o)));
                     if visible {
                         if old_title == title && memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim() == body { continue }
-                        self.update(actor, &name, Fields { title: Some(title), body: Some(body), ..Default::default() })?;
+                        // An edit the store refuses (such as an older export a crash brought back) is replaced by the
+                        // store's version instead of stopping the sync.
+                        if self.update(actor, &name, Fields { title: Some(title), body: Some(body), ..Default::default() }).is_err() { rewrite.insert(file); continue }
                     } else {
                         // Same name as another project's memory: keep both under a scoped name.
                         let Some(tag) = scope_tag else { continue };
@@ -812,7 +826,7 @@ impl Store {
             }
             stored += 1;
         }
-        let n = self.export_since(dir, scopes, since, &missing)?;
+        let n = self.export_since(dir, scopes, since, &rewrite, &tagged)?;
         let mut files = serde_json::Map::new();
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
@@ -823,20 +837,20 @@ impl Store {
         }
         // Rewritten only when a file changed: an older `seq` is always safe, it only means a few more checks next time.
         if since.is_none() || files != known {
-            write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": self.max_seq()?, "files": files}).to_string())?;
+            write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": upto, "files": files}).to_string())?;
         }
         Ok((stored, n))
     }
 
     /// Export every current memory of the exported kinds, whatever its scope.
-    pub fn export(&self, dir: &Path) -> Result<usize> { self.export_since(dir, None, None, &Default::default()) }
+    pub fn export(&self, dir: &Path) -> Result<usize> { self.export_since(dir, None, None, &Default::default(), &Default::default()) }
 
     /// Export the memories one project should see: global ones (no `in-` tag) plus those tagged
     /// `in-<scope>` for one of its scopes. Files this store generated earlier and no longer
     /// exports are removed; files it does not know are left for `import_md`.
-    /// With `since`, only memories newer than that event and the files in `missing` are written again; the
-    /// index and the removal of files no longer exported always cover everything.
-    pub fn export_since(&self, dir: &Path, scopes: Option<&[String]>, since: Option<i64>, missing: &std::collections::HashSet<String>) -> Result<usize> {
+    /// With `since`, only memories newer than that event, the ids in `tagged` and the files in `rewrite` are written
+    /// again; the index and the removal of files no longer exported always cover everything.
+    pub fn export_since(&self, dir: &Path, scopes: Option<&[String]>, since: Option<i64>, rewrite: &std::collections::HashSet<String>, tagged: &std::collections::HashSet<i64>) -> Result<usize> {
         fs::create_dir_all(dir)?;
         // `+seq` lets SQLite read the small index of named current memories and sort them, instead of walking every
         // event in seq order: the cost follows the number of named memories, not the size of the log.
@@ -852,7 +866,7 @@ impl Store {
             }
             let file = format!("{name}.md");
             ensure!(valid_word(&name) && !name.eq_ignore_ascii_case("memory"), "memory name {name:?} is not a safe file name");
-            if since.is_none_or(|w| seq > w) || missing.contains(&file) {
+            if since.is_none_or(|w| seq > w) || rewrite.contains(&file) || tagged.contains(&id) {
                 let body = memory_record(&self.conn, id, seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
                 write_if_changed(&dir.join(format!("{name}.md")), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(&title)))?;
             }
@@ -1235,7 +1249,9 @@ impl Store {
     }
 }
 
-/// A file's size and change time, enough to tell it was not touched since the last sync.
+/// A file's size, change time and inode change time: an edit that keeps the size and restores the change time
+/// still moves the inode change time, which no program can set.
 fn stamp(m: &fs::Metadata) -> Value {
-    json!([m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)])
+    use std::os::unix::fs::MetadataExt;
+    json!([m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64), m.ctime(), m.ctime_nsec()])
 }

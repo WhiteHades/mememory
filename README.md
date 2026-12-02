@@ -93,6 +93,7 @@ Each setting is an environment variable, or the same key in lower case in `~/.co
 ## Help
 
 Run `mememory doctor` to check setup or `mememory doctor --fix` to repair it, and `mememory verify` to check the store.
+To back up a store that agents are using, run `sqlite3 memory.db ".backup copy.db"`, or copy the database together with its `-wal` file. While another process has the store open, the database file alone can miss the newest writes. Back up the signing key (`MEM_KEY`) too: without it, a copy cannot be checked.
 See [security](SECURITY.md) or [report an issue](https://github.com/WhiteHades/mememory/issues).
 
 mememory thanks [OptMem](https://github.com/VictorTaelin/OptMem) for the fixed reading budget, [Graphiti](https://github.com/getzep/graphiti) for facts with valid and invalid times, [A-MEM](https://github.com/agiresearch/A-mem) for linked notes, [Mem0](https://github.com/mem0ai/mem0) for memories that are only added, [agentmemory](https://github.com/rohitg00/agentmemory) for recall on each prompt, [SQLite](https://sqlite.org) and [rusqlite](https://github.com/rusqlite/rusqlite), [Snowflake Arctic Embed XS](https://huggingface.co/Snowflake/snowflake-arctic-embed-xs), [PyTorch](https://pytorch.org/blog/introduction-to-quantization-on-pytorch/) for dynamic int8 quantization, [unicode-normalization](https://github.com/unicode-rs/unicode-normalization), [neo_frizbee](https://github.com/saghen/frizbee) as used by [fff](https://github.com/dmtrKovalenko/fff), and [zstd](https://github.com/gyscos/zstd-rs). Licensed under [MIT](LICENSE).

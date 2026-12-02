@@ -336,7 +336,7 @@ impl Store {
         if let Some((op, body)) = plan {
             let at = now();
             let (s, head) = append(&tx, &key, actor, op, &body, at)?;
-            apply(&tx, s, at, op, &body)?;
+            apply(&tx, s, at, op, &body, true)?;
             last = Some((s, head));
             seq = Some(s);
         }
@@ -397,7 +397,7 @@ impl Store {
                 continue;
             }
             let (seq, h) = append(tx, key, actor, "add", rec, at)?;
-            apply(tx, seq, at, "add", rec)?;
+            apply(tx, seq, at, "add", rec, true)?;
             head = Some(h);
             out.push((seq, h, file));
         }
@@ -850,8 +850,10 @@ impl Store {
         let key = self.key()?;
         let anchor = read_anchor(&self.anchor_path())?.map(|(s, h)| format!("{s} {h}\n"));
         let tx = self.conn.transaction()?;
+        // The replay rebuilds memories and links in full, and only the row ids of the search tables, which is all
+        // that is compared; event bodies stay in the real file, so memory stays small at any log size.
         let replay = Connection::open_in_memory()?;
-        replay.execute_batch(SCHEMA)?;
+        replay.execute_batch(&SCHEMA.lines().map(|l| if l.starts_with("CREATE VIRTUAL TABLE fts ") { "CREATE TABLE fts(rowid INTEGER PRIMARY KEY);" } else if l.starts_with("CREATE VIRTUAL TABLE fts_events ") { "CREATE TABLE fts_events(rowid INTEGER PRIMARY KEY);" } else { l }).collect::<Vec<_>>().join("\n"))?;
         // An anchor at the empty chain is the one published before the first write; any later log extends it.
         let (mut head, mut seen, mut anchored) = ([0u8; 32], 0i64, anchor.as_deref() == Some(&format!("0 {GENESIS}\n")));
         {
@@ -865,8 +867,7 @@ impl Store {
                 ensure!(sig[..] == mac[..], "event {seq}: content, order or signature changed after it was written");
                 (head, seen) = (next, seq);
                 if let Some(a) = &anchor { anchored |= *a == format!("{seq} {}\n", hex(&head)) }
-                replay.execute("INSERT INTO events(seq, at, actor, op, body, mac) VALUES (?1,?2,?3,?4,?5,?6)", params![seq, at, actor, op, stored, mac])?;
-                apply(&replay, seq, at, &op, &serde_json::from_slice(&raw)?)?;
+                apply(&replay, seq, at, &op, &serde_json::from_slice(&raw)?, false)?;
             }
         }
         ensure!(anchored || (anchor.is_none() && (seen == 0 || !anchor_required)), "the anchor is missing for a log with events, or the log is older than the last write recorded outside it (rolled back or truncated)");
@@ -1063,7 +1064,16 @@ fn digest(conn: &Connection, sql: &str) -> Result<[u8; 32]> {
     let n = stmt.column_count();
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        for i in 0..n { h.update(format!("{:?}\u{1f}", r.get_ref(i)?).as_bytes()) }
+        // Each value as a type tag, a length where it varies, then its raw bytes: no text formatting per value.
+        for i in 0..n {
+            match r.get_ref(i)? {
+                rusqlite::types::ValueRef::Null => h.update([0]),
+                rusqlite::types::ValueRef::Integer(v) => { h.update([1]); h.update(v.to_le_bytes()) }
+                rusqlite::types::ValueRef::Real(v) => { h.update([2]); h.update(v.to_le_bytes()) }
+                rusqlite::types::ValueRef::Text(t) => { h.update([3]); h.update((t.len() as u64).to_le_bytes()); h.update(t) }
+                rusqlite::types::ValueRef::Blob(b) => { h.update([4]); h.update((b.len() as u64).to_le_bytes()); h.update(b) }
+            }
+        }
         h.update([0x1e]);
     }
     Ok(h.finalize().into())
@@ -1109,17 +1119,18 @@ fn append(conn: &Connection, key: &[u8], actor: &str, op: &str, body: &Value, at
 }
 
 /// Apply one event to the derived tables. Used by writes and by replay.
-fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value) -> Result<()> {
+/// With `text` false the search tables keep only row ids, which is all verify compares.
+fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value, text: bool) -> Result<()> {
     let i = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64);
     match op {
-        "add" => insert_memory(conn, seq, at, b)?,
+        "add" => insert_memory(conn, seq, at, b, text)?,
         "supersede" => {
             let (old, new) = (i(b, "old").context("supersede without old")?, &b["new"]);
             let new_id = i(new, "id").context("supersede without new id")?;
             let ends = i(new, "valid_from").unwrap_or(at);
             let n = conn.prepare_cached("UPDATE memories SET valid_to=?2, superseded_by=?3 WHERE id=?1 AND valid_to IS NULL AND valid_from <= ?2")?.execute(params![old, ends, new_id])?;
             ensure!(n == 1, "event {seq}: {} is not a current memory, or the new version would start before it", hex_id(old));
-            insert_memory(conn, seq, at, new)?;
+            insert_memory(conn, seq, at, new, text)?;
             conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) SELECT src, rel, ?2 FROM links WHERE dst=?1 AND rel != 'supersedes'")?.execute([old, new_id])?;
             conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) SELECT ?2, rel, dst FROM links WHERE src=?1 AND rel != 'supersedes'")?.execute([old, new_id])?;
             conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) VALUES (?1, 'supersedes', ?2)")?.execute([new_id, old])?;
@@ -1135,15 +1146,15 @@ fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value) -> Result<()
             all.sort();
             all.dedup();
             conn.prepare_cached("UPDATE memories SET tags=?2 WHERE id=?1")?.execute(params![id, all.join(" ")])?;
-            let body = memory_record(conn, id, mseq)?["body"].as_str().unwrap_or("").to_string();
-            index(conn, id, &kind, &title, &body, &all.join(" "), name.as_deref(), true)?;
+            let body = if text { memory_record(conn, id, mseq)?["body"].as_str().unwrap_or("").to_string() } else { String::new() };
+            index(conn, id, &kind, &title, &body, &all.join(" "), name.as_deref(), true, text)?;
         }
         other => bail!("unknown event op {other}"),
     }
     Ok(())
 }
 
-fn insert_memory(conn: &Connection, seq: i64, at: i64, r: &Value) -> Result<()> {
+fn insert_memory(conn: &Connection, seq: i64, at: i64, r: &Value, text: bool) -> Result<()> {
     let id = r["id"].as_i64().context("memory without id")?;
     let tags = r["tags"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default();
     let (kind, title, name) = (r["kind"].as_str().unwrap_or(""), r["title"].as_str().unwrap_or(""), r["name"].as_str());
@@ -1152,13 +1163,14 @@ fn insert_memory(conn: &Connection, seq: i64, at: i64, r: &Value) -> Result<()> 
     for l in r["links"].as_array().into_iter().flatten() {
         conn.prepare_cached("INSERT OR IGNORE INTO links(src, rel, dst) VALUES (?1,?2,?3)")?.execute(params![id, l[0].as_str(), l[1].as_i64()])?;
     }
-    index(conn, id, kind, title, r["body"].as_str().unwrap_or(""), &tags, name, false)
+    index(conn, id, kind, title, r["body"].as_str().unwrap_or(""), &tags, name, false, text)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn index(conn: &Connection, id: i64, kind: &str, title: &str, body: &str, tags: &str, name: Option<&str>, replace: bool) -> Result<()> {
+fn index(conn: &Connection, id: i64, kind: &str, title: &str, body: &str, tags: &str, name: Option<&str>, replace: bool, text: bool) -> Result<()> {
     let table = if kind == "event" { "fts_events" } else { "fts" };
     if replace { conn.prepare_cached(&format!("DELETE FROM {table} WHERE rowid=?1"))?.execute([id])?; }
+    if !text { conn.prepare_cached(&format!("INSERT INTO {table}(rowid) VALUES (?1)"))?.execute([id])?; return Ok(()) }
     conn.prepare_cached(&format!("INSERT INTO {table}(rowid, title, body, tags, name) VALUES (?1,?2,?3,?4,?5)"))?.execute(params![id, title, body, tags, name.unwrap_or("")])?;
     Ok(())
 }
@@ -1376,7 +1388,7 @@ fn migrate_v1_into(path: &Path, tmp: &Path) -> Result<()> {
             };
             let at = parse_time(&at)?;
             let (s, _) = append(&tx, &key, &actor, &op, &nb, at)?;
-            apply(&tx, s, at, &op, &nb)?;
+            apply(&tx, s, at, &op, &nb, true)?;
         }
         tx.commit()?;
     }

@@ -88,6 +88,9 @@ pub struct Fact {
 
 /// One record of the dense vector file: an 8 byte id, then a stored vector (a scale and 384 signed bytes).
 const VEC_REC: usize = 8 + 388;
+/// The dense vector file opens with this magic and the generation of the table it copies.
+const VEC_MAGIC: &[u8; 8] = b"mmvec\0\0\x01";
+const VEC_HEAD: usize = 16;
 
 /// How many new memories a search or recall embeds itself; more wait for doctor, which session start runs in
 /// the background. The prompt hook embeds none, so a large unembedded store never blocks a prompt.
@@ -525,41 +528,46 @@ impl Store {
         let file = self.vec_open()?;
         let mut pool = (4 * k + 64).max(512);
         for _ in 0..2 {
-            let (mut best, mut seen): (Vec<(f32, i64)>, usize) = (Vec::new(), 0);
-            {
-                let mut take = |s: f32, id: i64| if s >= min { seen += 1; best.push((s, id)); if best.len() >= 2 * pool { top(&mut best, pool) } };
-                if let Some((f, n)) = &file {
-                    // The dense file, scored on every core: each thread streams its own part through one small buffer
-                    // (no large allocation to fault in) and keeps its best `pool`, so the merged list holds the overall best.
-                    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(n / 4096 + 1);
-                    let per = n.div_ceil(threads).max(1);
-                    let parts: Vec<Vec<(f32, i64)>> = std::thread::scope(|s| {
-                        let hs: Vec<_> = (0..threads).map(|p| s.spawn(move || {
-                            use std::os::unix::fs::FileExt;
-                            let mut best = Vec::new();
-                            let mut buf = vec![0u8; 2048 * VEC_REC];
-                            let (mut at, end) = (p * per, ((p + 1) * per).min(*n));
-                            while at < end {
-                                let len = (end - at).min(2048);
-                                if f.read_exact_at(&mut buf[..len * VEC_REC], (at * VEC_REC) as u64).is_err() { break }
-                                at += len;
-                                for (id, v) in buf[..len * VEC_REC].as_chunks::<VEC_REC>().0.iter().filter_map(|rec| rec.split_first_chunk::<8>()) {
-                                    let sc = semantic::cosine_bytes(q, v);
-                                    if sc >= min { best.push((sc, i64::from_le_bytes(*id))); if best.len() >= 2 * pool { top(&mut best, pool) } }
-                                }
+            // The dense file, scored on every core: each thread streams its own part through one small buffer (no
+            // large allocation to fault in) and keeps its best `pool` plus a count of everything that passed `min`,
+            // so the merged list holds the overall best and `seen` tells whether any were cut. A read error falls
+            // back to the table.
+            let dense = file.as_ref().and_then(|(f, n)| {
+                let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(n / 4096 + 1);
+                let per = n.div_ceil(threads).max(1);
+                std::thread::scope(|s| {
+                    let hs: Vec<_> = (0..threads).map(|p| s.spawn(move || -> std::io::Result<(Vec<(f32, i64)>, usize)> {
+                        use std::os::unix::fs::FileExt;
+                        let (mut best, mut seen, mut buf) = (Vec::new(), 0, vec![0u8; 2048 * VEC_REC]);
+                        let (mut at, end) = (p * per, ((p + 1) * per).min(*n));
+                        while at < end {
+                            let len = (end - at).min(2048);
+                            f.read_exact_at(&mut buf[..len * VEC_REC], (VEC_HEAD + at * VEC_REC) as u64)?;
+                            at += len;
+                            for (id, v) in buf[..len * VEC_REC].as_chunks::<VEC_REC>().0.iter().filter_map(|rec| rec.split_first_chunk::<8>()) {
+                                let sc = semantic::cosine_bytes(q, v);
+                                if sc >= min { seen += 1; best.push((sc, i64::from_le_bytes(*id))); if best.len() >= 2 * pool { top(&mut best, pool) } }
                             }
-                            top(&mut best, pool);
-                            best
-                        })).collect();
-                        hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-                    });
-                    for (sc, id) in parts.into_iter().flatten() { take(sc, id) }
-                } else {
+                        }
+                        top(&mut best, pool);
+                        Ok((best, seen))
+                    })).collect();
+                    hs.into_iter().map(|h| h.join().ok().and_then(Result::ok)).collect::<Option<Vec<_>>>()
+                })
+            });
+            let (mut best, seen) = match dense {
+                Some(parts) => parts.into_iter().fold((Vec::new(), 0), |(mut b, s), (part, n)| { b.extend(part); (b, s + n) }),
+                None => {
+                    let (mut best, mut seen) = (Vec::new(), 0);
                     let mut stmt = self.conn.prepare_cached("SELECT id, v FROM vectors")?;
                     let mut rows = stmt.query([])?;
-                    while let Some(r) = rows.next()? { take(semantic::cosine_bytes(q, r.get_ref(1)?.as_blob()?), r.get(0)?) }
+                    while let Some(r) = rows.next()? {
+                        let sc = semantic::cosine_bytes(q, r.get_ref(1)?.as_blob()?);
+                        if sc >= min { seen += 1; best.push((sc, r.get(0)?)); if best.len() >= 2 * pool { top(&mut best, pool) } }
+                    }
+                    (best, seen)
                 }
-            }
+            };
             let full = seen <= pool;
             top(&mut best, pool);
             let hits = self.passing(best, kind, tag, k)?;
@@ -624,48 +632,67 @@ impl Store {
     pub fn meaning_ready(&mut self) -> bool { self.embedder().is_some() }
 
 
-    /// The dense copy of the vectors that meaning search scans: per memory its id, then the stored vector, one
-    /// fixed size record each, in a file beside the database. Batches append to it and a full sync rewrites it.
-    /// `vector_state` counts the table's rows in the same transaction as each insert, so a file holding another
-    /// number of records is stale: search then reads the table, and the next full sync rebuilds the file.
+    /// The dense copy of the vectors that meaning search scans: a header (magic, then the generation it holds),
+    /// then per memory its id and stored vector, one fixed size record each, in a file beside the database.
+    /// Every change to the vectors table bumps `gen` in `vector_state` in the same transaction, and the file is
+    /// written before that transaction commits, so a file whose generation or length disagrees with the table
+    /// (a crash, a writer that lost a race, an old copy) is stale: search then reads the table, and the next
+    /// full sync rebuilds the file. Writers of the table and the file hold `<db>.vec.lock`.
     fn vec_path(&self) -> PathBuf { let mut p = self.path.clone().into_os_string(); p.push(".vec"); PathBuf::from(p) }
 
-    fn vec_append(&self, recs: &[(i64, Vec<u8>)]) -> Result<()> {
-        let mut buf = Vec::with_capacity(recs.len() * VEC_REC);
-        for (id, v) in recs { if v.len() == VEC_REC - 8 { buf.extend(id.to_le_bytes()); buf.extend(v) } }
-        fs::OpenOptions::new().create(true).append(true).mode(0o600).open(self.vec_path())?.write_all(&buf)?;
-        Ok(())
+    fn vec_lock(&self) -> Result<fs::File> {
+        let mut p = self.vec_path().into_os_string();
+        p.push(".lock");
+        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(p)?;
+        lock.lock()?;
+        Ok(lock)
     }
 
+    /// Bump the table's generation inside `tx` and return the new one.
+    fn vec_bump(tx: &Connection) -> Result<i64> {
+        Ok(tx.query_row("INSERT INTO vector_state(k, v) VALUES ('gen', 1) ON CONFLICT(k) DO UPDATE SET v = v + 1 RETURNING v", [], |r| r.get(0))?)
+    }
+
+    fn vec_head(generation: i64) -> [u8; VEC_HEAD] {
+        let mut h = [0u8; VEC_HEAD];
+        h[..8].copy_from_slice(VEC_MAGIC);
+        h[8..].copy_from_slice(&generation.to_le_bytes());
+        h
+    }
+
+    /// Rewrite the dense file from the table. Call with the vector lock held.
     fn vec_rebuild(&mut self) -> Result<()> {
-        let mut buf = Vec::new();
+        let path = self.vec_path();
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let generation = Self::vec_bump(&tx)?;
+        let mut buf = Self::vec_head(generation).to_vec();
         let mut rows = 0i64;
         {
-            let mut stmt = self.conn.prepare("SELECT id, v FROM vectors")?;
+            let mut stmt = tx.prepare("SELECT id, v FROM vectors")?;
             let mut q = stmt.query([])?;
             while let Some(r) = q.next()? {
                 let v = r.get_ref(1)?.as_blob()?;
                 if v.len() == VEC_REC - 8 { buf.extend(r.get::<_, i64>(0)?.to_le_bytes()); buf.extend(v); rows += 1 }
             }
         }
-        write_private(&self.vec_path(), &buf, false)?;
-        self.conn.execute("INSERT INTO vector_state(k, v) VALUES ('rows', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [rows])?;
+        write_private(&path, &buf, false)?;
+        tx.execute("INSERT INTO vector_state(k, v) VALUES ('rows', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [rows])?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Whether the dense file holds as many records as the table has rows.
-    fn vec_fresh(&self) -> Result<bool> {
-        let rows = self.conn.query_row("SELECT v FROM vector_state WHERE k = 'rows'", [], |r| r.get::<_, i64>(0)).optional()?;
-        Ok(rows.is_some_and(|n| fs::metadata(self.vec_path()).is_ok_and(|m| m.len() == n as u64 * VEC_REC as u64)))
+    /// The dense file and its record count when its generation and length match the table, else None.
+    fn vec_open(&self) -> Result<Option<(fs::File, usize)>> {
+        let (rows, generation): (Option<i64>, Option<i64>) = self.conn.query_row(
+            "SELECT (SELECT v FROM vector_state WHERE k = 'rows'), (SELECT v FROM vector_state WHERE k = 'gen')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (Some(rows), Some(generation)) = (rows, generation) else { return Ok(None) };
+        let Ok(mut f) = fs::File::open(self.vec_path()) else { return Ok(None) };
+        let mut head = [0u8; VEC_HEAD];
+        if f.read_exact(&mut head).is_err() || head != Self::vec_head(generation) || f.metadata()?.len() != (VEC_HEAD + rows as usize * VEC_REC) as u64 { return Ok(None) }
+        Ok(Some((f, rows as usize)))
     }
 
-    /// The dense file and its record count when it matches the table, else None.
-    fn vec_open(&self) -> Result<Option<(fs::File, usize)>> {
-        if !self.vec_fresh()? { return Ok(None) }
-        let Ok(f) = fs::File::open(self.vec_path()) else { return Ok(None) };
-        let n = f.metadata()?.len() as usize / VEC_REC;
-        Ok(Some((f, n)))
-    }
+    fn vec_fresh(&self) -> Result<bool> { Ok(self.vec_open()?.is_some()) }
 
     /// Whether current memories wait for a vector beyond what a quick sync embeds.
     pub fn vectors_pending(&self) -> Result<bool> {
@@ -683,35 +710,50 @@ impl Store {
         let head = self.max_seq()?;
         let done: i64 = if full { 0 } else { self.conn.query_row("SELECT v FROM vector_state WHERE k = 'seq'", [], |r| r.get(0)).optional()?.unwrap_or(0) };
         if done >= head { return Ok(0) }
-        if full { self.conn.execute("DELETE FROM vectors WHERE id NOT IN (SELECT id FROM memories WHERE valid_to IS NULL AND kind != 'event')", [])?; }
-        // Vectors earlier versions stored as four byte floats take the compact form in place; no model is needed.
         if full {
+            // Vectors of memories that ended go, and vectors earlier versions stored as four byte floats take the
+            // compact form in place; no model is needed.
+            let _lock = self.vec_lock()?;
             let old: Vec<(i64, Vec<u8>)> = self.conn.prepare("SELECT id, v FROM vectors WHERE length(v) != 388")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            let tx = self.conn.transaction()?;
+            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM vectors WHERE id NOT IN (SELECT id FROM memories WHERE valid_to IS NULL AND kind != 'event')", [])?;
             for (id, v) in old { tx.execute("UPDATE vectors SET v = ?2 WHERE id = ?1", params![id, semantic::to_blob(&semantic::from_blob(&v))])?; }
+            Self::vec_bump(&tx)?;
             tx.commit()?;
         }
         // `+kind` keeps SQLite on the seq index, so only the new part of the log is read.
         let rows: Vec<(i64, String, i64)> = self.conn.prepare_cached(
             "SELECT id, title, seq FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors) ORDER BY seq LIMIT ?2")?
             .query_map(params![done, i64::try_from(limit).unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-        // Only a dense file that already matches the table is extended. Any other (none yet, as after an upgrade,
-        // or stale) stays stale, so search reads the table until a full sync rebuilds the file.
-        let fresh = self.vec_fresh()?;
-        // Batches of 256 keep a cold cache from holding every text and vector at once.
+        // Batches of 256 keep a cold cache from holding every text and vector at once. Embedding runs outside the
+        // vector lock; storing a batch holds it.
         for batch in rows.chunks(256) {
             let texts = batch.iter().map(|(id, title, seq)| Ok(format!("{title}\n{}", memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or(""))))
                 .collect::<Result<Vec<String>>>()?;
             let vecs = self.embedder().context("the meaning search model is not installed; run mememory doctor --fix")?.documents(&texts)?;
-            let mut recs: Vec<(i64, Vec<u8>)> = batch.iter().zip(vecs).map(|((id, _, _), v)| (*id, semantic::to_blob(&v))).collect();
-            let tx = self.conn.transaction()?;
-            // A sync running at the same time may have embedded some already; only rows inserted here count.
-            recs.retain(|(id, v)| tx.execute("INSERT OR IGNORE INTO vectors(id, v) VALUES (?1, ?2)", params![id, v]).is_ok_and(|n| n == 1));
-            if fresh { tx.execute("UPDATE vector_state SET v = v + ?1 WHERE k = 'rows'", [recs.len() as i64])?; }
+            let _lock = self.vec_lock()?;
+            // Only a dense file that matches the table is extended; any other stays stale until a full sync.
+            let file = self.vec_open()?;
+            let path = self.vec_path();
+            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // A sync running at the same time may have embedded some already, so only rows inserted here count. Any
+            // other error stops the sync before its checkpoint moves past the memory.
+            let mut buf = Vec::new();
+            for ((id, _, _), v) in batch.iter().zip(vecs) {
+                let v = semantic::to_blob(&v);
+                if tx.execute("INSERT OR IGNORE INTO vectors(id, v) VALUES (?1, ?2)", params![id, v])? == 1 { buf.extend(id.to_le_bytes()); buf.extend(v) }
+            }
+            let generation = Self::vec_bump(&tx)?;
+            if let Some((_, n)) = file {
+                use std::os::unix::fs::FileExt;
+                tx.execute("UPDATE vector_state SET v = v + ?1 WHERE k = 'rows'", [(buf.len() / VEC_REC) as i64])?;
+                let f = fs::OpenOptions::new().write(true).open(&path)?;
+                f.write_all_at(&buf, (VEC_HEAD + n * VEC_REC) as u64)?;
+                f.write_all_at(&Self::vec_head(generation), 0)?;
+            }
             tx.commit()?;
-            if fresh { self.vec_append(&recs)? }
         }
-        if full { self.vec_rebuild()? }
+        if full { let _lock = self.vec_lock()?; self.vec_rebuild()? }
         // The checkpoint only moves forward, so a slow sync that ends late cannot undo a newer one. A sync cut
         // short by `limit` stops it at the last memory embedded, so the next one continues from there.
         let reached = if rows.len() == limit { rows.last().map_or(head, |r| r.2) } else { head };

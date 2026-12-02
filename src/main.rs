@@ -395,14 +395,15 @@ fn session_start(actor: &str, session: &str, cwd: &str) -> Result<()> {
     if !mememory::flag("MEM_NO_VECTORS") && (!mememory::semantic::installed() || store.vectors_pending().unwrap_or(false)) { spawn_model_install() }
     remember_seq(session, store.max_seq()?);
     // Tasks and decisions, then the newest audit; rules and facts already arrive through MEMORY.md. With a budget
-    // only the newest BRIEF_SCAN are read, so session start costs the same at any size; a full read marks the rest.
+    // only the newest BRIEF_SCAN in this project's scope are read, so session start costs about the same at any
+    // size; a full read marks the rest.
     let budget = budget_or(None, "MEM_START_TOKENS", 250);
     let limit = if budget.is_some() { mememory::BRIEF_SCAN } else { usize::MAX };
-    let facts = store.facts(&["task", "decision", "audit"], 0, limit)?;
+    let facts = store.facts(&["task", "decision", "audit"], 0, limit, |f| in_scope(&f.tags, &scopes))?;
     let more = if facts.len() == limit { vec![("task".to_string(), String::new(), String::new()), ("decision".to_string(), String::new(), String::new())] } else { Vec::new() };
     let mut audits = 0;
     let items = facts.into_iter()
-        .filter(|f| in_scope(&f.tags, &scopes) && (f.kind != "audit" || { audits += 1; audits == 1 }))
+        .filter(|f| f.kind != "audit" || { audits += 1; audits == 1 })
         .map(|f| (f.kind, f.name.unwrap_or_else(|| hex_id(f.id)), f.title)).chain(more);
     let line = |kind: &str, name: &str, title: String| format!("{kind} {name}: {}", esc(&mememory::clip(&title, 100)));
     let lines: Vec<String> = match budget {
@@ -427,8 +428,12 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
         return { remember_seq(session, store.max_seq()?); Ok(()) };
     };
     let (scopes, _) = scopes_for(Path::new(cwd));
-    let mut lines: Vec<String> = store.facts(&[], last, 100)?.into_iter().filter(|f| in_scope(&f.tags, &scopes)).take(10)
+    // Ten changes at most; past that, a pointer, so the session knows it has not seen them all.
+    let changed = store.facts(&[], last, 11, |f| in_scope(&f.tags, &scopes))?;
+    let more = changed.len() > 10;
+    let mut lines: Vec<String> = changed.into_iter().take(10)
         .map(|f| format!("{} {}: {}", f.kind, f.name.unwrap_or_else(|| hex_id(f.id)), esc(&f.title))).collect();
+    if more { lines.push("more changed than shown here: mememory brief".into()) }
     let retired = store.retired_since(last)?;
     remember_seq(session, store.max_seq()?);
     if !retired.is_empty() { lines.push(format!("no longer current: {}", esc(&retired.join(", ")))) }

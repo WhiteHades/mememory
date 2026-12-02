@@ -521,16 +521,18 @@ impl Store {
 
     pub fn max_seq(&self) -> Result<i64> { Ok(self.conn.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))?) }
 
-    /// Current memories other than events written after event `since`, newest first; only `kinds` when given.
-    pub fn facts(&self, kinds: &[&str], since: i64, limit: usize) -> Result<Vec<Fact>> {
+    /// Current memories other than events written after event `since`, newest first: only `kinds` when given,
+    /// and at most `limit` of those `keep` accepts. Rows stream until then, so memories `keep` turns away, such
+    /// as newer ones from other projects, never push out one it wants.
+    pub fn facts(&self, kinds: &[&str], since: i64, limit: usize, keep: impl Fn(&Fact) -> bool) -> Result<Vec<Fact>> {
         let kinds = format!(" {} ", kinds.join(" "));
         // Everything (`since` 0) reads the small index of current facts; a delta walks seq from `since`, so neither
         // plan visits the events in between.
         let order = if since == 0 { "+seq" } else { "seq" };
         Ok(self.conn.prepare_cached(&format!("SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND {order} > ?1
-             AND (?2 = '  ' OR instr(?2, ' ' || kind || ' ') > 0) ORDER BY {order} DESC LIMIT ?3"))?
-            .query_map(params![since, kinds, i64::try_from(limit).unwrap_or(i64::MAX)], |r| Ok(Fact { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, seq: r.get(5)? }))?
-            .collect::<rusqlite::Result<_>>()?)
+             AND (?2 = '  ' OR instr(?2, ' ' || kind || ' ') > 0) ORDER BY {order} DESC"))?
+            .query_map(params![since, kinds], |r| Ok(Fact { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, seq: r.get(5)? }))?
+            .filter(|f| f.as_ref().map_or(true, &keep)).take(limit).collect::<rusqlite::Result<_>>()?)
     }
 
     /// The current memories closest in meaning to the query vector `q`, best first: at most `k`, each scoring at

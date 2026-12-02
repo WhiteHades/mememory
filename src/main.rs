@@ -412,6 +412,9 @@ fn session_start(actor: &str, session: &str, cwd: &str) -> Result<()> {
 /// How far the best match must stand out from the next nine before it is added to a prompt unasked.
 /// On 38 real questions and 15 small talk prompts, 0.06 fired on 24 questions (22 right) and 2 small talk prompts.
 const RECALL_GAP: f32 = 0.06;
+/// How much of a prompt recall reads: its opening says what it is about, and a pasted log of 512 tokens would
+/// cost about half a second where 600 characters (about 128 tokens) cost a few milliseconds.
+const RECALL_CHARS: usize = 600;
 
 fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     let mut store = Store::open()?;
@@ -439,7 +442,7 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
         let _ = std::fs::create_dir_all(&seen);
         store.scopes = Some(scopes);
         let gap = mememory::setting("MEM_RECALL_GAP").and_then(|v| v.parse().ok()).unwrap_or(RECALL_GAP);
-        let fresh: Vec<_> = store.recall_peak(prompt, 6, gap).unwrap_or_default().into_iter()
+        let fresh: Vec<_> = store.recall_peak(&prompt.chars().take(RECALL_CHARS).collect::<String>(), 6, gap).unwrap_or_default().into_iter()
             .filter(|(h, _)| std::fs::OpenOptions::new().write(true).create_new(true).open(seen.join(hex_id(h.id))).is_ok()).take(3).collect();
         if !fresh.is_empty() {
             lines.push("Related to this prompt:".into());

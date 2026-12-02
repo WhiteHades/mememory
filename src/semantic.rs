@@ -220,10 +220,13 @@ fn floats(buf: &[u8], at: &mut usize, n: usize) -> Vec<f32> {
     v
 }
 
+/// Sixteen running sums (four SSE registers) keep the adder busy while each product waits on the last.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0f32; 8];
-    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) { for i in 0..8 { acc[i] += x[i] * y[i] } }
-    acc.iter().sum()
+    let mut acc = [0f32; 16];
+    let (a, ar) = a.as_chunks::<16>();
+    let (b, br) = b.as_chunks::<16>();
+    for (x, y) in a.iter().zip(b) { for i in 0..16 { acc[i] += x[i] * y[i] } }
+    acc.iter().sum::<f32>() + ar.iter().zip(br).map(|(x, y)| x * y).sum::<f32>()
 }
 
 fn add(x: &mut [f32], y: &[f32]) { for (a, b) in x.iter_mut().zip(y) { *a += b } }

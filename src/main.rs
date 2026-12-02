@@ -535,7 +535,8 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
     }
     let bin = link.display().to_string();
     // The store itself.
-    match Store::open().and_then(|s| s.quick_check()) {
+    // The structural check reads the whole file, so it runs only in a full doctor, not at every session start.
+    match Store::open().and_then(|s| if quick { Ok(()) } else { s.quick_check() }) {
         Ok(()) => say(true, false, "store", mememory::db_path().display().to_string()),
         Err(e) => say(false, false, "store", format!("{e:#}")),
     }

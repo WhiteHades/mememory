@@ -273,13 +273,30 @@ impl Store {
         }
         let conn = Connection::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;")?;
+        // Turning a new file into WAL needs it to itself, and SQLite answers busy at once instead of waiting, so wait
+        // here (within the same 10 s) while other processes open the same new store.
+        let started = std::time::Instant::now();
+        while let Err(e) = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;") {
+            let busy = e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy);
+            if !busy || started.elapsed() > std::time::Duration::from_secs(10) { return Err(e.into()) }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let tables: i64 = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
         let legacy = conn.query_row("SELECT 1 FROM pragma_table_info('events') WHERE name='prev'", [], |_| Ok(())).optional()?.is_some();
         match (version, tables) {
             (VERSION, _) => {}
-            (0, 0) => conn.execute_batch(&format!("BEGIN IMMEDIATE; {REPLAY_SCHEMA} {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;"))?,
+            // Several processes can open a new store at once: the first to hold the write lock creates the schema,
+            // the rest find it there and open again.
+            (0, 0) => {
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                if conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))? > 0 {
+                    conn.execute_batch("COMMIT")?;
+                    drop(conn);
+                    return Self::open_at(path);
+                }
+                conn.execute_batch(&format!("{REPLAY_SCHEMA} {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;"))?
+            }
             // Version 5 keeps every column the brief, exports and fact lists read in the facts index, ordered by kind then
             // time, so they read one compact index instead of rows scattered among the events.
             (3 | 4, _) => conn.execute_batch("BEGIN IMMEDIATE; DROP INDEX IF EXISTS memories_facts;

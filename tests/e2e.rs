@@ -124,12 +124,25 @@ fn end_to_end() {
 
     std::fs::remove_dir_all(&dir).unwrap();
     shared_folders();
+    fresh_store_race();
     budget_holds();
     isolated_start();
     println!("mem e2e ok");
 }
 
 // The brief keeps its size however many memories there are, and still names every memory it folds away.
+/// Agents starting together on a new store: every first write lands, under one key and one schema.
+fn fresh_store_race() {
+    let dir = std::env::temp_dir().join(format!("mem-e2e-fresh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kids: Vec<_> = (0..8).map(|i| Command::new(bin()).args(["add", "--kind", "fact", "--title", &format!("first {i}")])
+        .env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key")).env("MEM_NO_VECTORS", "1")
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap()).collect();
+    for k in kids { let o = k.wait_with_output().unwrap(); assert!(o.status.success(), "a first write failed: {}", String::from_utf8_lossy(&o.stderr)); }
+    assert!(ok(&dir, &["verify"]).starts_with("ok: 8 events"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn budget_holds() {
     let dir = std::env::temp_dir().join(format!("mem-e2e-budget-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

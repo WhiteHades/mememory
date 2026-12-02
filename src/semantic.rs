@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -67,10 +68,12 @@ impl Embedder {
         file.read_exact_at(&mut voc, 16)?;
         // Word rows are read one at a time when a text needs them; everything after them is read once.
         let words = 16 + voc.len() as u64;
-        let mut buf = Vec::new();
         let dense = words + (count * ROW) as u64;
-        buf.resize((file.metadata()?.len() - dense) as usize, 0);
-        file.read_exact_at(&mut buf, dense)?;
+        // One read into reserved space: no zero fill of the 11 MB first.
+        let mut buf = Vec::with_capacity((file.metadata()?.len() - dense) as usize);
+        let mut f = &file;
+        f.seek(SeekFrom::Start(dense))?;
+        f.read_to_end(&mut buf)?;
         let mut at = 0;
         let pos = linear(&buf, &mut at, MAX_TOKENS, D, false);
         let kind = floats(&buf, &mut at, D);

@@ -192,18 +192,19 @@ fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write a private file atomically: a freshly created, unpredictable temp file
-/// (mode 0600, never an existing path or symlink), fsync, then rename over the target.
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+/// Write a private file atomically: a freshly created, unpredictable temp file (mode 0600, never an existing
+/// path or symlink), then a rename over the target. `durable` files (the anchor) are synced, file and folder;
+/// derived files such as exports are not, since the store rebuilds them and each sync costs milliseconds.
+fn write_private(path: &Path, data: &[u8], durable: bool) -> Result<()> {
     let mut nonce = [0u8; 8];
     fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     let tmp = path.with_file_name(format!(".{}.{}", path.file_name().unwrap_or_default().to_string_lossy(), hex(&nonce)));
     let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
     f.write_all(data)?;
-    f.sync_all()?;
+    if durable { f.sync_all()? }
     fs::rename(tmp, path)?;
     // The rename lives in the directory, so sync it too, or a power cut can bring back the old file.
-    if let Some(dir) = path.parent() { fs::File::open(dir)?.sync_all()?; }
+    if durable && let Some(dir) = path.parent() { fs::File::open(dir)?.sync_all()?; }
     Ok(())
 }
 
@@ -307,7 +308,7 @@ impl Store {
             Some((seq, head)) => ensure!(last > seq || (last == seq && (cur.map(|c| hex(&c)) == Some(head.clone()) || (seq == 0 && head == GENESIS))), "the log is older than the last write recorded outside it (rolled back or truncated); run `mememory verify`"),
             // Before the first event, publish the empty chain, so a process that ends between the first commit
             // and its anchor leaves a store that still verifies.
-            None if last == 0 => write_private(&anchor, format!("0 {GENESIS}\n").as_bytes())?,
+            None if last == 0 => write_private(&anchor, format!("0 {GENESIS}\n").as_bytes(), true)?,
             None => {}
         }
         let drained = Self::drain_into(&tx, &key, &spool)?;
@@ -323,7 +324,7 @@ impl Store {
         }
         let Some((s, head)) = last else { return Ok(None) };
         tx.commit()?;
-        write_private(&anchor, format!("{s} {}\n", hex(&head)).as_bytes())?;
+        write_private(&anchor, format!("{s} {}\n", hex(&head)).as_bytes(), true)?;
         for (_, _, file) in drained { let _ = fs::remove_file(file); }
         Ok(seq)
     }
@@ -795,7 +796,10 @@ impl Store {
             let hash = match known.get(&file) { Some(k) if k[1] == st => k[0].clone(), _ => json!(hex(&Sha256::digest(&fs::read(e.path())?))) };
             files.insert(file, json!([hash, st]));
         }
-        write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": self.max_seq()?, "files": files}).to_string())?;
+        // Rewritten only when a file changed: an older `seq` is always safe, it only means a few more checks next time.
+        if since.is_none() || files != known {
+            write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": self.max_seq()?, "files": files}).to_string())?;
+        }
         Ok((stored, n))
     }
 
@@ -1118,7 +1122,7 @@ fn yaml_str(s: &str) -> String {
 /// Atomic replace; a symlink at the destination is replaced, never followed.
 fn write_if_changed(path: &Path, text: &str) -> Result<()> {
     if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) && fs::read_to_string(path).ok().as_deref() == Some(text) { return Ok(()) }
-    write_private(path, text.as_bytes())
+    write_private(path, text.as_bytes(), false)
 }
 
 /// Version 1 to 3: verify the old chain with the existing key and, while holding the old
@@ -1182,7 +1186,7 @@ fn migrate_v1_into(path: &Path, tmp: &Path) -> Result<()> {
     fs::rename(tmp, path)?;
     drop(old);
     if let (Some(seq), Some(head)) = (seq, head) {
-        write_private(&Store::open_at(path.to_path_buf())?.anchor_path(), format!("{seq} {}\n", hex(&head)).as_bytes())?;
+        write_private(&Store::open_at(path.to_path_buf())?.anchor_path(), format!("{seq} {}\n", hex(&head)).as_bytes(), true)?;
     }
     Ok(())
 }

@@ -120,6 +120,13 @@ fn shared_folders() {
     run(&["sync"], None);
     let shown = run(&["show", "lab-rule"], None);
     assert!(shown.contains("an edited research rule") && shown.contains("earlier:"), "edit stored as a new version: {shown}");
+    // Titles ending in a quote or holding a backslash survive the round trip through a file unchanged.
+    run(&["add", "--kind", "feedback", "--name", "quoted", "--title", r#"say "n×" and a\b, never "x""#], None);
+    let q = research.join("quoted.md");
+    std::fs::write(&q, std::fs::read_to_string(&q).unwrap() + "edited body\n").unwrap();
+    run(&["sync"], None);
+    let shown = run(&["show", "quoted"], None);
+    assert!(shown.contains("edited body") && shown.contains(r#"a\b, never "x""#) && !shown.contains(r#""x\"#), "quoted title kept: {shown}");
     // Session start gives this project's tasks; a later prompt gives only what changed, escaped as data.
     let start = run(&["hook"], Some(r#"{"hook_event_name":"SessionStart","session_id":"e2e","cwd":"/tmp/work/research"}"#));
     assert!(start.contains("lab-task") && start.contains("additionalContext"), "session context: {start}");

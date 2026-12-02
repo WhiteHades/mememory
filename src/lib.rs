@@ -311,20 +311,41 @@ impl Store {
 
     /// The signing key. Created atomically on first use of an empty log; never regenerated for an existing one.
     fn key(&self) -> Result<Vec<u8>> {
+        let valid = |t: &str| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit());
+        let events = || -> Result<i64> { Ok(self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?) };
         match fs::read_to_string(&self.key_path) {
-            Ok(t) => {
-                let t = t.trim();
-                ensure!(t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()), "{} is not a 64 hex digit key", self.key_path.display());
-                Ok(t.as_bytes().to_vec())
+            Ok(t) if valid(t.trim()) => Ok(t.trim().as_bytes().to_vec()),
+            Ok(_) => {
+                // A key cut short by a crash of an earlier build, while it was being created. Nothing was signed with it
+                // when the log is still empty, so set it aside (under the write lock, rechecked) and make a new one.
+                ensure!(events()? == 0, "{} is not a 64 hex digit key", self.key_path.display());
+                let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(self.anchor_path().with_extension("lock"))?;
+                lock.lock()?;
+                if fs::read_to_string(&self.key_path).is_ok_and(|t| !valid(t.trim())) && events()? == 0 {
+                    let mut nonce = [0u8; 8];
+                    fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+                    fs::rename(&self.key_path, self.key_path.with_file_name(format!(".key.broken.{}", hex(&nonce))))?;
+                }
+                drop(lock);
+                self.key()
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let events: i64 = self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
-                ensure!(events == 0, "signing key {} is missing for a log with {events} events", self.key_path.display());
+                ensure!(events()? == 0, "signing key {} is missing for a log with {} events", self.key_path.display(), events()?);
                 if let Some(dir) = self.key_path.parent() { private_dir(dir)? }
-                let mut raw = [0u8; 32];
-                fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
-                match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.key_path) {
-                    Ok(mut f) => { f.write_all(hex(&raw).as_bytes())?; f.sync_all()?; }
+                // Written and synced under a private name, then linked into place: the key appears whole or not at all,
+                // and a link never replaces a key another process published first.
+                let (mut raw, mut nonce) = ([0u8; 32], [0u8; 8]);
+                let mut random = fs::File::open("/dev/urandom")?;
+                random.read_exact(&mut raw)?;
+                random.read_exact(&mut nonce)?;
+                let tmp = self.key_path.with_file_name(format!(".key.{}", hex(&nonce)));
+                let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+                f.write_all(hex(&raw).as_bytes())?;
+                f.sync_all()?;
+                let linked = fs::hard_link(&tmp, &self.key_path);
+                let _ = fs::remove_file(&tmp);
+                match linked {
+                    Ok(()) => if let Some(dir) = self.key_path.parent() { fs::File::open(dir)?.sync_all()? },
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(e.into()),
                 }

@@ -346,8 +346,10 @@ impl Store {
         // Creating or repairing the key is serialized on a lock beside the key itself (stores can share a key),
         // and everything is read again under it, so a key another process just published is used, not refused.
         if let Some(dir) = self.key_path.parent() { private_dir(dir)? }
-        let name = self.key_path.file_name().context("the key path names no file")?.to_string_lossy().into_owned();
-        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(self.key_path.with_file_name(format!(".{name}.lock")))?;
+        // The lock's name is a short digest of the key's, so it never equals the key and never outgrows a name limit.
+        let name = self.key_path.file_name().context("the key path names no file")?.as_encoded_bytes().to_vec();
+        let lock_name = format!(".key-{}.lock", hex(&Sha256::digest(&name)[..8]));
+        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(self.key_path.with_file_name(lock_name))?;
         lock.lock()?;
         let events: i64 = self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
         let mut random = fs::File::open("/dev/urandom")?;
@@ -361,7 +363,11 @@ impl Store {
                 fs::rename(&self.key_path, self.key_path.with_file_name(format!(".key.broken.{}", hex(&nonce))))?;
             }
             None => {
-                ensure!(fs::symlink_metadata(&self.key_path).is_err(), "{} exists but cannot be read as a key (a dangling link?)", self.key_path.display());
+                match fs::symlink_metadata(&self.key_path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Ok(_) => bail!("{} exists but cannot be read as a key (a dangling link?)", self.key_path.display()),
+                    Err(e) => return Err(anyhow::Error::from(e).context(format!("could not check {}", self.key_path.display()))),
+                }
                 ensure!(events == 0, "signing key {} is missing for a log with {events} events", self.key_path.display());
             }
         }

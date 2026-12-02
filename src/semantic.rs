@@ -152,13 +152,22 @@ impl Embedder {
         norm(&mut x, &self.ln);
         let (dh, scale) = (D / HEADS, 1.0 / ((D / HEADS) as f32).sqrt());
         let mut scores = vec![0f32; t];
-        for l in &self.layers {
-            let mut qkv = run(&[&l.q, &l.k, &l.v], &x, t).into_iter();
-            let (q, k, v) = (qkv.next().unwrap_or_default(), qkv.next().unwrap_or_default(), qkv.next().unwrap_or_default());
-            let mut ctx = vec![0f32; t * D];
+        for (li, l) in self.layers.iter().enumerate() {
+            // Only [CLS] is pooled, so the last layer needs every row's keys and values but only row 0's
+            // query, attention, residual and feed forward: exact, and 13% fewer multiply adds at 20 tokens.
+            let rows = if li + 1 == LAYERS { 1 } else { t };
+            let (q, k, v) = if rows == t {
+                let mut qkv = run(&[&l.q, &l.k, &l.v], &x, t).into_iter();
+                (qkv.next().unwrap_or_default(), qkv.next().unwrap_or_default(), qkv.next().unwrap_or_default())
+            } else {
+                let mut kv = run(&[&l.k, &l.v], &x, t).into_iter();
+                (run(&[&l.q], &x[..D], 1).swap_remove(0), kv.next().unwrap_or_default(), kv.next().unwrap_or_default())
+            };
+            x.truncate(rows * D);
+            let mut ctx = vec![0f32; rows * D];
             for h in 0..HEADS {
                 let r = h * dh..(h + 1) * dh;
-                for i in 0..t {
+                for i in 0..rows {
                     let qi = &q[i * D..][r.clone()];
                     for (j, s) in scores.iter_mut().enumerate() { *s = dot(qi, &k[j * D..][r.clone()]) * scale }
                     let m = scores.iter().fold(f32::MIN, |a, &b| a.max(b));
@@ -167,10 +176,10 @@ impl Embedder {
                     for (j, s) in scores.iter().enumerate() { let a = s / z; for (c, v) in c.iter_mut().zip(&v[j * D..][r.clone()]) { *c += a * v } }
                 }
             }
-            add(&mut x, &run(&[&l.out], &ctx, t)[0]);
+            add(&mut x, &run(&[&l.out], &ctx, rows)[0]);
             norm(&mut x, &l.ln1);
-            let up = run(&[&l.up], &x, t).swap_remove(0);
-            add(&mut x, &run(&[&l.down], &up, t)[0]);
+            let up = run(&[&l.up], &x, rows).swap_remove(0);
+            add(&mut x, &run(&[&l.down], &up, rows)[0]);
             norm(&mut x, &l.ln2);
         }
         let n = x[..D].iter().map(|z| z * z).sum::<f32>().sqrt().max(1e-12);

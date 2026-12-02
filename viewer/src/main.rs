@@ -105,20 +105,21 @@ fn load(path: PathBuf) -> Result<Loaded, String> {
 struct Stats { lines: Vec<String>, days: Vec<(String, u64)> }
 
 fn stats(path: PathBuf) -> Result<Stats, String> {
-    mememory::Store::open_read(path).and_then(|s| Ok(Stats { lines: s.stats()?, days: s.usage_days()? })).map_err(|e| format!("{e:#}"))
+    mememory::Store::open_read(path).and_then(|s| s.stats_with_days()).map(|(lines, days)| Stats { lines, days }).map_err(|e| format!("{e:#}"))
 }
 
 const CHART_H: f32 = 96.0;
 
-/// Use per day as bars, every day since the first; past 120 days each bar is a week.
+/// Use per day as bars, every day since the first, in at most 160 bars: a bar is a day, a week, 30 days, 91 days
+/// or a year.
 fn usage_chart(days: &[(String, u64)], t: Theme, dark: bool) -> El {
-    let step = if days.len() > 120 { 7 } else { 1 };
+    let (step, unit) = [(1, "day"), (7, "week"), (30, "30 days"), (91, "91 days"), (365, "year")].into_iter()
+        .find(|(n, _)| days.len().div_ceil(*n) <= 160).unwrap_or((days.len().div_ceil(160), "bar"));
     let bars: Vec<(&str, u64)> = days.chunks(step).map(|c| (c[0].0.as_str(), c.iter().map(|d| d.1).sum())).collect();
     let most = bars.iter().map(|b| b.1).max().unwrap_or(0).max(1);
-    let unit = if step == 1 { "day" } else { "week" };
     let mut chart = row().key("usage-chart").role("img")
         .label(format!("Uses per {unit}, {} to {}, most {most}", days[0].0, days[days.len() - 1].0))
-        .w_full().h(CHART_H).gap(2.0).items_end();
+        .w_full().h(CHART_H).gap(if bars.len() > 60 { 1.0 } else { 2.0 }).items_end();
     for (start, n) in &bars {
         let h = if *n == 0 { 1.0 } else { (CHART_H * *n as f32 / most as f32).max(3.0) };
         chart = chart.child(el().key(format!("bar-{start}")).grow(1.0).h(h).radius(radius::SM)

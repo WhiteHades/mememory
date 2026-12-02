@@ -1370,15 +1370,22 @@ impl Store {
         Ok(n)
     }
 
-    pub fn stats(&self) -> Result<Vec<String>> {
+    pub fn stats(&self) -> Result<Vec<String>> { Ok(self.stats_with_days()?.0) }
+
+    /// `stats`, plus lifetime use per day from the same read, so the two always agree.
+    pub fn stats_with_days(&self) -> Result<(Vec<String>, Vec<(String, u64)>)> {
         let mut stmt = self.conn.prepare("SELECT kind, sum(valid_to IS NULL), count(*) FROM memories GROUP BY kind ORDER BY kind")?;
         let mut out: Vec<String> = stmt.query_map([], |r| Ok(format!("{:<10} {:>7} current {:>9} total", r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let (events, links, bytes): (i64, i64, i64) = self.conn.query_row(
             "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM links), (SELECT page_count * page_size FROM pragma_page_count, pragma_page_size)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         out.push(format!("events {events}, links {links}, {} KB, {}", bytes / 1024, self.path.display()));
-        match self.usage() { Ok(u) => out.extend(u), Err(e) => out.push(format!("usage unreadable: {e}")) }
-        Ok(out)
+        let mut days = Vec::new();
+        match self.usage_totals() {
+            Ok(t) => { out.extend(t.lines()); days = t.per_day()? }
+            Err(e) => out.push(format!("usage unreadable: {e}")),
+        }
+        Ok((out, days))
     }
 
     fn usage_path(&self, suffix: &str) -> PathBuf { let mut p = self.path.clone().into_os_string(); p.push(suffix); PathBuf::from(p) }
@@ -1479,50 +1486,8 @@ impl Store {
         Ok(())
     }
 
-    /// Usage for all time and for the last 7 days: how often each action ran, how many memories it touched, and
-    /// how often a memory that recall or search showed was opened with show within a day; then each month. Reads
-    /// the small totals file and the logs not yet folded, about two days of lines however long the store is used.
-    /// Lifetime usage per day up to today, oldest first, at least the last 30 days, with days of no use as zero:
-    /// (day, times any action ran).
-    pub fn usage_days(&self) -> Result<Vec<(String, u64)>> {
-        let t = self.usage_totals()?;
-        let mut per: std::collections::BTreeMap<&str, u64> = Default::default();
-        for ((day, _), c) in &t.days { *per.entry(day.as_str()).or_default() += c[0] }
-        let Some((&first, _)) = per.first_key_value() else { return Ok(Vec::new()) };
-        let end = parse_time(&fmt_time(now())[..10])?;
-        let mut at = parse_time(first)?.min(end - 29 * 86_400);
-        let mut out = Vec::new();
-        while at <= end {
-            let day = fmt_time(at)[..10].to_string();
-            out.push((day.clone(), per.get(day.as_str()).copied().unwrap_or(0)));
-            at += 86_400;
-        }
-        Ok(out)
-    }
-
-    fn usage(&self) -> Result<Vec<String>> {
-        let t = self.usage_totals()?;
-        if t.days.is_empty() { return Ok(Vec::new()) }
-        let week = fmt_time(now() - 6 * 86_400)[..10].to_string();
-        let sum = |since: &str| {
-            let mut s: std::collections::BTreeMap<&str, [u64; 4]> = Default::default();
-            for ((day, what), c) in &t.days { if day.as_str() >= since { for (a, b) in s.entry(what.as_str()).or_default().iter_mut().zip(c) { *a += b } } }
-            s
-        };
-        let line = |label: String, s: &std::collections::BTreeMap<&str, [u64; 4]>| {
-            let counts = s.iter().map(|(w, c)| if c[1] > 0 { format!("{w} {} ({} memories)", c[0], c[1]) } else { format!("{w} {}", c[0]) }).collect::<Vec<_>>().join(", ");
-            let opened = ["recall", "search"].iter().filter_map(|w| s.get(w).filter(|c| c[2] > 0).map(|c| format!("{w} {} of {} opened ({:.0}%)", c[3], c[2], 100.0 * c[3] as f64 / c[2] as f64))).collect::<Vec<_>>();
-            format!("{label}: {counts}{}", if opened.is_empty() { String::new() } else { format!("; {}", opened.join(", ")) })
-        };
-        let first = t.days.keys().next().map(|k| k.0.clone()).unwrap_or_default();
-        let mut out = vec![line(format!("usage since {first}"), &sum("")), line("last 7 days".into(), &sum(&week))];
-        let mut months: std::collections::BTreeMap<&str, std::collections::BTreeMap<&str, u64>> = Default::default();
-        for ((day, what), c) in &t.days { *months.entry(&day[..7]).or_default().entry(what.as_str()).or_default() += c[0] }
-        if months.len() > 1 { out.extend(months.iter().map(|(m, c)| format!("  {m}: {}", c.iter().map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")))) }
-        Ok(out)
-    }
-
-    /// Every use ever counted: the folded totals plus the logs not folded yet.
+    /// Every use ever counted: the small totals file plus the logs not folded yet, about two days of lines
+    /// however long the store is used.
     fn usage_totals(&self) -> Result<Usage> {
         // Under the fold lock, so a fold never removes a log between reading the totals and reading the logs.
         let lock = fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(no_wait()).open(self.usage_path(".usage.lock"))?;
@@ -1605,6 +1570,46 @@ impl<'a> Shows<'a> {
 struct Usage { folded: Vec<String>, days: std::collections::BTreeMap<(String, String), [u64; 4]>, raw: Vec<UseLine> }
 
 impl Usage {
+    /// Use for all time and for the last 7 days: how often each action ran, how many memories it touched, and
+    /// how often a memory that recall or search showed was opened with show within a day; then each month.
+    fn lines(&self) -> Vec<String> {
+        let t = self;
+        if t.days.is_empty() { return Vec::new() }
+        let week = fmt_time(now() - 6 * 86_400)[..10].to_string();
+        let sum = |since: &str| {
+            let mut s: std::collections::BTreeMap<&str, [u64; 4]> = Default::default();
+            for ((day, what), c) in &t.days { if day.as_str() >= since { for (a, b) in s.entry(what.as_str()).or_default().iter_mut().zip(c) { *a += b } } }
+            s
+        };
+        let line = |label: String, s: &std::collections::BTreeMap<&str, [u64; 4]>| {
+            let counts = s.iter().map(|(w, c)| if c[1] > 0 { format!("{w} {} ({} memories)", c[0], c[1]) } else { format!("{w} {}", c[0]) }).collect::<Vec<_>>().join(", ");
+            let opened = ["recall", "search"].iter().filter_map(|w| s.get(w).filter(|c| c[2] > 0).map(|c| format!("{w} {} of {} opened ({:.0}%)", c[3], c[2], 100.0 * c[3] as f64 / c[2] as f64))).collect::<Vec<_>>();
+            format!("{label}: {counts}{}", if opened.is_empty() { String::new() } else { format!("; {}", opened.join(", ")) })
+        };
+        let first = t.days.keys().next().map(|k| k.0.clone()).unwrap_or_default();
+        let mut out = vec![line(format!("usage since {first}"), &sum("")), line("last 7 days".into(), &sum(&week))];
+        let mut months: std::collections::BTreeMap<&str, std::collections::BTreeMap<&str, u64>> = Default::default();
+        for ((day, what), c) in &t.days { *months.entry(&day[..7]).or_default().entry(what.as_str()).or_default() += c[0] }
+        if months.len() > 1 { out.extend(months.iter().map(|(m, c)| format!("  {m}: {}", c.iter().map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")))) }
+        out
+    }
+
+    /// Use per day up to today, oldest first, at least the last 30 days, idle days as zero: (day, times any
+    /// action ran). Empty before the first use.
+    fn per_day(&self) -> Result<Vec<(String, u64)>> {
+        let mut per: std::collections::BTreeMap<&str, u64> = Default::default();
+        for ((day, _), c) in &self.days { *per.entry(day.as_str()).or_default() += c[0] }
+        let Some((&first, _)) = per.first_key_value() else { return Ok(Vec::new()) };
+        let end = parse_time(&fmt_time(now())[..10])?;
+        let mut at = parse_time(first)?.min(end - 29 * 86_400);
+        let mut out = Vec::new();
+        while at <= end {
+            let day = fmt_time(at)[..10].to_string();
+            out.push((day.clone(), per.get(day.as_str()).copied().unwrap_or(0)));
+            at += 86_400;
+        }
+        Ok(out)
+    }
     /// Rows that do not parse are skipped, so a damaged file loses those counts, never the rest.
     fn read(text: &str) -> Self {
         let mut u = Usage::default();

@@ -125,6 +125,9 @@ pub fn label(name: Option<String>, id: i64) -> String { name.unwrap_or_else(|| h
 
 pub fn esc(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }
 
+/// Uses per day, oldest first: (YYYY-MM-DD, count).
+pub type DayCounts = Vec<(String, u64)>;
+
 pub fn hex_id(id: i64) -> String { format!("{id:012x}") }
 fn home() -> PathBuf { PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())) }
 /// An XDG base directory: the variable when set, else the fallback under HOME.
@@ -1373,7 +1376,7 @@ impl Store {
     pub fn stats(&self) -> Result<Vec<String>> { Ok(self.stats_with_days()?.0) }
 
     /// `stats`, plus lifetime use per day from the same read, so the two always agree.
-    pub fn stats_with_days(&self) -> Result<(Vec<String>, Vec<(String, u64)>)> {
+    pub fn stats_with_days(&self) -> Result<(Vec<String>, DayCounts)> {
         let mut stmt = self.conn.prepare("SELECT kind, sum(valid_to IS NULL), count(*) FROM memories GROUP BY kind ORDER BY kind")?;
         let mut out: Vec<String> = stmt.query_map([], |r| Ok(format!("{:<10} {:>7} current {:>9} total", r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -1596,7 +1599,7 @@ impl Usage {
 
     /// Use per day up to today, oldest first, at least the last 30 days, idle days as zero: (day, times any
     /// action ran). Empty before the first use.
-    fn per_day(&self) -> Result<Vec<(String, u64)>> {
+    fn per_day(&self) -> Result<DayCounts> {
         let mut per: std::collections::BTreeMap<&str, u64> = Default::default();
         for ((day, _), c) in &self.days { *per.entry(day.as_str()).or_default() += c[0] }
         let Some((&first, _)) = per.first_key_value() else { return Ok(Vec::new()) };

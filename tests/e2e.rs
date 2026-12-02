@@ -1,9 +1,13 @@
 // End to end check for the mememory binary in an isolated database.
 use std::process::Command;
 
+/// The binary under test: MEM_TEST_BIN when set (an optimized build checked by a fast debug test build), else cargo's own.
+fn bin() -> String {
+    std::env::var("MEM_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_mememory").to_string())
+}
+
 fn mem(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
-    let bin = env!("CARGO_BIN_EXE_mememory").to_string();
-    let out = Command::new(bin)
+    let out = Command::new(bin())
         .args(args)
         .env("MEM_DB", dir.join("m.db"))
         .env("MEM_KEY", dir.join("key"))
@@ -91,7 +95,7 @@ fn end_to_end() {
 
     ok(&dir, &["tag", "status-update", "team"]);
     // Concurrent writers queue on the write lock: one current version survives and the log verifies.
-    let kids: Vec<_> = (0..4).map(|i| Command::new(env!("CARGO_BIN_EXE_mememory")).args(["update", "status-update", "--body", &format!("v{i}")])
+    let kids: Vec<_> = (0..4).map(|i| Command::new(bin()).args(["update", "status-update", "--body", &format!("v{i}")])
         .env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key")).stdout(std::process::Stdio::null()).spawn().unwrap()).collect();
     for mut k in kids { assert!(k.wait().unwrap().success(), "every concurrent update succeeds"); }
     assert!(ok(&dir, &["search", "--kind", "feedback"]).lines().count() == 1, "one current version");
@@ -148,7 +152,7 @@ fn shared_folders() {
     std::fs::write(claude.join("settings.json"), "{\"model\": \"x\"}").unwrap();
     std::fs::write(claude.join(".claude.json"), "{\"numStartups\": 3}").unwrap();
     let run = |args: &[&str], stdin: Option<&str>| -> String {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_mememory"));
+        let mut c = Command::new(bin());
         c.args(args).env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key")).env("MEM_ACTOR", "e2e")
             .env("MEM_CLAUDE_DIRS", &claude).env("CLAUDE_CONFIG_DIR", &claude).env("MEM_NO_VECTORS", "1").env("MEM_MODELS", dir.join("none"))
             .env("MEM_CODEX_CONFIG", dir.join("codex.toml")).env("MEM_OPENCODE_CONFIG", dir.join("opencode.json"))
@@ -266,7 +270,7 @@ fn isolated_start() {
     let dir = std::env::temp_dir().join(format!("mem-e2e-iso-{}", std::process::id()));
     let claude = dir.join("claude");
     std::fs::create_dir_all(&claude).unwrap();
-    let mut c = Command::new(env!("CARGO_BIN_EXE_mememory"));
+    let mut c = Command::new(bin());
     c.arg("hook").env("MEM_DB", dir.join("m.db")).env("MEM_KEY", dir.join("key")).env("MEM_NO_VECTORS", "1")
         .env("CLAUDE_CONFIG_DIR", &claude).env_remove("MEM_CLAUDE_DIRS").stdin(std::process::Stdio::piped());
     let mut child = c.spawn().unwrap();

@@ -281,7 +281,8 @@ impl Store {
             .with_context(|| format!("no store at {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version == VERSION, "{}: schema version {version}, this build reads {VERSION}; run any mememory command once to upgrade it", path.display());
+        ensure!(version == VERSION, "{}: schema version {version}, this build reads {VERSION}; {}", path.display(),
+            if version < VERSION { "run any mememory command once to upgrade it" } else { "use a build as new as the store" });
         Ok(Store { conn, path, key_path: key_path(), embedder: None, scopes: None, warm: false })
     }
 

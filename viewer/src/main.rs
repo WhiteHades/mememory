@@ -167,7 +167,8 @@ fn list(s: &State, t: Theme, dark: bool) -> El {
 fn chip(kind: Option<String>, n: usize, on: bool, t: Theme, dark: bool) -> El {
     let key = kind.as_ref().map_or("all-kinds".into(), |k| format!("kind-{k}"));
     let label = kind.clone().unwrap_or_else(|| "all".into());
-    row().key(key).role("button").label(label.clone()).checked(on).focusable(true).h(26.0).px(10.0).gap(6.0).center_y()
+    let name = if kind.is_some() { format!("kind {label}") } else { "all kinds".into() };
+    row().key(key).role("button").label(name).checked(on).focusable(true).h(26.0).px(10.0).gap(6.0).center_y()
         .radius(13.0).fill(if on { tok::accent(0, dark).alpha(0.18) } else { t.card })
         .child(text(label).font(type_::LABEL).color(if on { tok::accent(0, dark) } else { t.text }))
         .child(text(n.to_string()).font(type_::LABEL).color(t.text_secondary))
@@ -304,7 +305,8 @@ fn main() {
         }
         if let Some(r) = s.stats_load.take() { s.stats = r; changed = true }
         if let Some((id, r)) = s.show.take() {
-            if s.selected.as_deref() == Some(id.as_str()) { s.detail = Some((id, r)); changed = true }
+            let fresh = (id, r);
+            if s.selected.as_ref() == Some(&fresh.0) && s.detail.as_ref() != Some(&fresh) { s.detail = Some(fresh); changed = true }
         }
         changed
     });

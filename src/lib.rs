@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -105,6 +106,7 @@ const QUICK_EMBED: usize = 8;
 pub struct Store {
     conn: Connection,
     pub path: PathBuf,
+    canonical_path: PathBuf,
     key_path: PathBuf,
     /// Loaded on first meaning search; None inside when the model is not installed.
     embedder: Option<Option<semantic::Embedder>>,
@@ -283,6 +285,7 @@ impl Store {
             }
         }
         let conn = Connection::open(&path)?;
+        let canonical_path = fs::canonicalize(conn.path().filter(|s| !s.is_empty()).map(Path::new).unwrap_or(&path))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         // Turning a new file into WAL needs it to itself, and SQLite answers busy at once instead of waiting, so wait
         // here (within the same 10 s) while other processes open the same new store.
@@ -327,20 +330,23 @@ impl Store {
         }
         // Meaning-search vectors: a cache outside the signed log, rebuilt from current memories.
         conn.execute_batch("CREATE TABLE IF NOT EXISTS vectors(id INTEGER PRIMARY KEY, v BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS vector_state(k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;")?;
-        Ok(Store { conn, path, key_path: key_path(), embedder: None, scopes: None, warm: false })
+            CREATE TABLE IF NOT EXISTS vector_state(k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS queue_receipts(hash BLOB PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS queue_receipts_seq ON queue_receipts(seq);")?;
+        Ok(Store { conn, canonical_path, path, key_path: key_path(), embedder: None, scopes: None, warm: false })
     }
 
     /// Open an existing store for reading only: nothing is created, migrated or written, and a store at another
     /// schema version is refused. For tools that only look, such as the viewer.
     pub fn open_read(path: PathBuf) -> Result<Self> {
-        let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        let canonical_path = fs::canonicalize(&path).with_context(|| format!("no store at {}", path.display()))?;
+        let conn = Connection::open_with_flags(&canonical_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .with_context(|| format!("no store at {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(version == VERSION, "{}: schema version {version}, this build reads {VERSION}; {}", path.display(),
             if version < VERSION { "run any mememory command once to upgrade it" } else { "use a build as new as the store" });
-        Ok(Store { conn, path, key_path: key_path(), embedder: None, scopes: None, warm: false })
+        Ok(Store { conn, canonical_path, path, key_path: key_path(), embedder: None, scopes: None, warm: false })
     }
 
     /// The signing key. Created atomically on first use of an empty log; never regenerated for an existing one.
@@ -414,8 +420,7 @@ impl Store {
     /// The latest (seq, head) is also kept outside the database, so swapping the
     /// file for an older copy is detected.
     fn anchor_path(&self) -> PathBuf {
-        let full = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-        self.key_path.with_file_name(format!("anchor-{}", hex(&Sha256::digest(full.to_string_lossy().as_bytes())[..6])))
+        self.key_path.with_file_name(format!("anchor-{}", hex(&Sha256::digest(self.canonical_path.to_string_lossy().as_bytes())[..6])))
     }
 
     /// Run `plan` under the write lock; when it returns an event, sign, append and apply it.
@@ -425,9 +430,9 @@ impl Store {
         ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
         let key = self.key()?;
         let anchor = self.anchor_path();
-        let spool = self.spool_dir();
         let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(anchor.with_extension("lock"))?;
         lock.lock()?;
+        let queues = [self.queue_dir(&self.path), self.queue_dir(&self.canonical_path)];
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (last, cur): (i64, Option<Vec<u8>>) = tx.query_row("SELECT (SELECT coalesce(max(seq), 0) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         match read_anchor(&anchor)? {
@@ -437,37 +442,41 @@ impl Store {
             None if last == 0 => write_private(&anchor, format!("0 {GENESIS}\n").as_bytes(), true)?,
             None => {}
         }
-        let drained = Self::drain_into(&tx, &key, &spool)?;
-        let plan = plan(&tx)?;
-        let mut last = drained.last().map(|d| (d.0, d.1));
-        let mut seq = None;
-        if let Some((op, body)) = plan {
+        let drained = Self::drain_into(&tx, &key, &queues)?;
+        let signed = if let Some((op, body)) = plan(&tx)? {
             let at = now();
             let (s, head) = append(&tx, &key, actor, op, &body, at)?;
             apply(&tx, s, at, op, &body, true)?;
-            last = Some((s, head));
-            seq = Some(s);
-        }
-        let Some((s, head)) = last else { return Ok(None) };
+            Some((s, head))
+        } else { None };
+        let last = match signed {
+            None if !drained.is_empty() => Some(tx.query_row("SELECT max(seq), (SELECT v FROM meta WHERE k='head') FROM events",
+                [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, [u8; 32]>(1)?)))?),
+            _ => signed,
+        };
         tx.commit()?;
-        write_private(&anchor, format!("{s} {}\n", hex(&head)).as_bytes(), true)?;
-        for (_, _, file) in drained { let _ = fs::remove_file(file); }
-        Ok(seq)
+        if let Some((s, head)) = last { write_private(&anchor, format!("{s} {}\n", hex(&head)).as_bytes(), true)?; }
+        for file in drained { let _ = fs::remove_file(file); }
+        Ok(signed.map(|(seq, _)| seq))
     }
 
     /// Where auto logged events wait to be signed: one small file each, in a folder named after the whole
     /// database file name, so `notes.db` and `notes.sqlite` never share a queue.
-    fn spool_dir(&self) -> PathBuf { let mut p = self.path.clone().into_os_string(); p.push(".spool"); PathBuf::from(p) }
+    fn queue_dir(&self, db: &Path) -> PathBuf { let mut p = db.as_os_str().to_owned(); p.push(".spool"); PathBuf::from(p) }
 
     /// Queue an auto logged event without signing or syncing it, so a hook returns at once. It is signed,
-    /// with its id and time kept, in the same transaction as the next write or session start. A file is
+    /// with its time kept, in the same transaction as the next write or session start. A file is
     /// written under a dot name and renamed, so a reader never sees half of it.
     pub fn spool(&self, actor: &str, f: Fields) -> Result<()> {
         ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
         let rec = record(&self.conn, f)?;
-        let dir = self.spool_dir();
+        let dir = self.queue_dir(&self.canonical_path);
+        // A queue reached through a link could be another store's; the caller writes directly instead.
+        ensure!(fs::symlink_metadata(&dir).map_or(true, |m| m.is_dir()), "{} is not a queue folder", dir.display());
         private_dir(&dir)?;
-        let name = format!("{:020}-{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(), hex_id(rec["id"].as_i64().unwrap_or(0)));
+        let mut nonce = [0u8; 16];
+        fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        let name = format!("{:020}-{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(), hex(&nonce));
         let tmp = dir.join(format!(".{name}"));
         fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(json!({"actor": actor, "at": now(), "rec": rec}).to_string().as_bytes())?;
         fs::rename(tmp, dir.join(name))?;
@@ -477,37 +486,63 @@ impl Store {
     /// Sign every queued event now (session start does this, so the log is current for the session).
     pub fn drain(&mut self, actor: &str) -> Result<()> { self.commit(actor, |_| Ok(None)).map(|_| ()) }
 
-    /// Append the queued events in time order. One already in the log (a crash after commit but before
-    /// the files went) is skipped by its id. Returns (seq, head, file) for each file to remove after commit.
-    fn drain_into(tx: &Connection, key: &[u8], dir: &Path) -> Result<Vec<(i64, [u8; 32], PathBuf)>> {
-        let mut files: Vec<PathBuf> = match fs::read_dir(dir) {
-            Ok(rd) => rd.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).map(|e| e.path()).collect(),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        files.sort();
+    /// Append the queued events in time order. Skip a signed event left in the queue after a crash.
+    /// Return the files to remove after commit.
+    fn drain_into(tx: &Connection, key: &[u8], queues: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for dir in queues {
+            // Only a real folder is a queue: not a link, which could lead to another store's queue, nor a file.
+            // One that cannot be read waits for a later write rather than blocking this one.
+            if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) { continue }
+            let Ok(dir) = fs::canonicalize(dir) else { continue };
+            if dirs.contains(&dir) { continue }
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                // Other files someone keeps in the folder are left alone.
+                if let Some(digits) = queued_name(name.as_bytes()) { files.push((digits, name, entry.path())); }
+            }
+            dirs.push(dir);
+        }
+        files.sort_unstable();
+        let before: i64 = tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))?;
         let mut out = Vec::new();
-        let mut head: Option<[u8; 32]> = None;
-        for file in files {
-            // A file that is not a queued event is set aside under a hidden name, so it never blocks a write.
-            let parsed = fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .filter(|v| v["rec"]["kind"] == "event" && v["actor"].as_str().is_some_and(valid_word) && v["rec"]["id"].is_i64());
-            let Some(v) = parsed else {
-                let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let _ = fs::rename(&file, file.with_file_name(format!(".bad-{name}")));
-                continue;
-            };
-            let (actor, at, rec) = (v["actor"].as_str().unwrap_or("?"), v["at"].as_i64().unwrap_or_else(now), &v["rec"]);
-            let id = rec["id"].as_i64().unwrap_or(0);
-            if tx.query_row("SELECT 1 FROM memories WHERE id=?1", [id], |_| Ok(())).optional()?.is_some() {
-                let last: (i64, Vec<u8>) = tx.query_row("SELECT (SELECT max(seq) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                out.push((last.0, head.unwrap_or_else(|| last.1.try_into().unwrap_or([0; 32])), file));
+        for (_, name, file) in files {
+            // A file that cannot be read now waits in place for a later drain.
+            let Ok(bytes) = fs::read(&file) else { continue };
+            // A receipt names the file and its content, and stays valid when the store and its queue move.
+            let mut h = Sha256::new();
+            h.update(name.as_bytes());
+            h.update([0]);
+            h.update(&bytes);
+            let receipt = &h.finalize()[..16];
+            if tx.prepare_cached("SELECT 1 FROM queue_receipts WHERE hash=?1")?.exists([receipt])? {
+                out.push(file);
                 continue;
             }
-            let (seq, h) = append(tx, key, actor, "add", rec, at)?;
-            apply(tx, seq, at, "add", rec, true)?;
-            head = Some(h);
-            out.push((seq, h, file));
+            // A queued event that does not parse is set aside under a hidden name, never over another file.
+            let parsed = serde_json::from_slice::<Value>(&bytes).ok()
+                .filter(|v| v["rec"]["kind"] == "event" && v["actor"].as_str().is_some_and(valid_word) && v["rec"]["id"].is_i64() && v["at"].is_i64());
+            let Some(mut v) = parsed else {
+                if fs::hard_link(&file, file.with_file_name(format!(".bad-{}", name.to_string_lossy()))).is_ok() { let _ = fs::remove_file(&file); }
+                continue;
+            };
+            let mut rec = v["rec"].take();
+            let actor = v["actor"].as_str().unwrap();
+            let at = v["at"].as_i64().unwrap();
+            // A build without receipts may have signed the file and left it behind.
+            let seq = match signed_by_older_build(tx, &rec, actor, at, before)? {
+                Some(seq) => seq,
+                None => {
+                    assign_id(tx, &mut rec, false)?;
+                    let (seq, _) = append(tx, key, actor, "add", &rec, at)?;
+                    apply(tx, seq, at, "add", &rec, true)?;
+                    seq
+                }
+            };
+            tx.prepare_cached("INSERT INTO queue_receipts(hash, seq) VALUES (?1, ?2)")?.execute(params![receipt, seq])?;
+            out.push(file);
         }
         Ok(out)
     }
@@ -515,14 +550,10 @@ impl Store {
     pub fn add(&mut self, actor: &str, f: Fields) -> Result<(i64, bool)> {
         let mut id = 0;
         let seq = self.commit(actor, |tx| {
-            let rec = record(tx, f)?;
-            id = rec["id"].as_i64().unwrap();
-            if let Some((kind, title, seq)) = tx.query_row("SELECT kind, title, seq FROM memories WHERE id=?1", [id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))).optional()? {
-                let old = memory_record(tx, id, seq)?;
-                ensure!(kind == rec["kind"] && title == rec["title"] && old["body"] == rec["body"], "id {} collides with a different memory", hex_id(id));
-                return Ok(None);
-            }
+            let mut rec = record(tx, f)?;
+            let (assigned, exists) = assign_id(tx, &mut rec, true)?;
+            id = assigned;
+            if exists { return Ok(None) }
             Ok(Some(("add", rec)))
         })?;
         Ok((id, seq.is_some()))
@@ -539,18 +570,19 @@ impl Store {
             let prev = memory_record(tx, old, seq)?;
             let mut all_tags: Vec<String> = tags.split(' ').filter(|t| !t.is_empty()).map(str::to_string).collect();
             all_tags.extend(f.tags.iter().cloned());
-            let rec = record(tx, Fields {
+            let mut rec = record(tx, Fields {
                 kind: f.kind.or(Some(kind)), name: f.name.or(name), title: f.title.or(Some(title)),
                 body: f.body.or_else(|| prev["body"].as_str().map(str::to_string)),
                 source: f.source.or_else(|| prev["source"].as_str().map(str::to_string)),
                 tags: all_tags, links: f.links, valid_from: f.valid_from,
             })?;
-            id = rec["id"].as_i64().unwrap();
+            let (assigned, exists) = assign_id(tx, &mut rec, true)?;
+            id = assigned;
             if id == old {
                 ensure!(!meta, "title, body and kind are unchanged; a new version needs one of them to change (tags: `mem tag`, links: `mem link`)");
                 return Ok(None);
             }
-            if tx.query_row("SELECT 1 FROM memories WHERE id=?1", [id], |_| Ok(())).optional()?.is_some() { return Err(Identical(id).into()) }
+            if exists { return Err(Identical(id).into()) }
             Ok(Some(("supersede", json!({"old": old, "new": rec}))))
         })?;
         Ok(id)
@@ -1786,6 +1818,41 @@ fn index(conn: &Connection, id: i64, kind: &str, title: &str, body: &str, tags: 
     if replace { conn.prepare_cached(&format!("DELETE FROM {table} WHERE rowid=?1"))?.execute([id])?; }
     conn.prepare_cached(&format!("INSERT INTO {table}(rowid, title, body, tags, name) VALUES (?1,?2,?3,?4,?5)"))?.execute(params![id, title, body, tags, name.unwrap_or("")])?;
     Ok(())
+}
+
+/// The event an older build signed for this queued file before a crash left the file behind: one at its exact
+/// requested ID (those builds never moved an ID), signed before this drain, matching it, and not already
+/// claimed by another queued file's receipt.
+fn signed_by_older_build(conn: &Connection, rec: &Value, actor: &str, at: i64, before: i64) -> Result<Option<i64>> {
+    let found: Option<(i64, Vec<u8>)> = conn.prepare_cached("SELECT e.seq, e.body FROM memories m JOIN events e ON e.seq=m.seq
+        WHERE m.id=?1 AND e.op='add' AND e.actor=?2 AND e.at=?3 AND e.seq<=?4 AND NOT EXISTS (SELECT 1 FROM queue_receipts WHERE seq=e.seq)")?
+        .query_row(params![rec["id"].as_i64(), actor, at, before], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((seq, body)) = found else { return Ok(None) };
+    Ok((serde_json::from_slice::<Value>(&unpack(&body)?)? == *rec).then_some(seq))
+}
+
+/// A file name the queue writes: at least 20 digits of time, a dash, then 32 hex digits (12 from older
+/// builds). Returns the digit count, so names sort in time order.
+fn queued_name(name: &[u8]) -> Option<usize> {
+    let digits = name.iter().take_while(|b| b.is_ascii_digit()).count();
+    let hex = &name[digits..];
+    (digits >= 20 && hex.first() == Some(&b'-') && matches!(hex.len() - 1, 12 | 32)
+        && hex[1..].iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))).then_some(digits)
+}
+
+/// Choose an ID under the write lock. Foreground writes can reuse an identical memory.
+fn assign_id(conn: &Connection, rec: &mut Value, reuse_identical: bool) -> Result<(i64, bool)> {
+    let mut id = rec["id"].as_i64().context("memory without id")?;
+    let mut lookup = conn.prepare_cached("SELECT seq FROM memories WHERE id=?1")?;
+    while let Some(seq) = lookup.query_row([id], |r| r.get(0)).optional()? {
+        if reuse_identical {
+            let stored = memory_record(conn, id, seq)?;
+            if ["kind", "title", "body"].iter().all(|&field| stored[field] == rec[field]) { return Ok((id, true)) }
+        }
+        id = id.wrapping_add(1) & 0xffff_ffff_ffff;
+        rec["id"] = id.into();
+    }
+    Ok((id, false))
 }
 
 /// Validate fields and build the stored record, with an id derived from kind, title and body.

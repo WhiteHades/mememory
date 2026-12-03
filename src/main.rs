@@ -220,7 +220,11 @@ fn clean(text: &str, max: usize) -> Option<String> {
 }
 
 fn log_event(actor: &str, title: String, body: String, source: String, tags: Vec<String>) -> Result<()> {
-    Store::open()?.spool(actor, Fields { kind: Some("event".into()), title: Some(title), body: Some(body), source: Some(source), tags, ..Default::default() })
+    let mut store = Store::open()?;
+    let f = Fields { kind: Some("event".into()), title: Some(title), body: Some(body), source: Some(source), tags, ..Default::default() };
+    // When the queue cannot take it, sign the event now rather than lose it.
+    if store.spool(actor, f.clone()).is_err() { store.add(actor, f)?; }
+    Ok(())
 }
 
 fn hook(actor: &str) -> Result<()> {

@@ -22,6 +22,9 @@ const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passa
 /// Weight of the keyword ranking against the meaning ranking in the fusion.
 /// Measured on 38 queries over a real 99-entry memory set (MRR 0.72 keyword only, 0.94 fused).
 pub const KEYWORD_WEIGHT: f64 = 0.35;
+/// In fused search, meaning matches more than this far below the best one are left out.
+/// Chosen on LoCoMo conversations 0 to 4 and checked on the rest, on LongMemEval-S and on the 38 queries.
+pub const MEANING_SPREAD: f32 = 0.10;
 
 const D: usize = 384;
 const FF: usize = 1536;

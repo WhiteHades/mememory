@@ -43,7 +43,7 @@ fn end_to_end() {
     assert!(shown.contains("relates from"), "incoming link kept: {shown}");
     ok(&dir, &["show", "status-update"]);
     let stats = ok(&dir, &["stats"]);
-    assert!(stats.contains("last 7 days: ") && stats.contains("search 2 (4 memories)") && stats.contains("search 4 of 4 opened"), "every search counted: {stats}");
+    assert!(stats.contains("last 7 days: ") && stats.contains("search 2 (3 memories)") && stats.contains("search 3 of 3 opened"), "every search counted: {stats}");
     // Past 64 KB the log is sealed; a sealed log over two days old folds into lifetime totals, and stats count
     // the totals, the sealed logs and the live one alike. A malformed line is skipped, never miscounted.
     let log = dir.join("m.db.usage");
@@ -56,12 +56,12 @@ fn end_to_end() {
     ok(&dir, &["show", "deploy-notes"]);
     assert!(!sealed.exists() && dir.join("m.db.usage-total").exists() && !log.exists(), "old log folded, live log sealed");
     let stats = ok(&dir, &["stats"]);
-    assert!(stats.contains(": search 3000, show 3000") && stats.contains("search 3002 (3004 memories)") && stats.contains("search 3004 of 3004 opened"), "lifetime kept: {stats}");
+    assert!(stats.contains(": search 3000, show 3000") && stats.contains("search 3002 (3003 memories)") && stats.contains("search 3003 of 3003 opened"), "lifetime kept: {stats}");
     assert_eq!(stats, ok(&dir, &["stats"]), "stats are stable");
     // A log an earlier build sealed as `.usage.old` and never folded still counts.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     std::fs::write(dir.join("m.db.usage.old"), format!("{now} search {id}\n")).unwrap();
-    assert!(ok(&dir, &["stats"]).contains("search 3003 (3005 memories)"), "the earlier sealed log counts");
+    assert!(ok(&dir, &["stats"]).contains("search 3003 (3004 memories)"), "the earlier sealed log counts");
     // Once that build recorded the log's hash in the totals, it was counted: it never counts twice.
     use sha2::Digest;
     let total = dir.join("m.db.usage-total");
@@ -69,7 +69,7 @@ fn end_to_end() {
     let t = std::fs::read_to_string(&total).unwrap();
     let (head, rest) = t.split_once("\nfolded").unwrap();
     std::fs::write(&total, format!("{head}\nfolded {hash}{rest}")).unwrap();
-    assert!(ok(&dir, &["stats"]).contains("search 3002 (3004 memories)"), "a log the totals hold is not counted again");
+    assert!(ok(&dir, &["stats"]).contains("search 3002 (3003 memories)"), "a log the totals hold is not counted again");
     // This build folds such a log under the same hash, so a fold stopped before the removal never counts it twice.
     let old_log = format!("{t0} search {id}\n");
     std::fs::write(dir.join("m.db.usage.old"), &old_log).unwrap();

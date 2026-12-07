@@ -627,7 +627,10 @@ impl Store {
         let Ok(q) = self.sync_vectors(false, QUICK_EMBED).and_then(|_| self.embedder().context("model unloaded")?.query(query)) else {
             return Ok(keyword.into_iter().take(limit).collect());
         };
-        let eligible = self.nearest(&q, kind, tag, 20, f32::MIN)?;
+        let mut eligible = self.nearest(&q, kind, tag, 20, f32::MIN)?;
+        // A meaning match far below the best one is noise that would crowd out a strong keyword match.
+        let floor = eligible.first().map_or(f32::MIN, |best| best.1 - semantic::MEANING_SPREAD);
+        eligible.retain(|candidate| candidate.1 >= floor);
         let mut fused: std::collections::HashMap<i64, (f64, Hit)> = std::collections::HashMap::new();
         for (rank, h) in keyword.into_iter().enumerate() { fused.entry(h.id).or_insert((0.0, h)).0 += semantic::KEYWORD_WEIGHT / (61.0 + rank as f64) }
         for (rank, (h, _)) in eligible.into_iter().take(20).enumerate() { fused.entry(h.id).or_insert((0.0, h)).0 += 1.0 / (61.0 + rank as f64) }

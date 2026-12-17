@@ -11,7 +11,19 @@
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-server-ff8338?style=flat-square" alt="MCP server"></a>
 </p>
 
-<p align="center"><a href="assets/demo.png"><img src="assets/demo.png" alt="A brief, a search by meaning, a memory with its earlier version, and a verified history" width="900"></a></p>
+<p align="center">
+  <a href="assets/mememory.mp4?raw=true">
+    <picture>
+      <source media="(prefers-reduced-motion: no-preference)" type="image/avif" srcset="assets/mememory.avif">
+      <img src="assets/demo.png" alt="Search for a decision, read its earlier version and verify the signed history" width="900">
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  <a href="assets/mememory.mp4?raw=true">Download demo with sound (34 s, MP4)</a> ·
+  <a href="assets/demo.png">View screenshot</a>
+</p>
 
 ## Install
 

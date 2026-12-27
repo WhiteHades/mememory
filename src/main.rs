@@ -153,7 +153,7 @@ fn run(cli: Cli) -> Result<()> {
             let history = History { as_of: as_of.as_deref(), since: since.as_deref(), until: until.as_deref(), all, offset };
             let hits = store.search_history(&query.join(" "), kind.as_deref(), tag.as_deref(), history, limit)?;
             store.note_use("search", &hits.iter().map(|h| h.id).collect::<Vec<_>>());
-            if json { println!("{}", Value::Array(hits.iter().map(hit_json).collect())) } else { print!("{}", hits_text(&hits, history.dated())) }
+            if json { print_hits_json(&hits) } else { print!("{}", hits_text(&hits, history.dated())) }
         }
         Cmd::Show { target, json } => {
             let v = show_and_note(&store, &target)?;
@@ -185,9 +185,28 @@ fn show_and_note(store: &Store, target: &str) -> Result<Value> {
     Ok(v)
 }
 
-fn hit_json(h: &Hit) -> Value {
-    json!({"id": hex_id(h.id), "name": h.name, "kind": h.kind, "title": h.title, "tags": h.tags, "current": h.valid_to.is_none(),
-        "valid_from": fmt_time(h.valid_from), "valid_to": h.valid_to.map(fmt_time)})
+fn print_hits_json(hits: &[Hit]) {
+    let mut row = Vec::new();
+    print!("[");
+    for (i, h) in hits.iter().enumerate() {
+        row.clear();
+        if i != 0 { row.push(b',') }
+        write!(row, r#"{{"current":{}"#, h.valid_to.is_none()).unwrap();
+        let mut field = |key: &str, value: Option<&str>| {
+            write!(row, r#","{key}":"#).unwrap();
+            serde_json::to_writer(&mut row, &value).unwrap();
+        };
+        field("id", Some(&hex_id(h.id)));
+        field("kind", Some(&h.kind));
+        field("name", h.name.as_deref());
+        field("tags", Some(&h.tags));
+        field("title", Some(&h.title));
+        field("valid_from", Some(&fmt_time(h.valid_from)));
+        field("valid_to", h.valid_to.map(fmt_time).as_deref());
+        row.push(b'}');
+        print!("{}", std::str::from_utf8(&row).unwrap());
+    }
+    println!("]");
 }
 
 fn validity(from: &str, to: Option<&str>) -> String {

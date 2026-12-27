@@ -39,26 +39,106 @@ CREATE VIRTUAL TABLE fts_events USING fts5(title, body, tags, name, content='', 
 const SECRET_MARKERS: &[&str] = &[
     "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "sk-ant-", "sk-proj-", "xoxb-", "xoxp-", "hf_", "AKIA", "-----BEGIN",
 ];
-const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "bearer"];
 const EXPORT_KINDS: &[&str] = &["feedback", "user", "project", "reference"];
 const SESSION_KINDS: [&str; 3] = ["task", "decision", "audit"];
 const COMPRESS_OVER: usize = 192;
 
-/// Text that looks like a credential: a known token prefix, `password=x`-style
-/// assignments, or a long mixed case alphanumeric run.
+fn secret_key(key: &str) -> bool {
+    let key = key.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+    let suffix = key.bytes().rev().filter(|b| !matches!(b, b'_' | b'-')).map(|b| b.to_ascii_lowercase());
+    ["password", "passwd", "passphrase", "secret", "token", "apikey", "bearer", "authorization",
+        "privatekey", "secretkey", "secretaccesskey"].iter().any(|word| suffix.clone().take(word.len()).eq(word.bytes().rev()))
+}
+
+/// Refuse likely credentials, including short values in explicit assignments and flags.
 pub fn looks_secret(text: &str) -> bool {
+    if text.len() < 3 { return false }
     if SECRET_MARKERS.iter().any(|m| text.contains(m)) { return true }
-    let lower = text.to_lowercase();
-    for w in SECRET_WORDS {
-        for (i, _) in lower.match_indices(w) {
-            let rest = lower[i + w.len()..].trim_start_matches(['"', '\'', ' ']);
-            if let Some(v) = rest.strip_prefix(['=', ':'])
-                && v.trim_start().chars().take_while(|c| !c.is_whitespace()).count() >= 6 { return true }
+    for (i, sep) in text.match_indices(['=', ':']) {
+        let key = text[..i].trim_end();
+        let value = &text[i + 1..];
+        if secret_key(key) {
+            if sep == "=" && text[..i].ends_with(char::is_whitespace) && value.starts_with(['=', '>']) { continue }
+            let value = value.trim_start();
+            if sep == ":" && key.ends_with('"')
+                && let Some(rest) = value.strip_prefix("null").or_else(|| value.strip_prefix("\"\""))
+                && rest.trim_start().starts_with([',', '}']) { continue }
+            if !value.is_empty() { return true }
+        }
+        if sep == ":" && let Some(url) = value.strip_prefix("//") {
+            let authority = url.split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#')).next().unwrap();
+            if authority.rsplit_once('@').is_some_and(|(login, _)| login.contains(':')) { return true }
         }
     }
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
-        t.len() >= 32 && t.chars().any(|c| c.is_ascii_uppercase()) && t.chars().any(|c| c.is_ascii_lowercase()) && t.chars().any(|c| c.is_ascii_digit())
-    })
+    let mut words = text.split_whitespace();
+    let (mut previous, mut push_options, mut quote) = ("", false, None::<char>);
+    while let Some(raw) = words.next() {
+        let token = raw;
+        let raw = raw.trim_start_matches(['"', '\'', '`']);
+        let word = raw.trim_end_matches(['"', '\'', '`']);
+        if word.eq_ignore_ascii_case("bearer") {
+            let mut rest = words.clone();
+            if let Some(value) = rest.next() {
+                let noun = value.strip_suffix('s').unwrap_or(value);
+                let description = (value == "of" || noun.eq_ignore_ascii_case("token"))
+                    && rest.next().is_some_and(|w| w.starts_with(char::is_alphabetic));
+                if !description { return true }
+            }
+        } else if word.starts_with('-') {
+            let mut args = words.clone();
+            if word.starts_with("--") && secret_key(word) && let Some(value) = args.clone().next() {
+                let noun = value.trim_end_matches(|c: char| c.is_ascii_punctuation());
+                if !previous.eq_ignore_ascii_case("the") || !matches!(noun, "flag" | "option") { return true }
+            }
+            let login = match word {
+                "-u" if push_options && quote.is_none() && args.clone().next().is_some_and(|s|
+                    s.split_once(':').is_some_and(|(host, path)| host.contains('@') && !path.is_empty())) => None,
+                "-u" | "--user" => args.next(),
+                _ => raw.strip_prefix("-u").or_else(|| raw.strip_prefix("--user=")),
+            };
+            if let Some(mut login) = login {
+                if login.starts_with(['"', '\'']) {
+                    let quote = &login[..1];
+                    login = &login[1..];
+                    while !login.contains(':') && !login.contains(quote) {
+                        let Some(part) = args.next() else { break };
+                        login = part;
+                    }
+                }
+                if login.split_once(':').is_some_and(|(_, pass)| !pass.starts_with("//")) { return true }
+            }
+        }
+        if push_options {
+            // Keep checking the contents of quoted option values for credentials.
+            push_options = quote.is_some() || token.starts_with('-') || matches!(previous, "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec");
+            if push_options {
+                for c in token.chars() {
+                    if quote == Some(c) { quote = None }
+                    else if quote.is_none() {
+                        if matches!(c, '\'' | '"') { quote = Some(c) }
+                        else if matches!(c, ';' | '|' | '&' | '(' | ')' | '`') { push_options = false; break }
+                    }
+                }
+            } else { quote = None }
+        }
+        if previous == "git" && token == "push" { push_options = true }
+        previous = token;
+        if word.len() >= 32 && word.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
+            t.len() >= 32 && t.bytes().any(|b| b.is_ascii_uppercase()) && t.bytes().any(|b| b.is_ascii_lowercase()) && t.bytes().any(|b| b.is_ascii_digit())
+        }) { return true }
+    }
+    false
+}
+
+fn queued_secret(value: &Value) -> bool {
+    match value {
+        Value::String(s) => looks_secret(s),
+        Value::Array(items) => items.iter().any(queued_secret),
+        Value::Object(fields) => fields.iter().any(|(key, v)| {
+            (secret_key(key) && !v.is_null() && v != "") || looks_secret(key) || queued_secret(v)
+        }),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Default, Debug)]
@@ -486,7 +566,7 @@ impl Store {
     /// A file lock spans commit and anchor publication, so anchors are written in order, and
     /// a database older than the anchor (restored from a copy) refuses further writes.
     fn commit(&mut self, actor: &str, plan: impl FnOnce(&Connection) -> Result<Option<(&'static str, Value)>>) -> Result<Option<i64>> {
-        ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
+        ensure!(valid_word(actor), "actor names use letters, digits, dot, dash or underscore");
         let key = self.key()?;
         let anchor = self.anchor_path();
         let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(anchor.with_extension("lock"))?;
@@ -529,7 +609,7 @@ impl Store {
     /// with its time kept, in the same transaction as the next write or session start. A file is
     /// written under a dot name and renamed, so a reader never sees half of it.
     pub fn spool(&self, actor: &str, f: Fields) -> Result<()> {
-        ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
+        ensure!(valid_word(actor), "actor names use letters, digits, dot, dash or underscore");
         let rec = record(&self.conn, f)?;
         let dir = Self::queue_dir(&self.canonical_path);
         // A queue reached through a link could be another store's; the caller writes directly instead.
@@ -582,9 +662,10 @@ impl Store {
                 out.push(file);
                 continue;
             }
-            // A queued event that does not parse is set aside under a hidden name, never over another file.
+            // Quarantine malformed events and credentials missed by older writers.
             let parsed = serde_json::from_slice::<Value>(&bytes).ok()
-                .filter(|v| v["rec"]["kind"] == "event" && v["actor"].as_str().is_some_and(valid_word) && v["rec"]["id"].is_i64() && v["at"].is_i64());
+                .filter(|v| v["rec"]["kind"] == "event" && v["actor"].as_str().is_some_and(valid_word)
+                    && v["rec"]["id"].is_i64() && v["at"].is_i64() && !queued_secret(&v["rec"]));
             let Some(mut v) = parsed else {
                 if fs::hard_link(&file, file.with_file_name(format!(".bad-{}", name.to_string_lossy()))).is_ok() { let _ = fs::remove_file(&file); }
                 continue;
@@ -2132,7 +2213,7 @@ fn record(conn: &Connection, f: Fields) -> Result<Value> {
     tags.retain(|t| !t.is_empty());
     ensure!(tags.iter().all(|t| valid_word(t)), "tags use letters, digits, dot, dash or underscore");
     if let Some(n) = &f.name { ensure!(valid_word(n) && !n.eq_ignore_ascii_case("memory"), "names use letters, digits, dot, dash or underscore, and MEMORY is reserved") }
-    for text in [Some(&title), Some(&body), f.source.as_ref(), f.name.as_ref()].into_iter().flatten() {
+    for text in [Some(&title), Some(&body), f.source.as_ref()].into_iter().flatten() {
         ensure!(!looks_secret(text), "refusing to store text that looks like a secret");
     }
     let mut seed = Sha256::new();

@@ -243,9 +243,14 @@ fn place_tags(cwd: &str) -> Vec<String> {
     tags
 }
 
-fn clean(text: &str, max: usize) -> Option<String> {
+fn clean(text: &str, max: usize) -> Option<&str> {
     if looks_secret(text) { return None }
-    Some(text.trim().chars().take(max).collect())
+    let text = text.trim();
+    Some(&text[..text.char_indices().nth(max).map_or(text.len(), |(i, _)| i)])
+}
+
+fn event_title(text: &str) -> String {
+    text.lines().next().unwrap_or("").trim().chars().take(160).collect()
 }
 
 fn log_event(actor: &str, title: String, body: String, source: String, tags: Vec<String>) -> Result<()> {
@@ -269,17 +274,19 @@ fn hook(actor: &str) -> Result<()> {
         "SessionStart" => return session_start(actor, &session, &cwd),
         "UserPromptSubmit" => {
             let prompt = v["prompt"].as_str().unwrap_or("");
-            if let (Some(title), Some(body)) = (clean(prompt.lines().next().unwrap_or(""), 160), clean(prompt, 4000))
-                && !title.is_empty() {
+            if let Some(body) = clean(prompt, 4000) {
+                let title = event_title(prompt);
+                if !title.is_empty() {
                     tags.push("prompt".into());
-                    let _ = log_event(actor, title, body, source, tags);
+                    let _ = log_event(actor, title, body.into(), source, tags);
                 }
+            }
             return prompt_delta(&session, &cwd, prompt);
         }
         _ => {}
     }
     if v["tool_name"] != "Bash" { return Ok(()) }
-    let cmd = v["tool_input"]["command"].as_str().unwrap_or("").trim().to_string();
+    let cmd = v["tool_input"]["command"].as_str().unwrap_or("").trim();
     const NOTABLE: &[&str] = &[
         "git push", "git commit", "gh pr create", "gh pr merge", "gh pr review", "gh pr comment", "gh pr close", "gh pr ready",
         "gh issue create", "gh issue comment", "gh issue close", "gh release create", "gh repo create", "gh repo edit",
@@ -287,9 +294,9 @@ fn hook(actor: &str) -> Result<()> {
         "hf upload", "huggingface-cli upload",
     ];
     let Some(what) = NOTABLE.iter().find(|p| cmd.contains(**p)) else { return Ok(()) };
-    let (Some(title), Some(body)) = (clean(cmd.lines().next().unwrap_or(""), 160), clean(&cmd, 4000)) else { return Ok(()) };
+    let Some(body) = clean(cmd, 4000) else { return Ok(()) };
     tags.push(what.replace(' ', "-").to_lowercase());
-    log_event(actor, title, body, source, tags)
+    log_event(actor, event_title(cmd), body.into(), source, tags)
 }
 
 // ---------------------------------------------------------------- shared memory folders and scope
@@ -741,7 +748,8 @@ fn codex_notify(payload: &str) -> Result<()> {
     let cwd = v["cwd"].as_str().unwrap_or("").to_string();
     let asked = v["input-messages"].as_array().and_then(|a| a.last()).and_then(Value::as_str).unwrap_or("");
     let answer = v["last-assistant-message"].as_str().unwrap_or("");
-    let (Some(title), Some(q), Some(a)) = (clean(asked.lines().next().unwrap_or(""), 160), clean(asked, 2000), clean(answer, 2000)) else { return Ok(()) };
+    let (Some(q), Some(a)) = (clean(asked, 2000), clean(answer, 2000)) else { return Ok(()) };
+    let title = event_title(asked);
     if title.is_empty() { return Ok(()) }
     let mut tags = place_tags(&cwd);
     tags.extend(["auto".into(), "prompt".into()]);

@@ -156,8 +156,7 @@ fn run(cli: Cli) -> Result<()> {
             if json { print_hits_json(&hits) } else { print!("{}", hits_text(&hits, history.dated())) }
         }
         Cmd::Show { target, json } => {
-            let v = store.show(&target)?;
-            store.note_use("show", &[store.resolve(&target)?]);
+            let v = show_and_note(&store, &target)?;
             if json { println!("{v}") } else { print!("{}", show_text(&v)) }
         }
         Cmd::Log { limit } => println!("{}", store.log(limit)?.join("\n")),
@@ -177,6 +176,13 @@ fn run(cli: Cli) -> Result<()> {
     }
     if wrote { for (good, line) in sync_all(&mut store, &actor) { if !good { eprintln!("mem: {line}") } } }
     Ok(())
+}
+
+fn show_and_note(store: &Store, target: &str) -> Result<Value> {
+    let id = store.resolve(target)?;
+    let v = store.show_id(id)?;
+    store.note_use("show", &[id]);
+    Ok(v)
 }
 
 fn print_hits_json(hits: &[Hit]) {
@@ -766,6 +772,7 @@ fn codex_notify(payload: &str) -> Result<()> {
 fn serve(actor: &str, everywhere: bool) -> Result<()> {
     let mut store = Store::open()?;
     store.warm = true;
+    let catalog = std::cell::LazyCell::new(|| tools().to_string());
     if !everywhere { store.scopes = cwd_scopes() }
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
@@ -777,39 +784,37 @@ fn serve(actor: &str, everywhere: bool) -> Result<()> {
             out.flush()?;
             continue;
         };
-        let Some(id) = req.get("id").cloned() else { continue }; // notifications need no reply
-        let result = match req["method"].as_str().unwrap_or("") {
-            "initialize" => Ok(json!({
+        let Some(id) = req.get("id") else { continue }; // notifications need no reply
+        match req["method"].as_str().unwrap_or("") {
+            "initialize" => writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": {
                 "protocolVersion": req["params"]["protocolVersion"].as_str().filter(|v| ["2025-06-18", "2025-03-26", "2024-11-05"].contains(v)).unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mem", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Local lasting memory shared by all agents. Start with mem_brief (one call, one line per item), then mem_show only what you need. Memories carry valid dates; check the live source for anything that may have changed since. Add durable facts, decisions and audits; update instead of duplicating."
-            })),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
-            "tools/call" => Ok(match call(&mut store, actor, &req["params"]) {
-                Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
-                Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),
-            }),
-            m => Err(json!({"code": -32601, "message": format!("unknown method {m}")})),
-        };
-        let reply = match result {
-            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-            Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e}),
-        };
-        writeln!(out, "{reply}")?;
+                "instructions": "Shared local memory persists across sessions. Call mem_brief once, then mem_show as needed. Check live sources for changes since each entry's date. Save durable facts, decisions and audits. Update instead of duplicating."
+            }})),
+            "ping" => writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": {}})),
+            "tools/list" => writeln!(out, r#"{{"id":{id},"jsonrpc":"2.0","result":{{"tools":{}}}}}"#, *catalog),
+            "tools/call" => {
+                let result = call(&mut store, actor, &req["params"]);
+                write!(out, r#"{{"id":{id},"jsonrpc":"2.0","result":{{"content":[{{"text":"#)?;
+                match &result {
+                    Ok(text) => serde_json::to_writer(&mut out, text)?,
+                    Err(e) => serde_json::to_writer(&mut out, &format_args!("error: {e:#}"))?,
+                }
+                let error = if result.is_err() { r#","isError":true"# } else { "" };
+                writeln!(out, r#","type":"text"}}]{error}}}}}"#)
+            }
+            m => writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("unknown method {m}")}})),
+        }?;
         out.flush()?;
     }
     Ok(())
 }
 
 fn tools() -> Value {
-    // MEM_TOOLS=read lists only the read tools, which keeps a read only agent's prompt small.
-    let read_only = mememory::setting("MEM_TOOLS").is_some_and(|v| v == "read");
     let s = |d: &str| json!({"type": "string", "description": d});
-    let tags = json!({"type": "array", "items": {"type": "string"}});
-    let all = json!([
-        {"name": "mem_brief", "description": "Start here: one line per current task, decision, rule and fact, with its date, plus the latest audits. Pass a tag (e.g. my-project) to narrow it.",
+    let mut tools = json!([
+        {"name": "mem_brief", "description": "Start here. One dated line per current task, decision, rule or fact, plus the latest audits.",
          "inputSchema": {"type": "object", "properties": {"tag": s("only memories with this tag"), "budget": {"type": "integer", "minimum": 0, "description": "about this many tokens; 0 means everything"}}}},
         {"name": "mem_search", "description": "Search current memories or history. Use UTC dates or timestamps. Choose a snapshot or a range.",
          "inputSchema": {"type": "object", "properties": {"query": s("words to find; empty lists newest"), "kind": s("user|feedback|project|reference|decision|audit|task|event"),
@@ -818,21 +823,25 @@ fn tools() -> Value {
             "offset": {"type":"integer","minimum":0,"description":"skip results in listings, history or events"}}, "required": ["query"]}},
         {"name": "mem_show", "description": "Full memory: body, source, valid dates, tags, links and earlier versions.",
          "inputSchema": {"type": "object", "properties": {"target": s("name or id")}, "required": ["target"]}},
-        {"name": "mem_add", "description": "Add a durable memory. Same content twice does nothing. Never store secrets.",
+    ]);
+    if mememory::setting("MEM_TOOLS").as_deref() == Some("read") { return tools }
+    let tags = json!({"type": "array", "items": {"type": "string"}});
+    let mut more = json!([
+        {"name": "mem_add", "description": "Save durable memories. Ignores duplicate content. Never store secrets.",
          "inputSchema": {"type": "object", "properties": {"kind": s("user|feedback|project|reference|decision|audit|task"), "title": s("one line"),
             "body": s("details"), "name": s("stable slug"), "source": s("path, URL, commit or message id"), "tags": tags,
             "links": {"type": "array", "items": {"type": "string"}, "description": "REL:TARGET"}}, "required": ["kind", "title"]}},
-        {"name": "mem_update", "description": "New version of a memory; the old version stays in history and links follow.",
+        {"name": "mem_update", "description": "New versions preserve history and inherit links.",
          "inputSchema": {"type": "object", "properties": {"target": s("name or id"), "title": s(""), "body": s(""), "source": s(""), "tags": tags}, "required": ["target"]}},
-        {"name": "mem_retire", "description": "Mark a memory as no longer true (done task, outdated fact). Nothing is deleted.",
+        {"name": "mem_retire", "description": "End validity without deletion.",
          "inputSchema": {"type": "object", "properties": {"target": s("name or id"), "reason": s("why")}, "required": ["target", "reason"]}},
         {"name": "mem_link", "description": "Link two memories, e.g. relates, derived_from, contradicts.",
          "inputSchema": {"type": "object", "properties": {"src": s(""), "rel": s(""), "dst": s("")}, "required": ["src", "rel", "dst"]}},
-        {"name": "mem_log", "description": "Latest events in the history.",
+        {"name": "mem_log", "description": "Latest events.",
          "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}}}}
     ]);
-    if !read_only { return all }
-    Value::Array(all.as_array().unwrap().iter().filter(|t| ["mem_brief", "mem_search", "mem_show"].contains(&t["name"].as_str().unwrap_or(""))).cloned().collect())
+    tools.as_array_mut().unwrap().append(more.as_array_mut().unwrap());
+    tools
 }
 
 fn call(store: &mut Store, actor: &str, p: &Value) -> Result<String> {
@@ -855,7 +864,10 @@ fn call(store: &mut Store, actor: &str, p: &Value) -> Result<String> {
             store.note_use("search", &hits.iter().map(|h| h.id).collect::<Vec<_>>());
             if hits.is_empty() { "no matches".into() } else { hits_text(&hits, history.dated()) }
         }
-        "mem_show" => { let t = s("target").context("target")?; let v = store.show(&t)?; store.note_use("show", &[store.resolve(&t)?]); show_text(&v) }
+        "mem_show" => {
+            let target = a["target"].as_str().context("target")?;
+            show_text(&show_and_note(store, target)?)
+        }
         "mem_add" => { let (id, created) = store.add(actor, fields())?; if created { sync_all(store, actor); } format!("{}{}", hex_id(id), if created { "" } else { " (exists)" }) }
         "mem_update" => { let id = store.update(actor, &s("target").context("target")?, Fields { kind: None, name: None, ..fields() })?; sync_all(store, actor); hex_id(id) }
         "mem_retire" => { let id = store.retire(actor, &s("target").context("target")?, &s("reason").context("reason")?)?; sync_all(store, actor); format!("{} retired", hex_id(id)) }

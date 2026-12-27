@@ -788,7 +788,7 @@ impl Store {
                 Some(stmt) => stmt,
                 None => lookup.insert(self.conn.prepare_cached("SELECT coalesce(name, title) FROM memories WHERE id=?1")?),
             };
-            names.push(stmt.query_row([id], |r| r.get(0)).optional()?.unwrap_or_else(|| hex_id(id)));
+            names.push(label(stmt.query_row([id], |r| r.get(0)).optional()?, id));
             Ok(())
         })?;
         Ok(names)

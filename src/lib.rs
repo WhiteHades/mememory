@@ -137,8 +137,12 @@ pub struct Store {
 
 /// A memory is global unless it has `in-` tags; then it belongs to those scopes only.
 pub fn in_scope(tags: &str, scopes: &[String]) -> bool {
-    let own: Vec<String> = tags.split(' ').filter_map(|t| t.strip_prefix("in-")).map(str::to_lowercase).collect();
-    own.is_empty() || own.iter().any(|o| scopes.contains(o))
+    let mut global = true;
+    for own in tags.split(' ').filter_map(|t| t.strip_prefix("in-")) {
+        if scopes.iter().any(|s| s.eq_ignore_ascii_case(own)) { return true }
+        global = false;
+    }
+    global
 }
 
 /// A memory's name, or its id when it has none.

@@ -1874,11 +1874,11 @@ impl Usage {
             let mut f = l.split(' ');
             match f.next() {
                 Some("raw") => u.raw.extend(l.strip_prefix("raw ").and_then(use_line)),
-                Some("folded") => u.folded = f.filter(|n| !n.is_empty()).map(|n| n.to_string()).collect(),
+                Some("folded") => u.folded = f.filter(|n| !n.is_empty()).map(str::to_string).collect(),
                 Some("day") => {
                     let (Some(day), Some(what)) = (f.next(), f.next()) else { continue };
                     if day.len() != 10 || !day.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }) { continue }
-                    let mut n = vec![0; 4];
+                    let mut n = [0; 4];
                     for count in &mut n {
                         let Some(value) = f.next().and_then(|s| s.parse::<u64>().ok()) else { continue 'rows };
                         *count = value;

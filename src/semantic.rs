@@ -168,7 +168,7 @@ impl Embedder {
         let t = ids.len();
         let mut x = vec![0f32; t * D];
         let mut row = [0u8; ROW];
-        for (i, &id) in ids.iter().enumerate() {
+        for (i, id) in ids.into_iter().enumerate() {
             self.file.read_exact_at(&mut row, self.words + (id as usize * ROW) as u64)?;
             let s = f32::from_le_bytes(row[..4].try_into()?);
             let p = &self.pos.w[i * D..][..D];
@@ -210,8 +210,9 @@ impl Embedder {
             add(&mut x, &run(&[&l.down], &up, rows)[0]);
             norm(&mut x, &l.ln2);
         }
-        let n = x[..D].iter().map(|z| z * z).sum::<f32>().sqrt().max(1e-12);
-        Ok(x[..D].iter().map(|z| z / n).collect())
+        let n = x.iter().map(|z| z * z).sum::<f32>().sqrt().max(1e-12);
+        for z in &mut x { *z /= n }
+        Ok(x)
     }
 
     /// Output rows `range` for every token, laid out token by token; a GELU layer applies it to its own rows.

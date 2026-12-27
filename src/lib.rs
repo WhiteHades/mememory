@@ -1222,7 +1222,7 @@ impl Store {
         let old: Value = fs::read_to_string(dir.join(".mem-export.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .filter(|v| v["files"].is_object() && v["seq"].as_i64().is_some_and(|s| (0..=upto).contains(&s)) && (v.get("keep").is_none() || v["keep"].as_array().is_some_and(|k| k.iter().all(Value::is_string))))
             .unwrap_or(Value::Null);
-        let known = old.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
+        let known = &old["files"];
         let since = old.get("seq").and_then(Value::as_i64);
         // Export checks for missing files. Only mark exports a crash left empty or stale here.
         let mut rewrite = std::collections::HashSet::new();
@@ -1303,7 +1303,7 @@ impl Store {
         }
         // Rewritten only when a file changed: an older `seq` is always safe, it only means a few more checks next time.
         // Also rewritten when the mark falls 1,000 events behind, so the next sync reads few events for names that left.
-        if since.is_none_or(|s| upto - s > 1000) || files != known || keep != kept_before {
+        if since.is_none_or(|s| upto - s > 1000) || known.as_object() != Some(&files) || keep != kept_before {
             let mut keep: Vec<_> = keep.into_iter().collect();
             keep.sort();
             write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": upto, "files": files, "keep": keep}).to_string())?;

@@ -1228,14 +1228,14 @@ impl Store {
         let old: Value = fs::read_to_string(dir.join(".mem-export.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .filter(|v| v["files"].is_object() && v["seq"].as_i64().is_some_and(|s| (0..=upto).contains(&s)) && (v.get("keep").is_none() || v["keep"].as_array().is_some_and(|k| k.iter().all(Value::is_string))))
             .unwrap_or(Value::Null);
-        let known = old.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
+        let known = &old["files"];
         let since = old.get("seq").and_then(Value::as_i64);
-        // Files to write again: those that went missing, and below, exports a crash left empty or stale.
-        let mut rewrite: std::collections::HashSet<String> = known.keys().filter(|f| !dir.join(f.as_str()).exists()).cloned().collect();
+        // Export checks for missing files. Only mark exports a crash left empty or stale here.
+        let mut rewrite = std::collections::HashSet::new();
         // A tag changes a memory in place, without a newer seq, so memories tagged since the mark count as changed.
         let tagged = since.map(|w| self.tagged_since(w)).transpose()?.unwrap_or_default();
         let mut entries: Vec<PathBuf> = fs::read_dir(dir)?.flatten().map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md") && p.is_file()).collect();
+            .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md")).collect();
         entries.sort();
         let mut stored = 0;
         // Files the cleanup must leave alone: those this sync could not store (a secret, no header, a name it cannot
@@ -1243,10 +1243,10 @@ impl Store {
         let kept_before: std::collections::HashSet<String> = old.get("keep").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
         let mut keep = std::collections::HashSet::new();
         for path in entries {
+            let Some(meta) = fs::metadata(&path).ok().filter(|m| m.is_file()) else { continue };
             let file = path.file_name().unwrap().to_string_lossy().into_owned();
             let seen = known.get(&file);
-            let st = stamp(&fs::metadata(&path)?);
-            let text = if seen.is_some_and(|k| k[1] == st) { None } else { Some(fs::read_to_string(&path)?) };
+            let text = if seen.is_some_and(|k| k[1] == stamp(&meta)) { None } else { Some(fs::read_to_string(&path)?) };
             let Some(text) = text.filter(|t| seen.is_none_or(|k| k[0] != hex(&Sha256::digest(t.as_bytes())))) else {
                 if kept_before.contains(&file) { keep.insert(file); }
                 continue
@@ -1304,7 +1304,7 @@ impl Store {
         }
         // Rewritten only when a file changed: an older `seq` is always safe, it only means a few more checks next time.
         // Also rewritten when the mark falls 1,000 events behind, so the next sync reads few events for names that left.
-        if since.is_none_or(|s| upto - s > 1000) || files != known || keep != kept_before {
+        if since.is_none_or(|s| upto - s > 1000) || known.as_object() != Some(&files) || keep != kept_before {
             let mut keep: Vec<_> = keep.into_iter().collect();
             keep.sort();
             write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": upto, "files": files, "keep": keep}).to_string())?;

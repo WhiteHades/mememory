@@ -2271,7 +2271,21 @@ fn yaml_unstr(v: &str) -> String {
 
 /// Atomic replace; a symlink at the destination is replaced, never followed.
 fn write_if_changed(path: &Path, text: &str) -> Result<()> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) && fs::read_to_string(path).ok().as_deref() == Some(text) { return Ok(()) }
+    let data = text.as_bytes();
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
+        && let Ok(Some(mut file)) = open_plain(path)
+    {
+        let mut buf = [0; 8192];
+        let mut rest = data;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) if rest.is_empty() => return Ok(()),
+                Ok(n) if n != 0 && rest.starts_with(&buf[..n]) => rest = &rest[n..],
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                _ => break,
+            }
+        }
+    }
     write_private(path, text.as_bytes(), false)
 }
 

@@ -266,7 +266,10 @@ impl Embedder {
                 self.pieces(&word, ids);
                 word.clear();
                 if !c.is_whitespace() { self.pieces(c.encode_utf8(&mut [0; 4]), ids) }
-            } else { word.push(c) }
+            } else if word.len() <= 100 * 4 {
+                // More than 400 bytes guarantees over 100 characters, so `pieces` emits UNK.
+                word.push(c)
+            }
         }
         self.pieces(&word, ids);
     }

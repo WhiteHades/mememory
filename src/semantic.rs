@@ -257,16 +257,22 @@ impl Embedder {
         // The model's own markers count as themselves wherever they appear, before any cleaning.
         const MARKERS: [(&str, u32); 5] = [("[PAD]", 0), ("[UNK]", UNK), ("[CLS]", CLS), ("[SEP]", SEP), ("[MASK]", 103)];
         let mut ids = vec![CLS];
-        // One forward pass over the `[` characters, stopping once the token budget is full.
         let mut rest = text;
         while ids.len() < MAX_TOKENS - 1 {
-            let next = rest.match_indices('[').find_map(|(at, _)| MARKERS.iter().find(|(m, _)| rest[at..].starts_with(m)).map(|&(m, id)| (at, m, id)));
-            let Some((at, m, id)) = next else { break };
-            self.words(&rest[..at], &mut ids);
+            // Check raw markers as normalization requests characters, leaving the unused tail unread.
+            let mut next = None;
+            let plain = rest.char_indices().map_while(|(at, c)| {
+                if c == '[' && let Some(&(m, id)) = MARKERS.iter().find(|(m, _)| rest[at..].starts_with(m)) {
+                    next = Some((&rest[at + m.len()..], id));
+                    return None
+                }
+                Some(c)
+            });
+            self.words(plain, &mut ids);
+            let Some((tail, id)) = next else { break };
             ids.push(id);
-            rest = &rest[at + m.len()..];
+            rest = tail;
         }
-        if ids.len() < MAX_TOKENS - 1 { self.words(rest, &mut ids) }
         ids.truncate(MAX_TOKENS - 1);
         ids.push(SEP);
         ids
@@ -275,11 +281,11 @@ impl Embedder {
     /// Word pieces of plain text in the reference order: drop control and format characters (tab, newline and
     /// return are spaces), decompose, drop nonspacing marks (accents), lower case, then split on spaces,
     /// punctuation and CJK characters.
-    fn words(&self, text: &str, ids: &mut Vec<u32>) {
+    fn words(&self, text: impl Iterator<Item = char>, ids: &mut Vec<u32>) {
         use unicode_categories::UnicodeCategories;
         use unicode_normalization::UnicodeNormalization;
         let mut word = String::new();
-        let clean = text.chars().filter(|&c| !(c == '\0' || c == '\u{fffd}' || (!matches!(c, '\t' | '\n' | '\r') && c.is_other())));
+        let clean = text.filter(|&c| !(c == '\0' || c == '\u{fffd}' || (!matches!(c, '\t' | '\n' | '\r') && c.is_other())));
         for c in clean.nfd().filter(|c| !c.is_mark_nonspacing()).flat_map(char::to_lowercase) {
             if ids.len() >= MAX_TOKENS - 1 { return }
             let separate = if c.is_ascii() { c.is_ascii_punctuation() } else { c.is_punctuation() || is_cjk(c) };

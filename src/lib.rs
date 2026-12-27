@@ -2209,8 +2209,14 @@ pub fn parse_time(s: &str) -> Result<i64> {
     let n = |a: usize, e: usize| -> Result<i64> { Ok(s[a..e].parse::<i64>()?) };
     let (y, m, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
     let (hh, mm, ss) = if s.len() == 20 { (n(11, 13)?, n(14, 16)?, n(17, 19)?) } else { (0, 0, 0) };
+    let last_day = match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    ensure!((1..=12).contains(&m) && (1..=last_day).contains(&d) && hh < 24 && mm < 60 && ss < 60, "{s} is not a real date");
     let days = days_from_civil(y, m, d);
-    ensure!((1..=12).contains(&m) && d >= 1 && fmt_time(days * 86_400)[..10] == s[..10] && hh < 24 && mm < 60 && ss < 60, "{s} is not a real date");
     Ok(days * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 

@@ -1459,6 +1459,7 @@ impl Store {
     /// hook. A shared lock keeps the line out of a segment a fold is reading; if a fold renamed the log after this
     /// open, the line goes to the new log instead.
     pub fn note_use(&self, what: &str, ids: &[i64]) {
+        use std::fmt::Write as _;
         use std::os::unix::fs::MetadataExt;
         let path = self.usage_path(".usage");
         for _ in 0..16 {
@@ -1468,7 +1469,14 @@ impl Store {
             if !m.is_file() || !try_for(&f, true, 50, std::time::Duration::from_micros(200)) { return }
             if fs::symlink_metadata(&path).is_ok_and(|p| p.ino() == m.ino() && p.dev() == m.dev()) {
                 // The time is taken under the lock, so lines reach the log in time order.
-                let line = format!("{} {what} {}\n", now(), ids.iter().map(|i| hex_id(*i)).collect::<Vec<_>>().join(","));
+                // Allow 20 timestamp bytes, two spaces, a newline and up to 16 hex digits plus a comma per id.
+                let mut line = String::with_capacity(23 + what.len() + 17 * ids.len());
+                write!(line, "{} {what} ", now()).unwrap();
+                for (i, id) in ids.iter().enumerate() {
+                    if i != 0 { line.push(',') }
+                    write!(line, "{id:012x}").unwrap();
+                }
+                line.push('\n');
                 let _ = (&f).write_all(line.as_bytes());
                 drop(f);
                 // Past 64 KB the log is sealed and old lines fold, so it never grows without bound however rarely
@@ -1536,7 +1544,7 @@ impl Store {
         let fold: Vec<bool> = (0..segs.len()).map(|i| lines.iter().filter(|(j, _)| *j == i).all(|(_, l)| l.0 < cutoff)).collect();
         // Rows an earlier format kept inside the totals count once old enough, like any sealed line.
         let raw = std::mem::take(&mut t.raw);
-        if !fold.contains(&true) && raw.iter().all(|l| l.0 >= cutoff) && still.len() == t.folded.len() { t.raw = raw; return Ok(()) }
+        if !fold.contains(&true) && raw.iter().all(|l| l.0 >= cutoff) && still.len() == t.folded.len() { return Ok(()) }
         let (old, young): (Vec<_>, Vec<_>) = raw.into_iter().partition(|l| l.0 < cutoff);
         let shows = Shows::new(lines.iter().map(|(_, l)| l).chain(&old).chain(&young));
         for (_, l) in lines.iter().filter(|(i, _)| fold[*i]) { t.count(l, &shows) }

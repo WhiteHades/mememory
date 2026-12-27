@@ -188,7 +188,7 @@ impl Embedder {
         let t = ids.len();
         let mut x = vec![0f32; t * D];
         let mut row = [0u8; ROW];
-        for (i, &id) in ids.iter().enumerate() {
+        for (i, id) in ids.into_iter().enumerate() {
             self.file.read_exact_at(&mut row, self.words + (id as usize * ROW) as u64)?;
             let s = f32::from_le_bytes(row[..4].try_into()?);
             let p = &self.pos.w[i * D..][..D];
@@ -201,34 +201,38 @@ impl Embedder {
             // Only [CLS] is pooled, so the last layer needs every row's keys and values but only row 0's
             // query, attention, residual and feed forward: exact, and 13% fewer multiply adds at 20 tokens.
             let rows = if li + 1 == LAYERS { 1 } else { t };
-            let (q, k, v) = if rows == t {
+            let (mut q, k, v) = if rows == t {
                 let mut qkv = run(&l.qkv, &x, t).into_iter();
                 (qkv.next().unwrap_or_default(), qkv.next().unwrap_or_default(), qkv.next().unwrap_or_default())
             } else {
                 let mut kv = run(&l.qkv[1..], &x, t).into_iter();
                 (run(&l.qkv[..1], &x[..D], 1).swap_remove(0), kv.next().unwrap_or_default(), kv.next().unwrap_or_default())
             };
-            x.truncate(rows * D);
-            let mut ctx = vec![0f32; rows * D];
             for h in 0..HEADS {
                 let r = h * dh..(h + 1) * dh;
-                for i in 0..rows {
-                    let qi = &q[i * D..][r.clone()];
-                    for (j, s) in scores.iter_mut().enumerate() { *s = dot(qi, &k[j * D..][r.clone()]) * scale }
+                for row in q.chunks_exact_mut(D) {
+                    let c = &mut row[r.clone()];
+                    for (j, s) in scores.iter_mut().enumerate() { *s = dot(c, &k[j * D..][r.clone()]) * scale }
                     let m = scores.iter().fold(f32::MIN, |a, &b| a.max(b));
                     let z: f32 = scores.iter_mut().map(|s| { *s = (*s - m).exp(); *s }).sum();
-                    let c = &mut ctx[i * D..][r.clone()];
+                    // No other row or head reads this query slice. Reuse it for the context.
+                    c.fill(0.0);
                     for (j, s) in scores.iter().enumerate() { let a = s / z; for (c, v) in c.iter_mut().zip(&v[j * D..][r.clone()]) { *c += a * v } }
                 }
             }
-            add(&mut x, &run(from_ref(&l.out), &ctx, rows)[0]);
+            drop((k, v));
+            let mut out = run(from_ref(&l.out), &q, rows).swap_remove(0);
+            drop(q);
+            add(&mut out, &x);
+            x = out;
             norm(&mut x, &l.ln1);
             let up = run(from_ref(&l.up), &x, rows).swap_remove(0);
             add(&mut x, &run(from_ref(&l.down), &up, rows)[0]);
             norm(&mut x, &l.ln2);
         }
-        let n = x[..D].iter().map(|z| z * z).sum::<f32>().sqrt().max(1e-12);
-        Ok(x[..D].iter().map(|z| z / n).collect())
+        let n = x.iter().map(|z| z * z).sum::<f32>().sqrt().max(1e-12);
+        for z in &mut x { *z /= n }
+        Ok(x)
     }
 
     /// Output rows `range` for every token, laid out token by token; a GELU layer applies it to its own rows.

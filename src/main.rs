@@ -742,7 +742,7 @@ fn serve(actor: &str, everywhere: bool) -> Result<()> {
                 "protocolVersion": req["params"]["protocolVersion"].as_str().filter(|v| ["2025-06-18", "2025-03-26", "2024-11-05"].contains(v)).unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mem", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Local lasting memory shared by all agents. Start with mem_brief (one call, one line per item), then mem_show only what you need. Memories carry valid dates; check the live source for anything that may have changed since. Add durable facts, decisions and audits; update instead of duplicating."
+                "instructions": "Shared local memory persists across sessions. Call mem_brief once, then mem_show as needed. Check live sources for changes since each entry's date. Save durable facts, decisions and audits. Update instead of duplicating."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => {

@@ -105,11 +105,13 @@ fn end_to_end() {
     assert!(!ok(&dir, &["search", "deploy"]).contains(&a), "superseded version hidden by default");
     assert!(ok(&dir, &["search", "--everywhere", "deploy", "-n", "2305843009213693952"]).contains("deploy"), "a huge limit still searches");
 
-    for text in ["token is invalid", "bearer of good news", "the --token flag is documented", "curl --user demo https://example.invalid"] {
+    for text in ["token is invalid", "bearer of good news", "the --token flag is documented", "curl --user demo https://example.invalid",
+        r#"{"password":"","token":null}"#, "if token == 0", "Bearer tokens expire.", "Use the --token flag.", "git push -u git@example.invalid:team/repo.git main"] {
         assert!(!mememory::looks_secret(text), "{text}");
     }
     for body in ["ghp_abcdefabcdefabcdef", r#"{"API_KEY":"x"}"#, "login --access-token x", "Bearer 7", "https://u:p@example.org",
-        "AWS_SECRET_ACCESS_KEY=demo", "curl --user demo:x https://example.invalid", "curl -udemo:x", "Bearer of", "login --token flag"] {
+        "AWS_SECRET_ACCESS_KEY=demo", "curl --user demo:x https://example.invalid", "curl -udemo:x", "Bearer of", "login --token flag",
+        r#"{"password ":"x"}"#, r#"{"token":null,"api_key":"x"}"#, r#"curl --user "Demo Name:x""#] {
         let (good, text) = mem(&dir, &["add", "--kind", "reference", "--title", "token", "--body", body]);
         assert!(!good && text.contains("secret"), "secrets refused");
     }

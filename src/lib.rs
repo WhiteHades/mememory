@@ -42,6 +42,7 @@ const EXPORT_KINDS: &[&str] = &["feedback", "user", "project", "reference"];
 const COMPRESS_OVER: usize = 192;
 
 fn secret_key(key: &str) -> bool {
+    let key = key.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
     let suffix = key.bytes().rev().filter(|b| !matches!(b, b'_' | b'-')).map(|b| b.to_ascii_lowercase());
     ["password", "passwd", "passphrase", "secret", "token", "apikey", "bearer", "authorization",
         "privatekey", "secretkey", "secretaccesskey"].iter().any(|word| suffix.clone().take(word.len()).eq(word.bytes().rev()))
@@ -52,33 +53,58 @@ pub fn looks_secret(text: &str) -> bool {
     if text.len() < 3 { return false }
     if SECRET_MARKERS.iter().any(|m| text.contains(m)) { return true }
     for (i, sep) in text.match_indices(['=', ':']) {
-        let key = text[..i].trim_end().trim_end_matches(['"', '\'']);
+        let key = text[..i].trim_end();
         let value = &text[i + 1..];
-        if secret_key(key) && !value.trim_start().is_empty() { return true }
+        if secret_key(key) {
+            if sep == "=" && text[..i].ends_with(char::is_whitespace) && value.starts_with(['=', '>']) { continue }
+            let value = value.trim_start();
+            if sep == ":" && key.ends_with('"')
+                && let Some(rest) = value.strip_prefix("null").or_else(|| value.strip_prefix("\"\""))
+                && rest.trim_start().starts_with([',', '}']) { continue }
+            if !value.is_empty() { return true }
+        }
         if sep == ":" && let Some(url) = value.strip_prefix("//") {
             let authority = url.split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#')).next().unwrap();
             if authority.rsplit_once('@').is_some_and(|(login, _)| login.contains(':')) { return true }
         }
     }
     let mut words = text.split_whitespace();
-    let mut previous = "";
-    while let Some(word) = words.next() {
-        let word = word.trim_matches(['"', '\'', '`']);
+    let mut previous = ("", "");
+    while let Some(raw) = words.next() {
+        let raw = raw.trim_start_matches(['"', '\'', '`']);
+        let word = raw.trim_end_matches(['"', '\'', '`']);
         if word.eq_ignore_ascii_case("bearer") {
             let mut rest = words.clone();
-            if let Some(value) = rest.next()
-                && !(value == "of" && rest.next().is_some_and(|w| w.starts_with(char::is_alphabetic))) { return true }
+            if let Some(value) = rest.next() {
+                let noun = value.strip_suffix('s').unwrap_or(value);
+                let description = (value == "of" || noun.eq_ignore_ascii_case("token"))
+                    && rest.next().is_some_and(|w| w.starts_with(char::is_alphabetic));
+                if !description { return true }
+            }
         } else if word.starts_with('-') {
-            let next = words.clone().next();
-            if word.starts_with("--") && secret_key(word) && let Some(value) = next
-                && !(previous.eq_ignore_ascii_case("the") && matches!(value, "flag" | "option")) { return true }
+            let mut args = words.clone();
+            if word.starts_with("--") && secret_key(word) && let Some(value) = args.clone().next() {
+                let noun = value.trim_end_matches(|c: char| c.is_ascii_punctuation());
+                if !previous.1.eq_ignore_ascii_case("the") || !matches!(noun, "flag" | "option") { return true }
+            }
             let login = match word {
-                "-u" | "--user" => next,
-                _ => word.strip_prefix("-u").or_else(|| word.strip_prefix("--user=")),
+                "-u" if previous == ("git", "push") => None,
+                "-u" | "--user" => args.next(),
+                _ => raw.strip_prefix("-u").or_else(|| raw.strip_prefix("--user=")),
             };
-            if login.is_some_and(|s| s.split_once(':').is_some_and(|(_, pass)| !pass.starts_with("//"))) { return true }
+            if let Some(mut login) = login {
+                if login.starts_with(['"', '\'']) {
+                    let quote = &login[..1];
+                    login = &login[1..];
+                    while !login.contains(':') && !login.contains(quote) {
+                        let Some(part) = args.next() else { break };
+                        login = part;
+                    }
+                }
+                if login.split_once(':').is_some_and(|(_, pass)| !pass.starts_with("//")) { return true }
+            }
         }
-        previous = word;
+        previous = (previous.1, word);
         if word.len() >= 32 && word.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
             t.len() >= 32 && t.bytes().any(|b| b.is_ascii_uppercase()) && t.bytes().any(|b| b.is_ascii_lowercase()) && t.bytes().any(|b| b.is_ascii_digit())
         }) { return true }
@@ -90,7 +116,9 @@ fn queued_secret(value: &Value) -> bool {
     match value {
         Value::String(s) => looks_secret(s),
         Value::Array(items) => items.iter().any(queued_secret),
-        Value::Object(fields) => fields.iter().any(|(key, v)| secret_key(key) || looks_secret(key) || queued_secret(v)),
+        Value::Object(fields) => fields.iter().any(|(key, v)| {
+            (secret_key(key) && !v.is_null() && v != "") || looks_secret(key) || queued_secret(v)
+        }),
         _ => false,
     }
 }

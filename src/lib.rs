@@ -69,7 +69,7 @@ pub fn looks_secret(text: &str) -> bool {
         }
     }
     let mut words = text.split_whitespace();
-    let mut previous = ("", "");
+    let (mut previous, mut push_options) = ("", false);
     while let Some(raw) = words.next() {
         let raw = raw.trim_start_matches(['"', '\'', '`']);
         let word = raw.trim_end_matches(['"', '\'', '`']);
@@ -85,10 +85,10 @@ pub fn looks_secret(text: &str) -> bool {
             let mut args = words.clone();
             if word.starts_with("--") && secret_key(word) && let Some(value) = args.clone().next() {
                 let noun = value.trim_end_matches(|c: char| c.is_ascii_punctuation());
-                if !previous.1.eq_ignore_ascii_case("the") || !matches!(noun, "flag" | "option") { return true }
+                if !previous.eq_ignore_ascii_case("the") || !matches!(noun, "flag" | "option") { return true }
             }
             let login = match word {
-                "-u" if previous == ("git", "push") => None,
+                "-u" if push_options => None,
                 "-u" | "--user" => args.next(),
                 _ => raw.strip_prefix("-u").or_else(|| raw.strip_prefix("--user=")),
             };
@@ -104,7 +104,9 @@ pub fn looks_secret(text: &str) -> bool {
                 if login.split_once(':').is_some_and(|(_, pass)| !pass.starts_with("//")) { return true }
             }
         }
-        previous = (previous.1, word);
+        push_options = (previous == "git" && word == "push")
+            || (push_options && word.starts_with('-') && word.bytes().all(|b| b == b'-' || b.is_ascii_alphabetic()));
+        previous = word;
         if word.len() >= 32 && word.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
             t.len() >= 32 && t.bytes().any(|b| b.is_ascii_uppercase()) && t.bytes().any(|b| b.is_ascii_lowercase()) && t.bytes().any(|b| b.is_ascii_digit())
         }) { return true }

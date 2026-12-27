@@ -126,7 +126,25 @@ pub fn in_scope(tags: &str, scopes: &[String]) -> bool {
 /// A memory's name, or its id when it has none.
 pub fn label(name: Option<String>, id: i64) -> String { name.unwrap_or_else(|| hex_id(id)) }
 
-pub fn esc(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }
+pub fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_escaped(&mut out, s);
+    out
+}
+
+fn push_escaped(out: &mut String, s: &str) {
+    let mut start = 0;
+    for i in memchr::memchr3_iter(b'&', b'<', b'>', s.as_bytes()) {
+        if i > start { out.push_str(&s[start..i]); }
+        out.push_str(match s.as_bytes()[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            _ => "&gt;",
+        });
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
+}
 
 /// Uses per day, oldest first: (YYYY-MM-DD, count).
 pub type DayCounts = Vec<(String, u64)>;
@@ -1185,7 +1203,16 @@ impl Store {
         let items = facts.into_iter()
             .filter(|f| f.kind != "audit" || { audits += 1; audits == 1 })
             .map(|f| (f.kind, label(f.name, f.id), f.title)).chain(more);
-        let line = |kind: &str, name: &str, title: String| format!("{kind} {name}: {}", esc(&clip(&title, 100)));
+        let line = |kind: &str, name: &str, title: String| {
+            let title = if title.len() <= 100 { title } else { clip(&title, 100) };
+            let mut out = String::with_capacity(kind.len() + name.len() + 3 + title.len());
+            out.push_str(kind);
+            out.push(' ');
+            out.push_str(name);
+            out.push_str(": ");
+            push_escaped(&mut out, &title);
+            out
+        };
         let lines = match bytes {
             Some(b) => fit(items, b, line),
             None => items.map(|(k, n, t)| line(&k, &n, t)).collect(),

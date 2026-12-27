@@ -684,10 +684,11 @@ impl Store {
                 std::thread::scope(|s| {
                     let hs: Vec<_> = (0..threads).map(|p| s.spawn(move || -> std::io::Result<(Vec<(f32, i64)>, usize)> {
                         use std::os::unix::fs::FileExt;
-                        let (mut best, mut seen, mut buf) = (Vec::new(), 0, vec![0u8; 2048 * VEC_REC]);
+                        let batch = 2048.min(*n);
+                        let (mut best, mut seen, mut buf) = (Vec::new(), 0, vec![0u8; batch * VEC_REC]);
                         let (mut at, end) = (p * per, ((p + 1) * per).min(*n));
                         while at < end {
-                            let len = (end - at).min(2048);
+                            let len = (end - at).min(batch);
                             f.read_exact_at(&mut buf[..len * VEC_REC], (VEC_HEAD + at * VEC_REC) as u64)?;
                             at += len;
                             for (id, v) in buf[..len * VEC_REC].as_chunks::<VEC_REC>().0.iter().filter_map(|rec| rec.split_first_chunk::<8>()) {

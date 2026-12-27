@@ -1580,14 +1580,18 @@ fn read_plain(path: &Path) -> Result<String> {
 }
 
 /// One usage line: time, action and memory ids; `None` for anything malformed.
-type UseLine = (i64, String, Vec<String>);
+type UseLine = (i64, String, String);
+
+fn use_ids(ids: &str) -> impl Iterator<Item = &str> {
+    ids.split(',').filter(|s| !s.is_empty())
+}
 
 fn use_line(l: &str) -> Option<UseLine> {
     let mut f = l.split(' ');
     let at = f.next()?.parse().ok().filter(|t| (0..=253_402_300_799).contains(t))?;
-    let what = f.next().filter(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase()))?.to_string();
-    let ids: Vec<String> = f.next().unwrap_or("").split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
-    (f.next().is_none() && ids.iter().all(|i| i.chars().all(|c| c.is_ascii_hexdigit()))).then_some((at, what, ids))
+    let what = f.next().filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()))?;
+    let ids = f.next().unwrap_or("");
+    (f.next().is_none() && ids.bytes().all(|b| b == b',' || b.is_ascii_hexdigit())).then(|| (at, what.to_string(), ids.to_string()))
 }
 
 /// When each memory was opened with show, sorted, to ask whether a show follows an offer within a day.
@@ -1596,7 +1600,7 @@ struct Shows<'a>(std::collections::HashMap<&'a str, Vec<i64>>);
 impl<'a> Shows<'a> {
     fn new(lines: impl Iterator<Item = &'a UseLine>) -> Self {
         let mut m: std::collections::HashMap<&str, Vec<i64>> = Default::default();
-        for (at, what, ids) in lines { if what == "show" { for id in ids { m.entry(id.as_str()).or_default().push(*at) } } }
+        for (at, what, ids) in lines { if what == "show" { for id in use_ids(ids) { m.entry(id).or_default().push(*at) } } }
         for v in m.values_mut() { v.sort_unstable() }
         Shows(m)
     }
@@ -1674,17 +1678,25 @@ impl Usage {
     fn write(&self) -> String {
         let mut s = format!("mememory usage 2\nfolded {}\n", self.folded.join(" "));
         for ((day, what), c) in &self.days { s += &format!("day {day} {what} {} {} {} {}\n", c[0], c[1], c[2], c[3]) }
-        for (at, what, ids) in &self.raw { s += &format!("raw {at} {what} {}\n", ids.join(",")) }
+        for (at, what, ids) in &self.raw {
+            let mut ids = use_ids(ids);
+            s += &format!("raw {at} {what} {}", ids.next().unwrap_or(""));
+            for id in ids { s.push(','); s.push_str(id) }
+            s.push('\n')
+        }
         s
     }
 
     fn count(&mut self, (at, what, ids): &UseLine, shows: &Shows) {
         let c = self.days.entry((fmt_time(*at)[..10].to_string(), what.clone())).or_default();
         c[0] += 1;
-        c[1] += ids.len() as u64;
-        if what == "recall" || what == "search" {
-            c[2] += ids.len() as u64;
-            c[3] += ids.iter().filter(|id| shows.opened(id, *at)).count() as u64;
+        let offered = what == "recall" || what == "search";
+        for id in use_ids(ids) {
+            c[1] += 1;
+            if offered {
+                c[2] += 1;
+                c[3] += u64::from(shows.opened(id, *at));
+            }
         }
     }
 }

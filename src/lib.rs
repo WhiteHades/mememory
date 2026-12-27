@@ -1231,8 +1231,9 @@ impl Store {
             Ok(link)
         })?.collect::<rusqlite::Result<_>>()?;
         let (mut history, mut cur) = (Vec::new(), id);
-        while let Some((p, pvf, pvt)) = self.conn.prepare_cached("SELECT id, valid_from, valid_to FROM memories WHERE superseded_by=?1")?
-            .query_row([cur], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))).optional()? {
+        let mut predecessor = self.conn.prepare_cached("SELECT id, valid_from, valid_to FROM memories WHERE superseded_by=?1")?;
+        while let Some((p, pvf, pvt)) = predecessor
+            .query_row([cur], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?))).optional()? {
             let mut previous = json!({});
             previous["id"] = hex_id(p).into();
             previous["valid_from"] = fmt_time(pvf).into();

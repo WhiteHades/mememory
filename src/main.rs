@@ -156,8 +156,7 @@ fn run(cli: Cli) -> Result<()> {
             if json { println!("{}", Value::Array(hits.iter().map(hit_json).collect())) } else { print!("{}", hits_text(&hits, history.dated())) }
         }
         Cmd::Show { target, json } => {
-            let v = store.show(&target)?;
-            store.note_use("show", &[store.resolve(&target)?]);
+            let v = show_and_note(&store, &target)?;
             if json { println!("{v}") } else { print!("{}", show_text(&v)) }
         }
         Cmd::Log { limit } => println!("{}", store.log(limit)?.join("\n")),
@@ -177,6 +176,13 @@ fn run(cli: Cli) -> Result<()> {
     }
     if wrote { for (good, line) in sync_all(&mut store, &actor) { if !good { eprintln!("mem: {line}") } } }
     Ok(())
+}
+
+fn show_and_note(store: &Store, target: &str) -> Result<Value> {
+    let id = store.resolve(target)?;
+    let v = store.show_id(id)?;
+    store.note_use("show", &[id]);
+    Ok(v)
 }
 
 fn hit_json(h: &Hit) -> Value {
@@ -839,7 +845,10 @@ fn call(store: &mut Store, actor: &str, p: &Value) -> Result<String> {
             store.note_use("search", &hits.iter().map(|h| h.id).collect::<Vec<_>>());
             if hits.is_empty() { "no matches".into() } else { hits_text(&hits, history.dated()) }
         }
-        "mem_show" => { let t = s("target").context("target")?; let v = store.show(&t)?; store.note_use("show", &[store.resolve(&t)?]); show_text(&v) }
+        "mem_show" => {
+            let target = a["target"].as_str().context("target")?;
+            show_text(&show_and_note(store, target)?)
+        }
         "mem_add" => { let (id, created) = store.add(actor, fields())?; if created { sync_all(store, actor); } format!("{}{}", hex_id(id), if created { "" } else { " (exists)" }) }
         "mem_update" => { let id = store.update(actor, &s("target").context("target")?, Fields { kind: None, name: None, ..fields() })?; sync_all(store, actor); hex_id(id) }
         "mem_retire" => { let id = store.retire(actor, &s("target").context("target")?, &s("reason").context("reason")?)?; sync_all(store, actor); format!("{} retired", hex_id(id)) }

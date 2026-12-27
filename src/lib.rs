@@ -1750,8 +1750,11 @@ fn resolve(conn: &Connection, s: &str) -> Result<i64> {
 
 /// The stored record of a memory, read from the event that created it.
 fn memory_record(conn: &Connection, id: i64, seq: i64) -> Result<Value> {
-    let (op, body): (String, Vec<u8>) = conn.prepare_cached("SELECT op, body FROM events WHERE seq=?1")?.query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let v: Value = serde_json::from_slice(&unpack(&body)?)?;
+    let mut stmt = conn.prepare_cached("SELECT op, body FROM events WHERE seq=?1")?;
+    let mut rows = stmt.query([seq])?;
+    let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let op = row.get_ref(0)?.as_str()?;
+    let v: Value = serde_json::from_slice(&unpack(row.get_ref(1)?.as_blob()?)?)?;
     let rec = if op == "supersede" { v["new"].clone() } else { v };
     ensure!(rec["id"].as_i64() == Some(id), "event {seq} does not hold memory {}", hex_id(id));
     Ok(rec)

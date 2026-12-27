@@ -973,7 +973,7 @@ impl Store {
         ensure!(since.zip(until).is_none_or(|(a, b)| a < b), "since must precede until");
         let as_of = as_of.map(parse_time).transpose()?;
         if limit == 0 { return Ok(Vec::new()) }
-        let tag = tag.map(|t| format!(" {t} "));
+        let tag = tag.map(|t| [" ", t, " "].concat());
         // Two date bounds, kind and tag.
         let mut args: [&dyn ToSql; 4] = [&kind; 4];
         let mut count = 0;

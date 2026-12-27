@@ -139,7 +139,9 @@ pub struct Store {
 pub fn in_scope(tags: &str, scopes: &[String]) -> bool {
     let mut global = true;
     for own in tags.split(' ').filter_map(|t| t.strip_prefix("in-")) {
-        if scopes.iter().any(|s| s.eq_ignore_ascii_case(own)) { return true }
+        if own.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            if scopes.iter().any(|s| s == own) { return true }
+        } else if scopes.contains(&own.to_lowercase()) { return true }
         global = false;
     }
     global

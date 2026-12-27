@@ -2142,10 +2142,11 @@ fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value, text: bool) 
             let mut all: Vec<&str> = tags.split(' ').filter(|t| !t.is_empty()).chain(b["tag"].as_str()).collect();
             all.sort();
             all.dedup();
-            conn.prepare_cached("UPDATE memories SET tags=?2 WHERE id=?1")?.execute(params![id, all.join(" ")])?;
+            let tags = all.join(" ");
+            conn.prepare_cached("UPDATE memories SET tags=?2 WHERE id=?1")?.execute(params![id, tags])?;
             if text {
                 let rec = memory_record(conn, id, mseq)?;
-                index(conn, id, &kind, &title, rec["body"].as_str().unwrap_or(""), &all.join(" "), name.as_deref(), true)?;
+                index(conn, id, &kind, &title, rec["body"].as_str().unwrap_or(""), &tags, name.as_deref(), true)?;
             }
         }
         other => bail!("unknown event op {other}"),
@@ -2155,7 +2156,12 @@ fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value, text: bool) 
 
 fn insert_memory(conn: &Connection, seq: i64, at: i64, r: &Value, text: bool) -> Result<()> {
     let id = r["id"].as_i64().context("memory without id")?;
-    let tags = r["tags"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let fields = r["tags"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let mut tags = String::with_capacity(fields.clone().map(|t| t.len() + 1).sum::<usize>().saturating_sub(1));
+    for (i, tag) in fields.enumerate() {
+        if i != 0 { tags.push(' ') }
+        tags.push_str(tag);
+    }
     let (kind, title, name) = (r["kind"].as_str().unwrap_or(""), r["title"].as_str().unwrap_or(""), r["name"].as_str());
     conn.prepare_cached("INSERT INTO memories(id, name, kind, title, tags, valid_from, seq) VALUES (?1,?2,?3,?4,?5,?6,?7)")?
         .execute(params![id, name, kind, title, tags, r["valid_from"].as_i64().unwrap_or(at), seq])?;

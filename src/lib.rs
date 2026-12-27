@@ -170,40 +170,44 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
     let reserve = (max / 4).min(240);
     let (mut kept, mut used): (Vec<(String, String, String)>, usize) = (Vec::new(), 0);
     let mut folded: Vec<Fold> = Vec::new();
-    let fold = |folded: &mut Vec<Fold>, g: String, n: String, first: bool| {
+    fn group(folded: &mut Vec<Fold>, g: String) -> &mut Fold {
         let i = folded.iter().rposition(|f| f.group == g).unwrap_or_else(|| {
             folded.push(Fold { group: g, ..Default::default() });
             folded.len() - 1
         });
-        let f = &mut folded[i];
-        if n.is_empty() { f.more = true; return }
-        f.count += 1;
-        if first || f.bytes < NAMES {
-            f.bytes += n.len() + 1;
-            if first { f.names.insert(0, n) } else { f.names.push(n) }
-        }
-    };
+        &mut folded[i]
+    }
     for (g, name, data) in items {
         if folded.is_empty() && !name.is_empty() {
             let l = line(&g, &name, data);
             if used + l.len() + 1 + reserve <= max { used += l.len() + 1; kept.push((g, name, l)); continue }
         }
-        fold(&mut folded, g, name, false);
+        let f = group(&mut folded, g);
+        if name.is_empty() { f.more = true; continue }
+        f.count += 1;
+        if f.bytes < NAMES {
+            f.bytes += name.len() + 1;
+            f.names.push(name);
+        }
     }
     let bare = |f: &Fold| format!("+{}{} more {}:", f.count, if f.more { "+" } else { "" }, f.group);
-    let need = |folded: &[Fold]| folded.iter().map(|f| bare(f).len() + 1).sum::<usize>();
+    let count_bytes = |f: &Fold| "+0 more :\n".len() + f.group.len() + usize::from(f.more) + f.count.max(1).ilog10() as usize;
+    let mut need = folded.iter().map(count_bytes).sum::<usize>();
     // Give back kept lines until the count lines fit.
-    while used + need(&folded) > max {
-        let Some((g, n, l)) = kept.pop() else { break };
+    while used + need > max {
+        let Some((g, n, l)) = kept.pop() else {
+            let all = format!("+{}{} more", folded.iter().map(|f| f.count).sum::<usize>(), if folded.iter().any(|f| f.more) { "+" } else { "" });
+            return (if all.len() < max { vec![all] } else { Vec::new() }, Vec::new());
+        };
         used -= l.len() + 1;
-        fold(&mut folded, g, n, true);
-    }
-    if used + need(&folded) > max {
-        let all = format!("+{}{} more", folded.iter().map(|f| f.count).sum::<usize>(), if folded.iter().any(|f| f.more) { "+" } else { "" });
-        return (if all.len() < max { vec![all] } else { Vec::new() }, Vec::new());
+        let f = group(&mut folded, g);
+        if f.count != 0 || f.more { need -= count_bytes(f) }
+        f.count += 1;
+        f.names.insert(0, n);
+        need += count_bytes(f);
     }
     // Share what is left between the count lines for names.
-    let mut spare = max - used - need(&folded);
+    let mut spare = max - used - need;
     let (mut out, mut names): (Vec<_>, Vec<_>) = kept.into_iter().map(|(_, name, line)| (line, name)).unzip();
     let left = folded.len();
     for (i, f) in folded.into_iter().enumerate() {

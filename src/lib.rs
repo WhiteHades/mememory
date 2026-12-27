@@ -1015,10 +1015,10 @@ impl Store {
                 if budget.is_some() && kept == BRIEF_SCAN { rows.push((k.clone(), String::new(), (0, String::new()))); break }
                 kept += 1;
                 rows.push((r.get(0)?, r.get(1)?, (r.get(3)?, r.get(2)?)));
+                if kept == 3 && k == "audit" { break }
             }
         }
-        let mut audits = 0;
-        let items = rows.into_iter().filter(|(k, _, _)| k != "audit" || { audits += 1; audits <= 3 });
+        let items = rows.into_iter();
         let line = |kind: &str, name: &str, (from, title): (i64, String)| format!("{kind} {name} ({}): {}", &fmt_time(from)[..10], clip(&title, 100));
         let lines = match budget { Some(b) => fit(items, b.saturating_mul(4), line), None => items.map(|(k, n, d)| line(&k, &n, d)).collect() };
         Ok(lines.join("\n"))

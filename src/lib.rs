@@ -1213,10 +1213,12 @@ impl Store {
     /// A memory by its exact id, with no name or prefix lookup.
     pub fn show_id(&self, id: i64) -> Result<Value> {
         let (name, kind, title, tags, vf, vt, sup, seq): (Option<String>, String, String, String, i64, Option<i64>, Option<i64>, i64) =
-            self.conn.query_row("SELECT name, kind, title, tags, valid_from, valid_to, superseded_by, seq FROM memories WHERE id=?1", [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).optional()?.with_context(|| format!("no memory {}", hex_id(id)))?;
+            self.conn.prepare_cached("SELECT name, kind, title, tags, valid_from, valid_to, superseded_by, seq FROM memories WHERE id=?1")?
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+                .optional()?.with_context(|| format!("no memory {}", hex_id(id)))?;
         let mut rec = memory_record(&self.conn, id, seq)?;
-        let (actor, at): (String, i64) = self.conn.query_row("SELECT actor, at FROM events WHERE seq=?1", [seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (actor, at): (String, i64) = self.conn.prepare_cached("SELECT actor, at FROM events WHERE seq=?1")?
+            .query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut stmt = self.conn.prepare_cached(
             "SELECT 'out', l.rel, l.dst, m.title FROM links l LEFT JOIN memories m ON m.id=l.dst WHERE l.src=?1
              UNION ALL SELECT 'in', l.rel, l.src, m.title FROM links l LEFT JOIN memories m ON m.id=l.src WHERE l.dst=?1")?;

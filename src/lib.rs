@@ -190,7 +190,6 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
             f.names.push(name);
         }
     }
-    let bare = |f: &Fold| format!("+{}{} more {}:", f.count, if f.more { "+" } else { "" }, f.group);
     let count_bytes = |f: &Fold| "+0 more :\n".len() + f.group.len() + usize::from(f.more) + f.count.max(1).ilog10() as usize;
     let mut need = folded.iter().map(count_bytes).sum::<usize>();
     // Give back kept lines until the count lines fit.
@@ -211,7 +210,7 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
     let (mut out, mut names): (Vec<_>, Vec<_>) = kept.into_iter().map(|(_, name, line)| (line, name)).unzip();
     let left = folded.len();
     for (i, f) in folded.into_iter().enumerate() {
-        let mut l = bare(&f);
+        let mut l = format!("+{}{} more {}:", f.count, if f.more { "+" } else { "" }, f.group);
         let start = l.len();
         let room = start + (spare / (left - i)).min(NAMES);
         let mut shown = 0;

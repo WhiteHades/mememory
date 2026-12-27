@@ -289,13 +289,17 @@ pub fn fit<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, 
 
 /// `fit`, also returning the names its lines show, kept or folded.
 pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> (Vec<String>, Vec<String>) {
+    fit_items(items, max, line)
+}
+
+fn fit_items<T, S: std::ops::Deref<Target = str> + Eq + Default>(items: impl IntoIterator<Item = (S, S, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> (Vec<String>, Vec<S>) {
     const NAMES: usize = 320;
     #[derive(Default)]
-    struct Fold { group: String, count: usize, names: Vec<String>, bytes: usize, more: bool }
+    struct Fold<S> { group: S, count: usize, names: Vec<S>, bytes: usize, more: bool }
     let reserve = (max / 4).min(240);
-    let (mut kept, mut used): (Vec<(String, String, String)>, usize) = (Vec::new(), 0);
-    let mut folded: Vec<Fold> = Vec::new();
-    fn group(folded: &mut Vec<Fold>, g: String) -> &mut Fold {
+    let (mut kept, mut used): (Vec<(S, S, String)>, usize) = (Vec::new(), 0);
+    let mut folded: Vec<Fold<S>> = Vec::new();
+    fn group<S: Eq + Default>(folded: &mut Vec<Fold<S>>, g: S) -> &mut Fold<S> {
         let i = folded.iter().rposition(|f| f.group == g).unwrap_or_else(|| {
             folded.push(Fold { group: g, ..Default::default() });
             folded.len() - 1
@@ -315,7 +319,7 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
             f.names.push(name);
         }
     }
-    let count_bytes = |f: &Fold| "+0 more :\n".len() + f.group.len() + usize::from(f.more) + f.count.max(1).ilog10() as usize;
+    let count_bytes = |f: &Fold<S>| "+0 more :\n".len() + f.group.len() + usize::from(f.more) + f.count.max(1).ilog10() as usize;
     let mut need = folded.iter().map(count_bytes).sum::<usize>();
     // Give back kept lines until the count lines fit.
     while used + need > max {
@@ -335,7 +339,7 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
     let (mut out, mut names): (Vec<_>, Vec<_>) = kept.into_iter().map(|(_, name, line)| (line, name)).unzip();
     let left = folded.len();
     for (i, f) in folded.into_iter().enumerate() {
-        let mut l = format!("+{}{} more {}:", f.count, if f.more { "+" } else { "" }, f.group);
+        let mut l = format!("+{}{} more {}:", f.count, if f.more { "+" } else { "" }, &*f.group);
         let start = l.len();
         let room = start + (spare / (left - i)).min(NAMES);
         let mut shown = 0;
@@ -1647,18 +1651,17 @@ impl Store {
         let line = |_: &str, name: &str, title: &str| format!("* [{name}]({name}.md): {}", clip(title, 100));
         let max = budget.saturating_mul(4);
         let footer = budget == 0 || FOOTER.len() < max;
-        let (mut lines, names) = if budget == 0 {
-            rows.iter().map(|(k, n, _, t, _)| (line(k, n, t), n.clone())).unzip()
+        let items = rows.iter().map(|(k, n, _, t, _)| (*k, n.as_str(), t.as_str()));
+        let (lines, names) = if budget == 0 {
+            items.map(|(k, n, t)| (line(k, n, t), n)).unzip()
         } else {
-            let items = rows.iter().map(|(k, n, _, t, _)| (k.to_string(), n.clone(), t.as_str()));
-            fit_named(items, if footer { max - FOOTER.len() - 1 } else { max }, line)
+            fit_items(items, if footer { max - FOOTER.len() - 1 } else { max }, line)
         };
-        if footer { lines.push(FOOTER.into()) }
         // Files first and the index last, so an index never names a file not yet written. A file sync keeps (a
         // refused edit, a note with no header) is never written over.
         let named: std::collections::HashSet<_> = names.into_iter().collect();
         for (kind, name, id, title, seq) in &rows {
-            if !named.contains(name) { continue }
+            if !named.contains(name.as_str()) { continue }
             let file = format!("{name}.md");
             if keep.is_some_and(|k| k.contains(&file)) { continue }
             if since.is_none_or(|w| *seq > w) || rewrite.contains(&file) || tagged.contains(id) || !dir.join(&file).exists() {
@@ -1666,7 +1669,13 @@ impl Store {
                 write_if_changed(&dir.join(&file), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(title)))?;
             }
         }
-        write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
+        {
+            let parts = lines.iter().map(String::as_str).chain(footer.then_some(FOOTER));
+            let mut index = String::with_capacity(parts.clone().map(|s| s.len() + 1).sum());
+            for part in parts { index.push_str(part); index.push('\n') }
+            if index.is_empty() { index.push('\n') }
+            write_if_changed(&dir.join("MEMORY.md"), &index)?;
+        }
         // Files of memories not named in the index go. A current name is one indexed lookup. A name only in history
         // would need the whole log, so a plain export checks those together in one pass. A sync never needs that
         // pass: every file it saw changed was stored (so its name is current) or is in `keep`, and a file the last

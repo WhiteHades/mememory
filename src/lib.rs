@@ -1736,9 +1736,9 @@ fn resolve(conn: &Connection, s: &str) -> Result<i64> {
         return Ok(id);
     }
     ensure!((4..=12).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()), "no memory named {s}");
-    let pad = 12 - s.len();
-    let lo = i64::from_str_radix(&format!("{s}{}", "0".repeat(pad)), 16)?;
-    let hi = i64::from_str_radix(&format!("{s}{}", "f".repeat(pad)), 16)?;
+    let span = 1_i64 << (4 * (12 - s.len()));
+    let lo = i64::from_str_radix(s, 16)? * span;
+    let hi = lo + span - 1;
     let ids: Vec<i64> = conn.prepare_cached("SELECT id FROM memories WHERE id BETWEEN ?1 AND ?2 LIMIT 2")?.query_map([lo, hi], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     match ids.as_slice() {
         [one] => Ok(*one),

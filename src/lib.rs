@@ -1641,8 +1641,8 @@ impl Usage {
         let Some(first) = self.days.keys().find_map(|(day, _)| parse_time(day).ok()) else { return Ok(Vec::new()) };
         let end = parse_time(&fmt_time(now())[..10])?;
         let mut at = first.min(end - 29 * 86_400);
-        let mut out = Vec::new();
-        let idle = |from, to| (from..to).step_by(86_400).map(|t| (fmt_time(t)[..10].to_string(), 0)).collect::<Vec<_>>();
+        let mut out = Vec::with_capacity(((end - at) / 86_400 + 1) as usize);
+        let idle = |from, to| (from..to).step_by(86_400).map(|t| (fmt_time(t)[..10].to_string(), 0));
         let mut rows = self.days.iter().peekable();
         while let Some(((day, _), c)) = rows.next() {
             let Ok(date) = parse_time(day) else { continue };

@@ -53,7 +53,10 @@ struct Linear { w: Vec<u8>, wide: Vec<i16>, cols: usize, scale: Vec<f32>, bias: 
 struct Layer { q: Linear, k: Linear, v: Linear, out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
 
 /// `voc` holds the vocabulary sorted by bytes: `count + 1` offsets, `count` ids, then the text, searched in place.
-pub struct Embedder { voc: Vec<u8>, count: usize, file: File, words: u64, pos: Linear, kind: Vec<f32>, ln: [Vec<f32>; 2], layers: Vec<Layer> }
+pub struct Embedder {
+    voc: Vec<u8>, count: usize, file: File, words: u64, pos: Linear, kind: Vec<f32>, ln: [Vec<f32>; 2], layers: Vec<Layer>,
+    last_query: Option<([u8; 32], Vec<f32>)>,
+}
 
 impl Embedder {
     /// Load the model; downloads and converts it first only when `download` is set.
@@ -102,7 +105,7 @@ impl Embedder {
             q: next()?, k: next()?, v: next()?, out: next()?, ln1: [nf()?, nf()?],
             up: Linear { gelu: true, ..next()? }, down: next()?, ln2: [nf()?, nf()?],
         })).collect::<Result<Vec<_>>>()?;
-        Ok(Some(Embedder { voc, count, file, words, pos, kind, ln, layers }))
+        Ok(Some(Embedder { voc, count, file, words, pos, kind, ln, layers, last_query: None }))
     }
 
     /// Embed documents, one thread per core.
@@ -123,7 +126,16 @@ impl Embedder {
         }
     }
 
-    pub fn query(&mut self, q: &str) -> Result<Vec<f32>> { self.embed(&format!("{QUERY_PREFIX}{q}"), std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)) }
+    pub fn query(&mut self, q: &str) -> Result<Vec<f32>> {
+        // A widened model keeps only the last query digest and vector. Search still reads the current store.
+        let key = (!self.layers[0].q.wide.is_empty()).then(|| <[u8; 32]>::from(Sha256::digest(q)));
+        if let (Some(key), Some((prev, vector))) = (key, &self.last_query)
+            && key == *prev { return Ok(vector.clone()) }
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        let vector = self.embed(&format!("{QUERY_PREFIX}{q}"), threads)?;
+        if let Some(key) = key { self.last_query = Some((key, vector.clone())) }
+        Ok(vector)
+    }
 
     /// The [CLS] vector of the encoder's last layer, unit length. With more than one thread, a pool lives for
     /// the whole text and each layer's matrices are split across it by output rows.

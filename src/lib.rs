@@ -1179,9 +1179,7 @@ impl Store {
         };
         // Count ranked rows separately from eligible matches. A page past the last
         // match is empty, even when the full scan had to replace the first pool.
-        let run = |sql: &str, first: Option<&str>| -> Result<(Vec<Hit>, usize, bool)> {
-            let mut stmt = self.conn.prepare_cached(sql)?;
-            let mut rows = stmt.query(params_from_iter(first.iter().map(|q| q as &dyn ToSql).chain(args.clone().copied())))?;
+        let page = |mut rows: rusqlite::Rows<'_>| -> Result<(Vec<Hit>, usize, bool)> {
             let (mut out, mut seen, mut skip) = (Vec::new(), 0, offset);
             while out.len() < limit && let Some(row) = rows.next()? {
                 seen += 1;
@@ -1191,9 +1189,29 @@ impl Store {
             }
             Ok((out, seen, skip < offset))
         };
+        let run = |sql: &str, first: Option<&str>| {
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            page(stmt.query(params_from_iter(first.iter().map(|q| q as &dyn ToSql).chain(args.clone().copied())))?)
+        };
         // Stemming already joins forms of a word, so only the last word, the one still being typed, matches as a
         // prefix: a short earlier word such as "read" would otherwise expand to most of the store's terms.
-        let mut words = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+        let mut words = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
+        // Merge ordered ranges of the facts index. Bound the query size for stores with many custom kinds.
+        let _snapshot;
+        if kind.is_none() && !history.dated() && words.peek().is_none() {
+            const MAX_KINDS: usize = 8;
+            _snapshot = self.conn.unchecked_transaction()?;
+            let kinds = self.current_kinds(MAX_KINDS + 1)?;
+            if kinds.is_empty() { return Ok(Vec::new()) }
+            if kinds.len() <= MAX_KINDS {
+                // Unary plus on the parameter keeps SQLite with STAT4 from replanning the merge on every bind.
+                let arms = vec!["SELECT * FROM facts WHERE kind = +?"; kinds.len()].join(" UNION ALL ");
+                let mut stmt = self.conn.prepare_cached(&format!(
+                    "WITH facts AS NOT MATERIALIZED (SELECT {cols}, m.seq FROM memories m WHERE {filter})
+                     {arms} ORDER BY seq DESC"))?;
+                return page(stmt.query(params_from_iter(tag.iter().chain(&kinds)))?).map(|p| p.0);
+            }
+        }
         let Some(first) = words.next() else {
             // Facts: read the small partial index, then sort; events: walk the seq index newest first.
             let order = if ranged { "m.valid_from DESC, m.seq" } else if kind == Some("event") || history.dated() { "m.seq" } else { "+m.seq" };
@@ -1246,17 +1264,21 @@ impl Store {
         Ok(best.into_sorted_vec().into_iter().skip(offset).map(|(_, id)| by_id.query_row([id], read_hit)).collect::<rusqlite::Result<_>>()?)
     }
 
+    // The distinct current fact kinds, one index seek each.
+    fn current_kinds(&self, limit: usize) -> rusqlite::Result<Vec<String>> {
+        self.conn.prepare_cached(
+            "WITH RECURSIVE k(x) AS (SELECT min(kind) FROM memories WHERE valid_to IS NULL AND kind != 'event'
+               UNION ALL SELECT (SELECT min(kind) FROM memories WHERE valid_to IS NULL AND kind != 'event' AND kind > x) FROM k WHERE x IS NOT NULL)
+             SELECT x FROM k WHERE x IS NOT NULL")?.query_map([], |r| r.get(0))?.take(limit).collect()
+    }
+
     /// What an agent needs first, one line each: tasks, decisions, rules, other facts by kind, then the three
     /// newest audits; newest first within each kind. With a tag, only memories carrying it. With a budget, about
     /// that many tokens: whatever does not fit is named in one line per kind (see `fit`), so the size stays fixed
     /// as memories grow. Each kind reads the facts index in order.
     pub fn brief(&self, tag: Option<&str>, budget: Option<usize>) -> Result<String> {
         let t = format!(" {} ", tag.unwrap_or_default());
-        // The distinct kinds, one index seek each.
-        let mut kinds: Vec<String> = self.conn.prepare_cached(
-            "WITH RECURSIVE k(x) AS (SELECT min(kind) FROM memories WHERE valid_to IS NULL AND kind != 'event'
-               UNION ALL SELECT (SELECT min(kind) FROM memories WHERE valid_to IS NULL AND kind != 'event' AND kind > x) FROM k WHERE x IS NOT NULL)
-             SELECT x FROM k WHERE x IS NOT NULL")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut kinds = self.current_kinds(usize::MAX)?;
         kinds.sort_by_key(|k| ["task", "decision", "feedback"].iter().position(|x| x == k).unwrap_or(if k == "audit" { 4 } else { 3 }));
         let mut stmt = self.conn.prepare_cached(
             "SELECT coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories

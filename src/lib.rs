@@ -1585,14 +1585,18 @@ fn read_plain(path: &Path) -> Result<String> {
 }
 
 /// One usage line: time, action and memory ids; `None` for anything malformed.
-type UseLine = (i64, String, Vec<String>);
+type UseLine = (i64, String, String);
+
+fn use_ids(ids: &str) -> impl Iterator<Item = &str> {
+    ids.split(',').filter(|s| !s.is_empty())
+}
 
 fn use_line(l: &str) -> Option<UseLine> {
     let mut f = l.split(' ');
     let at = f.next()?.parse().ok().filter(|t| (0..=253_402_300_799).contains(t))?;
-    let what = f.next().filter(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase()))?.to_string();
-    let ids: Vec<String> = f.next().unwrap_or("").split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
-    (f.next().is_none() && ids.iter().all(|i| i.chars().all(|c| c.is_ascii_hexdigit()))).then_some((at, what, ids))
+    let what = f.next().filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()))?;
+    let ids = f.next().unwrap_or("");
+    (f.next().is_none() && ids.bytes().all(|b| b == b',' || b.is_ascii_hexdigit())).then(|| (at, what.to_string(), ids.to_string()))
 }
 
 /// When each memory was opened with show, sorted, to ask whether a show follows an offer within a day.
@@ -1601,7 +1605,7 @@ struct Shows<'a>(std::collections::HashMap<&'a str, Vec<i64>>);
 impl<'a> Shows<'a> {
     fn new(lines: impl Iterator<Item = &'a UseLine>) -> Self {
         let mut m: std::collections::HashMap<&str, Vec<i64>> = Default::default();
-        for (at, what, ids) in lines { if what == "show" { for id in ids { m.entry(id.as_str()).or_default().push(*at) } } }
+        for (at, what, ids) in lines { if what == "show" { for id in use_ids(ids) { m.entry(id).or_default().push(*at) } } }
         for v in m.values_mut() { v.sort_unstable() }
         Shows(m)
     }
@@ -1619,12 +1623,11 @@ impl Usage {
     /// Use for all time and for the last 7 days: how often each action ran, how many memories it touched, and
     /// how often a memory that recall or search showed was opened with show within a day; then each month.
     fn lines(&self) -> Vec<String> {
-        let t = self;
-        if t.days.is_empty() { return Vec::new() }
+        let Some(((first, _), _)) = self.days.first_key_value() else { return Vec::new() };
         let week = fmt_time(now() - 6 * 86_400)[..10].to_string();
         let sum = |since: &str| {
             let mut s: std::collections::BTreeMap<&str, [u64; 4]> = Default::default();
-            for ((day, what), c) in &t.days { if day.as_str() >= since { for (a, b) in s.entry(what.as_str()).or_default().iter_mut().zip(c) { *a += b } } }
+            for ((day, what), c) in &self.days { if day.as_str() >= since { for (a, b) in s.entry(what.as_str()).or_default().iter_mut().zip(c) { *a += b } } }
             s
         };
         let line = |label: String, s: &std::collections::BTreeMap<&str, [u64; 4]>| {
@@ -1632,10 +1635,9 @@ impl Usage {
             let opened = ["recall", "search"].iter().filter_map(|w| s.get(w).filter(|c| c[2] > 0).map(|c| format!("{w} {} of {} opened ({:.0}%)", c[3], c[2], 100.0 * c[3] as f64 / c[2] as f64))).collect::<Vec<_>>();
             format!("{label}: {counts}{}", if opened.is_empty() { String::new() } else { format!("; {}", opened.join(", ")) })
         };
-        let first = t.days.keys().next().map(|k| k.0.clone()).unwrap_or_default();
         let mut out = vec![line(format!("usage since {first}"), &sum("")), line("last 7 days".into(), &sum(&week))];
         let mut months: std::collections::BTreeMap<&str, std::collections::BTreeMap<&str, u64>> = Default::default();
-        for ((day, what), c) in &t.days { *months.entry(&day[..7]).or_default().entry(what.as_str()).or_default() += c[0] }
+        for ((day, what), c) in &self.days { *months.entry(&day[..7]).or_default().entry(what.as_str()).or_default() += c[0] }
         if months.len() > 1 { out.extend(months.iter().map(|(m, c)| format!("  {m}: {}", c.iter().map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")))) }
         out
     }
@@ -1652,7 +1654,8 @@ impl Usage {
         let mut out = Vec::new();
         while at <= end {
             let day = fmt_time(at)[..10].to_string();
-            out.push((day.clone(), per.get(day.as_str()).copied().unwrap_or(0)));
+            let count = per.get(day.as_str()).copied().unwrap_or(0);
+            out.push((day, count));
             at += 86_400;
         }
         Ok(out)
@@ -1679,17 +1682,25 @@ impl Usage {
     fn write(&self) -> String {
         let mut s = format!("mememory usage 2\nfolded {}\n", self.folded.join(" "));
         for ((day, what), c) in &self.days { s += &format!("day {day} {what} {} {} {} {}\n", c[0], c[1], c[2], c[3]) }
-        for (at, what, ids) in &self.raw { s += &format!("raw {at} {what} {}\n", ids.join(",")) }
+        for (at, what, ids) in &self.raw {
+            let mut ids = use_ids(ids);
+            s += &format!("raw {at} {what} {}", ids.next().unwrap_or(""));
+            for id in ids { s.push(','); s.push_str(id) }
+            s.push('\n')
+        }
         s
     }
 
     fn count(&mut self, (at, what, ids): &UseLine, shows: &Shows) {
         let c = self.days.entry((fmt_time(*at)[..10].to_string(), what.clone())).or_default();
         c[0] += 1;
-        c[1] += ids.len() as u64;
-        if what == "recall" || what == "search" {
-            c[2] += ids.len() as u64;
-            c[3] += ids.iter().filter(|id| shows.opened(id, *at)).count() as u64;
+        let offered = what == "recall" || what == "search";
+        for id in use_ids(ids) {
+            c[1] += 1;
+            if offered {
+                c[2] += 1;
+                c[3] += u64::from(shows.opened(id, *at));
+            }
         }
     }
 }

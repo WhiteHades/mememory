@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, ToSql, TransactionBehavior, params, params_from_iter};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -1170,7 +1171,7 @@ impl Store {
                 ensure!(seq == seen + 1, "event {} is missing", seen + 1);
                 let raw = unpack(stored)?;
                 let (next, sig) = chain(&key, &head, seq, at, actor, op, &raw);
-                ensure!(sig[..] == mac[..], "event {seq}: content, order or signature changed after it was written");
+                ensure!(sig == mac, "event {seq}: content, order or signature changed after it was written");
                 (head, seen) = (next, seq);
                 if let Some((s, h)) = &anchor && *s == seq { anchored |= *h == hex(&head) }
                 apply(&replay, seq, at, op, &serde_json::from_slice(&raw)?, false)?;
@@ -2011,18 +2012,18 @@ fn pack(raw: &[u8]) -> Result<Vec<u8>> {
     Ok([&[1u8][..], &zstd::bulk::compress(raw, 9)?].concat())
 }
 
-fn unpack(stored: &[u8]) -> Result<Vec<u8>> {
+fn unpack(stored: &[u8]) -> Result<Cow<'_, [u8]>> {
     match stored.split_first() {
-        Some((0, rest)) => Ok(rest.to_vec()),
+        Some((0, rest)) => Ok(Cow::Borrowed(rest)),
         Some((1, rest)) => {
             // One context per thread: making one per event cost most of a replay's decompression time.
             thread_local! { static DCTX: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) }; }
             match zstd::zstd_safe::get_frame_content_size(rest) {
                 Ok(Some(n)) if n <= 64 << 20 => DCTX.with_borrow_mut(|d| {
                     let d = match d { Some(d) => d, None => d.insert(zstd::bulk::Decompressor::new()?) };
-                    Ok(d.decompress(rest, n as usize)?)
+                    Ok(Cow::Owned(d.decompress(rest, n as usize)?))
                 }),
-                _ => Ok(zstd::stream::decode_all(rest)?),
+                _ => Ok(Cow::Owned(zstd::stream::decode_all(rest)?)),
             }
         }
         _ => bail!("unknown body encoding"),

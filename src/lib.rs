@@ -2286,7 +2286,7 @@ fn write_if_changed(path: &Path, text: &str) -> Result<()> {
             }
         }
     }
-    write_private(path, text.as_bytes(), false)
+    write_private(path, data, false)
 }
 
 /// Version 1 to 3: verify the old chain with the existing key and, while holding the old

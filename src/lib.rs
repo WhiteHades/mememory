@@ -1237,12 +1237,7 @@ impl Store {
         let kept_before: std::collections::HashSet<String> = old.get("keep").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
         let mut keep = std::collections::HashSet::new();
         for path in entries {
-            let meta = match fs::metadata(&path) {
-                Ok(m) if m.is_file() => m,
-                Ok(_) => continue,
-                Err(_) if path.is_symlink() => continue,
-                Err(e) => return Err(e.into()),
-            };
+            let Some(meta) = fs::metadata(&path).ok().filter(|m| m.is_file()) else { continue };
             let file = path.file_name().unwrap().to_string_lossy().into_owned();
             let seen = known.get(&file);
             let text = if seen.is_some_and(|k| k[1] == stamp(&meta)) { None } else { Some(fs::read_to_string(&path)?) };

@@ -2400,9 +2400,11 @@ fn wiki_links(body: &str) -> impl Iterator<Item = Box<str>> {
     body.split("[[").skip(1).filter_map(|s| s.split_once("]]").map(|(t, _)| t.trim().into()))
 }
 
-fn yaml_str(s: &str) -> String {
-    let plain = !s.contains(['"', ':', '#']) && !s.starts_with(['-', '[', '{', '*', '&', '!', '|', '>', '\'']) && !s.chars().any(char::is_control);
-    if plain { return s.to_string() }
+fn yaml_str(s: &str) -> Cow<'_, str> {
+    use std::fmt::Write as _;
+    let quote = s.starts_with(['-', '[', '{', '*', '&', '!', '|', '>', '\''])
+        || s.chars().any(|c| matches!(c, '"' | ':' | '#') || c.is_control());
+    if !quote { return Cow::Borrowed(s) }
     // Double quoted, with every control character escaped, so the value stays on one line.
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -2413,12 +2415,12 @@ fn yaml_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
-            c if c.is_control() => out.push_str(&format!("\\x{:02X}", c as u32)),
+            c if c.is_control() => write!(out, "\\x{:02X}", c as u32).unwrap(),
             c => out.push(c),
         }
     }
     out.push('"');
-    out
+    Cow::Owned(out)
 }
 
 /// The value `yaml_str` wrote, or an agent wrote in YAML's double quoted form: exactly the outer quotes go, and

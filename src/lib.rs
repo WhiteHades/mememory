@@ -1679,7 +1679,7 @@ impl Store {
             let numbered = seg.as_bytes().first()?.is_ascii_digit() && seg.bytes().all(|b| b.is_ascii_digit() || b == b'-');
             ((numbered || seg == "old") && e.file_type().ok()?.is_file()).then(|| (seg.to_string(), e.path()))
         }).collect();
-        out.sort();
+        out.sort_unstable();
         Ok(out)
     }
 

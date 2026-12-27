@@ -46,8 +46,7 @@ pub fn installed() -> bool {
     File::open(cache_dir().join(FILE)).and_then(|f| f.read_exact_at(&mut m, 0)).is_ok() && &m == MAGIC
 }
 
-/// A linear layer: `rows` outputs over `cols` inputs, its int8 weights row by row.
-/// `wide` holds the same weights as 16 bit integers once `widen` ran, for a process that embeds many texts.
+/// A linear layer stores each weight once, as a signed byte or a widened 16 bit integer.
 struct Linear { w: Vec<u8>, wide: Vec<i16>, cols: usize, scale: Vec<f32>, bias: Vec<f32>, gelu: bool }
 
 struct Layer { q: Linear, k: Linear, v: Linear, out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
@@ -126,10 +125,11 @@ impl Embedder {
         Ok(vectors)
     }
 
-    /// Widen every weight to 16 bits once (about 22 MB), so a long running process skips that step per text.
+    /// Replace each layer matrix with its widened weights for repeated inference.
     pub fn widen(&mut self) {
         for l in self.layers.iter_mut().flat_map(|l| [&mut l.q, &mut l.k, &mut l.v, &mut l.out, &mut l.up, &mut l.down]) {
-            l.wide = l.w.iter().map(|&b| i16::from(b as i8)).collect();
+            if l.w.is_empty() { continue }
+            l.wide = std::mem::take(&mut l.w).into_iter().map(|b| i16::from(b as i8)).collect();
         }
     }
 

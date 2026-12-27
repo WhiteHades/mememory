@@ -69,8 +69,9 @@ pub fn looks_secret(text: &str) -> bool {
         }
     }
     let mut words = text.split_whitespace();
-    let (mut previous, mut push_options) = ("", false);
+    let (mut previous, mut push_options, mut quote) = ("", false, None::<char>);
     while let Some(raw) = words.next() {
+        let token = raw;
         let raw = raw.trim_start_matches(['"', '\'', '`']);
         let word = raw.trim_end_matches(['"', '\'', '`']);
         if word.eq_ignore_ascii_case("bearer") {
@@ -88,7 +89,7 @@ pub fn looks_secret(text: &str) -> bool {
                 if !previous.eq_ignore_ascii_case("the") || !matches!(noun, "flag" | "option") { return true }
             }
             let login = match word {
-                "-u" if push_options => None,
+                "-u" if push_options && quote.is_none() => None,
                 "-u" | "--user" => args.next(),
                 _ => raw.strip_prefix("-u").or_else(|| raw.strip_prefix("--user=")),
             };
@@ -104,9 +105,17 @@ pub fn looks_secret(text: &str) -> bool {
                 if login.split_once(':').is_some_and(|(_, pass)| !pass.starts_with("//")) { return true }
             }
         }
-        push_options = (previous == "git" && word == "push")
-            || (push_options && !word.contains([';', '|', '&', '(', ')', '`'])
-                && (word.starts_with('-') || matches!(previous, "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec")));
+        if push_options {
+            // Keep checking the contents of quoted option values for credentials.
+            push_options = !word.contains([';', '|', '&', '(', ')', '`'])
+                && (quote.is_some() || word.starts_with('-') || matches!(previous, "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec"));
+            if push_options {
+                for c in token.chars().filter(|c| matches!(c, '\'' | '"')) {
+                    if quote == Some(c) { quote = None } else if quote.is_none() { quote = Some(c) }
+                }
+            } else { quote = None }
+        }
+        if previous == "git" && word == "push" { push_options = true }
         previous = word;
         if word.len() >= 32 && word.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
             t.len() >= 32 && t.bytes().any(|b| b.is_ascii_uppercase()) && t.bytes().any(|b| b.is_ascii_lowercase()) && t.bytes().any(|b| b.is_ascii_digit())

@@ -204,19 +204,18 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
     }
     // Share what is left between the count lines for names.
     let mut spare = max - used - need(&folded);
-    let mut names: Vec<String> = kept.iter().map(|k| k.1.clone()).collect();
-    let mut out: Vec<String> = kept.into_iter().map(|k| k.2).collect();
+    let (mut out, mut names): (Vec<_>, Vec<_>) = kept.into_iter().map(|(_, name, line)| (line, name)).unzip();
     let left = folded.len();
-    for (i, f) in folded.iter().enumerate() {
-        let mut l = bare(f);
+    for (i, f) in folded.into_iter().enumerate() {
+        let mut l = bare(&f);
         let start = l.len();
         let room = start + (spare / (left - i)).min(NAMES);
         let mut shown = 0;
-        for n in &f.names {
+        for n in f.names {
             if l.len() + 1 + n.len() + if shown + 1 < f.count { 4 } else { 0 } > room { break }
             l.push(' ');
-            l.push_str(n);
-            names.push(n.clone());
+            l.push_str(&n);
+            names.push(n);
             shown += 1;
         }
         if (shown < f.count || f.more) && l.len() + 4 <= room { l.push_str(" …") }

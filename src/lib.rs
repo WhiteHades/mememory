@@ -832,17 +832,21 @@ impl Store {
         let path = self.vec_path();
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let generation = Self::vec_bump(&tx)?;
-        let mut buf = Self::vec_head(generation).to_vec();
         let mut rows = 0i64;
-        {
+        write_private_with(&path, false, |file| {
+            let mut buf = std::io::BufWriter::with_capacity(64 * 1024, file);
+            buf.write_all(&Self::vec_head(generation))?;
             let mut stmt = tx.prepare("SELECT id, v FROM vectors")?;
             let mut q = stmt.query([])?;
             while let Some(r) = q.next()? {
                 let v = r.get_ref(1)?.as_blob()?;
-                if v.len() == VEC_REC - 8 { buf.extend(r.get::<_, i64>(0)?.to_le_bytes()); buf.extend(v); rows += 1 }
+                if v.len() != VEC_REC - 8 { continue }
+                buf.write_all(&r.get::<_, i64>(0)?.to_le_bytes())?;
+                buf.write_all(v)?;
+                rows += 1;
             }
-        }
-        write_private(&path, &buf, false)?;
+            Ok(buf.flush()?)
+        })?;
         tx.execute("INSERT INTO vector_state(k, v) VALUES ('rows', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [rows])?;
         tx.commit()?;
         Ok(())

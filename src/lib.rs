@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, ToSql, TransactionBehavior, params, params_from_iter};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -40,6 +41,7 @@ const SECRET_MARKERS: &[&str] = &[
 ];
 const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "bearer"];
 const EXPORT_KINDS: &[&str] = &["feedback", "user", "project", "reference"];
+const SESSION_KINDS: [&str; 3] = ["task", "decision", "audit"];
 const COMPRESS_OVER: usize = 192;
 
 /// Text that looks like a credential: a known token prefix, `password=x`-style
@@ -125,7 +127,25 @@ pub fn in_scope(tags: &str, scopes: &[String]) -> bool {
 /// A memory's name, or its id when it has none.
 pub fn label(name: Option<String>, id: i64) -> String { name.unwrap_or_else(|| hex_id(id)) }
 
-pub fn esc(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }
+pub fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_escaped(&mut out, s);
+    out
+}
+
+fn push_escaped(out: &mut String, s: &str) {
+    let mut start = 0;
+    for i in memchr::memchr3_iter(b'&', b'<', b'>', s.as_bytes()) {
+        if i > start { out.push_str(&s[start..i]); }
+        out.push_str(match s.as_bytes()[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            _ => "&gt;",
+        });
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
+}
 
 /// Uses per day, oldest first: (YYYY-MM-DD, count).
 pub type DayCounts = Vec<(String, u64)>;
@@ -160,23 +180,28 @@ fn key_path() -> PathBuf { setting("MEM_KEY").map(PathBuf::from).unwrap_or_else(
 /// and every memory is still reachable by name. Items stream through: only the kept lines and a few names per
 /// group are held. A budget too small even for the counts gives one total count line, or nothing. An item with an
 /// empty name marks that its group goes on beyond what was read: its count line then reads `+N+ more`.
-/// A folded group: its name, how many items folded, the first names, and whether more lie beyond what was read.
-type Fold = (String, usize, Vec<String>, bool);
-
 pub fn fit<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> Vec<String> { fit_named(items, max, line).0 }
 
 /// `fit`, also returning the names its lines show, kept or folded.
 pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> (Vec<String>, Vec<String>) {
     const NAMES: usize = 320;
+    #[derive(Default)]
+    struct Fold { group: String, count: usize, names: Vec<String>, bytes: usize, more: bool }
     let reserve = (max / 4).min(240);
     let (mut kept, mut used): (Vec<(String, String, String)>, usize) = (Vec::new(), 0);
     let mut folded: Vec<Fold> = Vec::new();
     let fold = |folded: &mut Vec<Fold>, g: String, n: String, first: bool| {
-        let i = folded.iter().position(|f| f.0 == g).unwrap_or_else(|| { folded.push((g, 0, Vec::new(), false)); folded.len() - 1 });
+        let i = folded.iter().rposition(|f| f.group == g).unwrap_or_else(|| {
+            folded.push(Fold { group: g, ..Default::default() });
+            folded.len() - 1
+        });
         let f = &mut folded[i];
-        if n.is_empty() { f.3 = true; return }
-        f.1 += 1;
-        if first { f.2.insert(0, n) } else if f.2.iter().map(|x| x.len() + 1).sum::<usize>() < NAMES { f.2.push(n) }
+        if n.is_empty() { f.more = true; return }
+        f.count += 1;
+        if first || f.bytes < NAMES {
+            f.bytes += n.len() + 1;
+            if first { f.names.insert(0, n) } else { f.names.push(n) }
+        }
     };
     for (g, name, data) in items {
         if folded.is_empty() && !name.is_empty() {
@@ -185,7 +210,7 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
         }
         fold(&mut folded, g, name, false);
     }
-    let bare = |f: &Fold| format!("+{}{} more {}:", f.1, if f.3 { "+" } else { "" }, f.0);
+    let bare = |f: &Fold| format!("+{}{} more {}:", f.count, if f.more { "+" } else { "" }, f.group);
     let need = |folded: &[Fold]| folded.iter().map(|f| bare(f).len() + 1).sum::<usize>();
     // Give back kept lines until the count lines fit.
     while used + need(&folded) > max {
@@ -194,27 +219,26 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
         fold(&mut folded, g, n, true);
     }
     if used + need(&folded) > max {
-        let all = format!("+{}{} more", folded.iter().map(|f| f.1).sum::<usize>(), if folded.iter().any(|f| f.3) { "+" } else { "" });
+        let all = format!("+{}{} more", folded.iter().map(|f| f.count).sum::<usize>(), if folded.iter().any(|f| f.more) { "+" } else { "" });
         return (if all.len() < max { vec![all] } else { Vec::new() }, Vec::new());
     }
     // Share what is left between the count lines for names.
     let mut spare = max - used - need(&folded);
-    let mut names: Vec<String> = kept.iter().map(|k| k.1.clone()).collect();
-    let mut out: Vec<String> = kept.into_iter().map(|k| k.2).collect();
+    let (mut out, mut names): (Vec<_>, Vec<_>) = kept.into_iter().map(|(_, name, line)| (line, name)).unzip();
     let left = folded.len();
-    for (i, f) in folded.iter().enumerate() {
-        let mut l = bare(f);
+    for (i, f) in folded.into_iter().enumerate() {
+        let mut l = bare(&f);
         let start = l.len();
         let room = start + (spare / (left - i)).min(NAMES);
         let mut shown = 0;
-        for n in &f.2 {
-            if l.len() + 1 + n.len() + if shown + 1 < f.1 { 4 } else { 0 } > room { break }
+        for n in f.names {
+            if l.len() + 1 + n.len() + if shown + 1 < f.count { 4 } else { 0 } > room { break }
             l.push(' ');
-            l.push_str(n);
-            names.push(n.clone());
+            l.push_str(&n);
+            names.push(n);
             shown += 1;
         }
-        if (shown < f.1 || f.3) && l.len() + 4 <= room { l.push_str(" …") }
+        if (shown < f.count || f.more) && l.len() + 4 <= room { l.push_str(" …") }
         spare -= l.len() - start;
         out.push(l);
     }
@@ -233,17 +257,24 @@ fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn write_private(path: &Path, data: &[u8], durable: bool) -> Result<()> {
+    write_private_with(path, durable, |f| Ok(f.write_all(data)?))
+}
+
 /// Write a private file atomically: a freshly created, unpredictable temp file (mode 0600, never an existing
 /// path or symlink), then a rename over the target. `durable` files (the anchor) are synced, file and folder;
 /// derived files such as exports are not, since the store rebuilds them and each sync costs milliseconds.
-fn write_private(path: &Path, data: &[u8], durable: bool) -> Result<()> {
+fn write_private_with(path: &Path, durable: bool, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
     let mut nonce = [0u8; 8];
     fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     let tmp = path.with_file_name(format!(".{}.{}", path.file_name().unwrap_or_default().to_string_lossy(), hex(&nonce)));
     let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-    f.write_all(data)?;
-    if durable { f.sync_all()? }
-    fs::rename(tmp, path)?;
+    let placed = write(&mut f).and_then(|()| {
+        if durable { f.sync_all()? }
+        Ok(fs::rename(&tmp, path)?)
+    });
+    if placed.is_err() { let _ = fs::remove_file(&tmp); }
+    placed?;
     // The rename lives in the directory, so sync it too, or a power cut can bring back the old file.
     if durable { fs::File::open(folder(path))?.sync_all()?; }
     Ok(())
@@ -432,20 +463,19 @@ impl Store {
         let anchor = self.anchor_path();
         let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(anchor.with_extension("lock"))?;
         lock.lock()?;
-        let queues = [self.queue_dir(&self.path), self.queue_dir(&self.canonical_path)];
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (last, cur): (i64, Option<Vec<u8>>) = tx.query_row("SELECT (SELECT coalesce(max(seq), 0) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let found = read_anchor(&anchor)?;
         // A store with events and no anchor at its path was moved or renamed; this write records where it is now.
         let moved = found.is_none() && last > 0;
         match found {
-            Some((seq, head)) => ensure!(last > seq || (last == seq && (cur.map(|c| hex(&c)) == Some(head.clone()) || (seq == 0 && head == GENESIS))), "the log is older than the last write recorded outside it (rolled back or truncated); run `mememory verify`"),
+            Some((seq, head)) => ensure!(last > seq || (last == seq && (cur.is_some_and(|c| hex(&c) == head) || (seq == 0 && head == GENESIS))), "the log is older than the last write recorded outside it (rolled back or truncated); run `mememory verify`"),
             // Before the first event, publish the empty chain, so a process that ends between the first commit
             // and its anchor leaves a store that still verifies.
             None if last == 0 => write_private(&anchor, format!("0 {GENESIS}\n").as_bytes(), true)?,
             None => {}
         }
-        let drained = Self::drain_into(&tx, &key, &queues)?;
+        let drained = Self::drain_into(&tx, &key, last, &self.path, &self.canonical_path)?;
         let signed = if let Some((op, body)) = plan(&tx)? {
             let at = now();
             let (s, head) = append(&tx, &key, actor, op, &body, at)?;
@@ -465,7 +495,7 @@ impl Store {
 
     /// Where auto logged events wait to be signed: one small file each, in a folder named after the whole
     /// database file name, so `notes.db` and `notes.sqlite` never share a queue.
-    fn queue_dir(&self, db: &Path) -> PathBuf { let mut p = db.as_os_str().to_owned(); p.push(".spool"); PathBuf::from(p) }
+    fn queue_dir(db: &Path) -> PathBuf { let mut p = db.as_os_str().to_owned(); p.push(".spool"); PathBuf::from(p) }
 
     /// Queue an auto logged event without signing or syncing it, so a hook returns at once. It is signed,
     /// with its time kept, in the same transaction as the next write or session start. A file is
@@ -473,7 +503,7 @@ impl Store {
     pub fn spool(&self, actor: &str, f: Fields) -> Result<()> {
         ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
         let rec = record(&self.conn, f)?;
-        let dir = self.queue_dir(&self.canonical_path);
+        let dir = Self::queue_dir(&self.canonical_path);
         // A queue reached through a link could be another store's; the caller writes directly instead.
         ensure!(fs::symlink_metadata(&dir).map_or(true, |m| m.is_dir()), "{} is not a queue folder", dir.display());
         private_dir(&dir)?;
@@ -491,25 +521,25 @@ impl Store {
 
     /// Append the queued events in time order. Skip a signed event left in the queue after a crash.
     /// Return the files to remove after commit.
-    fn drain_into(tx: &Connection, key: &[u8], queues: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        let mut dirs = Vec::new();
+    fn drain_into(tx: &Connection, key: &[u8], before: i64, path: &Path, canonical: &Path) -> Result<Vec<PathBuf>> {
+        let mut seen = None;
         let mut files = Vec::new();
-        for dir in queues {
+        for db in std::iter::once(path).chain((path != canonical).then_some(canonical)) {
+            let dir = Self::queue_dir(db);
             // Only a real folder is a queue: not a link, which could lead to another store's queue, nor a file.
             // One that cannot be read waits for a later write rather than blocking this one.
-            if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) { continue }
+            if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) { continue }
             let Ok(dir) = fs::canonicalize(dir) else { continue };
-            if dirs.contains(&dir) { continue }
+            if seen.as_ref() == Some(&dir) { continue }
             let Ok(entries) = fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 // Other files someone keeps in the folder are left alone.
                 if let Some(digits) = queued_name(name.as_bytes()) { files.push((digits, name, entry.path())); }
             }
-            dirs.push(dir);
+            seen = Some(dir);
         }
         files.sort_unstable();
-        let before: i64 = tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))?;
         let mut out = Vec::new();
         for (_, name, file) in files {
             // A file that cannot be read now waits in place for a later drain.
@@ -654,13 +684,29 @@ impl Store {
     /// and at most `limit` of those `keep` accepts. Rows stream until then, so memories `keep` turns away, such
     /// as newer ones from other projects, never push out one it wants.
     pub fn facts(&self, kinds: &[&str], since: i64, limit: usize, keep: impl Fn(&Fact) -> bool) -> Result<Vec<Fact>> {
-        let kinds = format!(" {} ", kinds.join(" "));
-        // Everything (`since` 0) reads the small index of current facts; a delta walks seq from `since`, so neither
-        // plan visits the events in between.
-        let order = if since == 0 { "+seq" } else { "seq" };
-        Ok(self.conn.prepare_cached(&format!("SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND {order} > ?1
-             AND (?2 = '  ' OR instr(?2, ' ' || kind || ' ') > 0) ORDER BY {order} DESC"))?
-            .query_map(params![since, kinds], |r| Ok(Fact { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, seq: r.get(5)? }))?
+        let mut stmt;
+        let rows = if since == 0 && kinds == SESSION_KINDS {
+            // Merge ordered ranges of the facts index. The last three keep the padded string
+            // match for any older records whose kind contains spaces.
+            stmt = self.conn.prepare_cached("WITH facts AS NOT MATERIALIZED (
+                SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND seq > 0)
+                SELECT * FROM facts WHERE kind = ?1
+                UNION ALL SELECT * FROM facts WHERE kind = ?2
+                UNION ALL SELECT * FROM facts WHERE kind = ?3
+                UNION ALL SELECT * FROM facts WHERE kind = ?1 || ' ' || ?2
+                UNION ALL SELECT * FROM facts WHERE kind = ?2 || ' ' || ?3
+                UNION ALL SELECT * FROM facts WHERE kind = ?1 || ' ' || ?2 || ' ' || ?3
+                ORDER BY seq DESC")?;
+            stmt.query(SESSION_KINDS)?
+        } else {
+            let kinds = format!(" {} ", kinds.join(" "));
+            // Use the smaller facts index for a full read and the sequence index for a delta.
+            let order = if since == 0 { "+seq" } else { "seq" };
+            stmt = self.conn.prepare_cached(&format!("SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND {order} > ?1
+                AND (?2 = '  ' OR instr(?2, ' ' || kind || ' ') > 0) ORDER BY {order} DESC"))?;
+            stmt.query(params![since, kinds])?
+        };
+        Ok(rows.mapped(|r| Ok(Fact { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, seq: r.get(5)? }))
             .filter(|f| f.as_ref().map_or(true, &keep)).take(limit).collect::<rusqlite::Result<_>>()?)
     }
 
@@ -671,6 +717,7 @@ impl Store {
         // least `k` of them pass the checks, they are exactly the best `k` that pass: anything outside the pool
         // scores lower. Otherwise the pool grows once, then the scan joins every memory as before.
         let file = self.vec_open()?;
+        let score = semantic::cosine_scorer(q);
         let mut pool = (4 * k + 64).max(512);
         for _ in 0..2 {
             // The dense file, scored on every core: each thread streams its own part through one small buffer (no
@@ -690,7 +737,7 @@ impl Store {
                             f.read_exact_at(&mut buf[..len * VEC_REC], (VEC_HEAD + at * VEC_REC) as u64)?;
                             at += len;
                             for (id, v) in buf[..len * VEC_REC].as_chunks::<VEC_REC>().0.iter().filter_map(|rec| rec.split_first_chunk::<8>()) {
-                                let sc = semantic::cosine_bytes(q, v);
+                                let sc = score(v);
                                 if sc >= min { seen += 1; best.push((sc, i64::from_le_bytes(*id))); if best.len() >= 2 * pool { top(&mut best, pool) } }
                             }
                         }
@@ -707,7 +754,7 @@ impl Store {
                     let mut stmt = self.conn.prepare_cached("SELECT id, v FROM vectors")?;
                     let mut rows = stmt.query([])?;
                     while let Some(r) = rows.next()? {
-                        let sc = semantic::cosine_bytes(q, r.get_ref(1)?.as_blob()?);
+                        let sc = score(r.get_ref(1)?.as_blob()?);
                         if sc >= min { seen += 1; best.push((sc, r.get(0)?)); if best.len() >= 2 * pool { top(&mut best, pool) } }
                     }
                     (best, seen)
@@ -728,7 +775,7 @@ impl Store {
             while let Some(r) = rows.next()? {
                 let tags = r.get_ref(2)?.as_str()?;
                 if self.scopes.as_deref().is_some_and(|s| !in_scope(tags, s)) { continue }
-                let s = semantic::cosine_bytes(q, r.get_ref(1)?.as_blob()?);
+                let s = score(r.get_ref(1)?.as_blob()?);
                 if s >= min { best.push((s, r.get(0)?)); if best.len() >= 4 * k + 64 { top(&mut best, k) } }
             }
         }
@@ -825,17 +872,21 @@ impl Store {
         let path = self.vec_path();
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let generation = Self::vec_bump(&tx)?;
-        let mut buf = Self::vec_head(generation).to_vec();
         let mut rows = 0i64;
-        {
+        write_private_with(&path, false, |file| {
+            let mut buf = std::io::BufWriter::with_capacity(64 * 1024, file);
+            buf.write_all(&Self::vec_head(generation))?;
             let mut stmt = tx.prepare("SELECT id, v FROM vectors")?;
             let mut q = stmt.query([])?;
             while let Some(r) = q.next()? {
                 let v = r.get_ref(1)?.as_blob()?;
-                if v.len() == VEC_REC - 8 { buf.extend(r.get::<_, i64>(0)?.to_le_bytes()); buf.extend(v); rows += 1 }
+                if v.len() != VEC_REC - 8 { continue }
+                buf.write_all(&r.get::<_, i64>(0)?.to_le_bytes())?;
+                buf.write_all(v)?;
+                rows += 1;
             }
-        }
-        write_private(&path, &buf, false)?;
+            Ok(buf.flush()?)
+        })?;
         tx.execute("INSERT INTO vector_state(k, v) VALUES ('rows', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [rows])?;
         tx.commit()?;
         Ok(())
@@ -882,14 +933,19 @@ impl Store {
             tx.commit()?;
         }
         // `+kind` keeps SQLite on the seq index, so only the new part of the log is read.
-        let rows: Vec<(i64, String, i64)> = self.conn.prepare_cached(
+        // Snapshot the work once. Validate titles before writing, but read them with each body from the
+        // immutable event so only one batch of text stays in memory.
+        let rows: Vec<(i64, i64)> = self.conn.prepare_cached(
             "SELECT id, title, seq FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors) ORDER BY seq LIMIT ?2")?
-            .query_map(params![done, i64::try_from(limit).unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-        // Batches of 256 keep a cold cache from holding every text and vector at once. Embedding runs outside the
-        // vector lock; storing a batch holds it.
+            .query_map(params![done, i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+                r.get_ref(1)?.as_str()?;
+                Ok((r.get(0)?, r.get(2)?))
+            })?.collect::<rusqlite::Result<_>>()?;
         for batch in rows.chunks(256) {
-            let texts = batch.iter().map(|(id, title, seq)| Ok(format!("{title}\n{}", memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or(""))))
-                .collect::<Result<Vec<String>>>()?;
+            let texts = batch.iter().map(|&(id, seq)| {
+                let rec = memory_record(&self.conn, id, seq)?;
+                Ok(format!("{}\n{}", rec["title"].as_str().unwrap_or(""), rec["body"].as_str().unwrap_or("")))
+            }).collect::<Result<Vec<String>>>()?;
             let vecs = self.embedder().context("the meaning search model is not installed; run mememory doctor --fix")?.documents(&texts)?;
             let _lock = self.vec_lock()?;
             // Only a dense file that matches the table is extended; any other stays stale until a full sync.
@@ -899,7 +955,7 @@ impl Store {
             // A sync running at the same time may have embedded some already, so only rows inserted here count. Any
             // other error stops the sync before its checkpoint moves past the memory.
             let mut buf = Vec::new();
-            for ((id, _, _), v) in batch.iter().zip(vecs) {
+            for ((id, _), v) in batch.iter().zip(vecs) {
                 let v = semantic::to_blob(&v);
                 if tx.execute("INSERT OR IGNORE INTO vectors(id, v) VALUES (?1, ?2)", params![id, v])? == 1 { buf.extend(id.to_le_bytes()); buf.extend(v) }
             }
@@ -913,12 +969,14 @@ impl Store {
             }
             tx.commit()?;
         }
-        if full { let _lock = self.vec_lock()?; self.vec_rebuild()? }
         // The checkpoint only moves forward, so a slow sync that ends late cannot undo a newer one. A sync cut
         // short by `limit` stops it at the last memory embedded, so the next one continues from there.
-        let reached = if rows.len() == limit { rows.last().map_or(head, |r| r.2) } else { head };
+        let count = rows.len();
+        let reached = if count == limit { rows.last().map_or(head, |r| r.1) } else { head };
+        drop(rows);
+        if full { let _lock = self.vec_lock()?; self.vec_rebuild()? }
         self.conn.execute("INSERT INTO vector_state(k, v) VALUES ('seq', ?1) ON CONFLICT(k) DO UPDATE SET v = max(v, excluded.v)", [reached])?;
-        Ok(rows.len())
+        Ok(count)
     }
 
     /// Keyword search: BM25 over the full text index, then a typo tolerant pass when nothing matches.
@@ -990,37 +1048,48 @@ impl Store {
     /// What an agent needs first, one line each: tasks, decisions, rules, other facts by kind, then the three
     /// newest audits; newest first within each kind. With a tag, only memories carrying it. With a budget, about
     /// that many tokens: whatever does not fit is named in one line per kind (see `fit`), so the size stays fixed
-    /// as memories grow. Each kind streams from the facts index in order, so nothing is sorted or held.
+    /// as memories grow. Each kind reads the facts index in order.
     pub fn brief(&self, tag: Option<&str>, budget: Option<usize>) -> Result<String> {
         let t = format!(" {} ", tag.unwrap_or_default());
-        let scopes = self.scopes.clone();
-        let visible = |tags: &str| scopes.as_deref().is_none_or(|s| in_scope(tags, s));
         // The distinct kinds, one index seek each.
         let mut kinds: Vec<String> = self.conn.prepare_cached(
             "WITH RECURSIVE k(x) AS (SELECT min(kind) FROM memories WHERE valid_to IS NULL AND kind != 'event'
                UNION ALL SELECT (SELECT min(kind) FROM memories WHERE valid_to IS NULL AND kind != 'event' AND kind > x) FROM k WHERE x IS NOT NULL)
              SELECT x FROM k WHERE x IS NOT NULL")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         kinds.sort_by_key(|k| ["task", "decision", "feedback"].iter().position(|x| x == k).unwrap_or(if k == "audit" { 4 } else { 3 }));
-        let mut stmts = kinds.iter().map(|_| self.conn.prepare(
-            "SELECT kind, coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories
-             WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND (?2 = '  ' OR instr(' ' || tags || ' ', ?2) > 0) ORDER BY seq DESC"))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut rows: Vec<(String, String, (i64, String))> = Vec::new();
-        for (s, k) in stmts.iter_mut().zip(&kinds) {
-            // With a budget, each kind keeps at most BRIEF_SCAN rows in scope, counted after the scope check so other
-            // projects' newer memories never push one out; one more in scope only marks that the kind goes on.
-            let (mut found, mut kept) = (s.query(params![k, t])?, 0);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories
+             WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND (?2 = '  ' OR instr(' ' || tags || ' ', ?2) > 0) ORDER BY seq DESC")?;
+        let max = budget.map_or(usize::MAX, |b| b.saturating_mul(4));
+        let mut remaining = max;
+        let (mut lines, mut groups) = (Vec::new(), Vec::new());
+        for k in kinds {
+            // Count only visible rows. One more marks that the kind goes on.
+            let (mut found, mut kept) = (stmt.query(params![k, t])?, 0);
+            let mut names = Vec::new();
             while let Some(r) = found.next()? {
-                if !visible(r.get_ref(4)?.as_str()?) { continue }
-                if budget.is_some() && kept == BRIEF_SCAN { rows.push((k.clone(), String::new(), (0, String::new()))); break }
+                if let Some(scopes) = &self.scopes && !in_scope(r.get_ref(3)?.as_str()?, scopes) { continue }
+                if budget.is_some() && kept == BRIEF_SCAN { names.push(String::new()); remaining = 0; break }
+                let name: String = r.get(0)?;
+                let from = r.get(2)?;
+                let title = r.get_ref(1)?.as_str()?;
+                // After the first line over budget, fit only uses names. Its reserve can only move that point earlier.
+                if remaining > 0 {
+                    let line = format!("{k} {name} ({}): {}", &fmt_time(from)[..10], clip(title, 100));
+                    remaining = remaining.saturating_sub(line.len() + 1);
+                    lines.push(line);
+                }
+                if budget.is_some() { names.push(name) }
                 kept += 1;
-                rows.push((r.get(0)?, r.get(1)?, (r.get(3)?, r.get(2)?)));
+                if kept == 3 && k == "audit" { break }
             }
+            groups.push((k, names));
         }
-        let mut audits = 0;
-        let items = rows.into_iter().filter(|(k, _, _)| k != "audit" || { audits += 1; audits <= 3 });
-        let line = |kind: &str, name: &str, (from, title): (i64, String)| format!("{kind} {name} ({}): {}", &fmt_time(from)[..10], clip(&title, 100));
-        let lines = match budget { Some(b) => fit(items, b.saturating_mul(4), line), None => items.map(|(k, n, d)| line(&k, &n, d)).collect() };
+        if budget.is_some() {
+            let names = groups.into_iter().flat_map(|(k, names)| names.into_iter().map(move |n| (k.clone(), n)));
+            let mut rendered = lines.into_iter();
+            lines = fit(names.map(|(k, n)| (k, n, rendered.next().unwrap_or_default())), max, |_, _, line| line);
+        }
         Ok(lines.join("\n"))
     }
 
@@ -1046,22 +1115,45 @@ impl Store {
         let (name, kind, title, tags, vf, vt, sup, seq): (Option<String>, String, String, String, i64, Option<i64>, Option<i64>, i64) =
             self.conn.query_row("SELECT name, kind, title, tags, valid_from, valid_to, superseded_by, seq FROM memories WHERE id=?1", [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).optional()?.with_context(|| format!("no memory {}", hex_id(id)))?;
-        let rec = memory_record(&self.conn, id, seq)?;
+        let mut rec = memory_record(&self.conn, id, seq)?;
         let (actor, at): (String, i64) = self.conn.query_row("SELECT actor, at FROM events WHERE seq=?1", [seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut stmt = self.conn.prepare_cached(
             "SELECT 'out', l.rel, l.dst, m.title FROM links l LEFT JOIN memories m ON m.id=l.dst WHERE l.src=?1
              UNION ALL SELECT 'in', l.rel, l.src, m.title FROM links l LEFT JOIN memories m ON m.id=l.src WHERE l.dst=?1")?;
-        let links: Vec<Value> = stmt.query_map([id], |r| Ok(json!({"dir": r.get::<_, String>(0)?, "rel": r.get::<_, String>(1)?, "id": hex_id(r.get(2)?), "title": r.get::<_, Option<String>>(3)?})))?
-            .collect::<rusqlite::Result<_>>()?;
+        let links = stmt.query_map([id], |r| {
+            let mut link = json!({});
+            link["dir"] = Value::String(r.get(0)?);
+            link["rel"] = Value::String(r.get(1)?);
+            link["id"] = hex_id(r.get(2)?).into();
+            link["title"] = r.get::<_, Option<String>>(3)?.into();
+            Ok(link)
+        })?.collect::<rusqlite::Result<_>>()?;
         let (mut history, mut cur) = (Vec::new(), id);
         while let Some((p, pvf, pvt)) = self.conn.prepare_cached("SELECT id, valid_from, valid_to FROM memories WHERE superseded_by=?1")?
             .query_row([cur], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))).optional()? {
-            history.push(json!({"id": hex_id(p), "valid_from": fmt_time(pvf), "valid_to": pvt.map(fmt_time)}));
+            let mut previous = json!({});
+            previous["id"] = hex_id(p).into();
+            previous["valid_from"] = fmt_time(pvf).into();
+            previous["valid_to"] = pvt.map(fmt_time).into();
+            history.push(previous);
             cur = p;
         }
-        Ok(json!({"id": hex_id(id), "name": name, "kind": kind, "title": title, "tags": tags, "body": rec["body"], "source": rec["source"],
-            "actor": actor, "created_at": fmt_time(at), "valid_from": fmt_time(vf), "valid_to": vt.map(fmt_time), "superseded_by": sup.map(hex_id),
-            "links": links, "history": history}))
+        let mut out = json!({});
+        out["id"] = hex_id(id).into();
+        out["name"] = name.into();
+        out["kind"] = kind.into();
+        out["title"] = title.into();
+        out["tags"] = tags.into();
+        out["body"] = rec.get_mut("body").map(Value::take).into();
+        out["source"] = rec.get_mut("source").map(Value::take).into();
+        out["actor"] = actor.into();
+        out["created_at"] = fmt_time(at).into();
+        out["valid_from"] = fmt_time(vf).into();
+        out["valid_to"] = vt.map(fmt_time).into();
+        out["superseded_by"] = sup.map(hex_id).into();
+        out["links"] = Value::Array(links);
+        out["history"] = Value::Array(history);
+        Ok(out)
     }
 
     pub fn log(&self, limit: usize) -> Result<Vec<String>> {
@@ -1105,7 +1197,7 @@ impl Store {
                 ensure!(seq == seen + 1, "event {} is missing", seen + 1);
                 let raw = unpack(stored)?;
                 let (next, sig) = chain(&key, &head, seq, at, actor, op, &raw);
-                ensure!(sig[..] == mac[..], "event {seq}: content, order or signature changed after it was written");
+                ensure!(sig == mac, "event {seq}: content, order or signature changed after it was written");
                 (head, seen) = (next, seq);
                 if let Some((s, h)) = &anchor && *s == seq { anchored |= *h == hex(&head) }
                 apply(&replay, seq, at, op, &serde_json::from_slice(&raw)?, false)?;
@@ -1155,13 +1247,22 @@ impl Store {
         let synced = ready && dir.is_none_or(|d| self.sync_locked(actor, d, Some(scopes), Some(tag)).is_ok());
         let seq = self.max_seq()?;
         let limit = if bytes.is_some() { BRIEF_SCAN } else { usize::MAX };
-        let facts = self.facts(&["task", "decision", "audit"], 0, limit, |f| in_scope(&f.tags, scopes))?;
+        let facts = self.facts(&SESSION_KINDS, 0, limit, |f| in_scope(&f.tags, scopes))?;
         let more = if facts.len() == limit { vec![("task".to_string(), String::new(), String::new()), ("decision".to_string(), String::new(), String::new())] } else { Vec::new() };
         let mut audits = 0;
         let items = facts.into_iter()
             .filter(|f| f.kind != "audit" || { audits += 1; audits == 1 })
             .map(|f| (f.kind, label(f.name, f.id), f.title)).chain(more);
-        let line = |kind: &str, name: &str, title: String| format!("{kind} {name}: {}", esc(&clip(&title, 100)));
+        let line = |kind: &str, name: &str, title: String| {
+            let title = if title.len() <= 100 { title } else { clip(&title, 100) };
+            let mut out = String::with_capacity(kind.len() + name.len() + 3 + title.len());
+            out.push_str(kind);
+            out.push(' ');
+            out.push_str(name);
+            out.push_str(": ");
+            push_escaped(&mut out, &title);
+            out
+        };
         let lines = match bytes {
             Some(b) => fit(items, b, line),
             None => items.map(|(k, n, t)| line(&k, &n, t)).collect(),
@@ -1222,14 +1323,14 @@ impl Store {
         let old: Value = fs::read_to_string(dir.join(".mem-export.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .filter(|v| v["files"].is_object() && v["seq"].as_i64().is_some_and(|s| (0..=upto).contains(&s)) && (v.get("keep").is_none() || v["keep"].as_array().is_some_and(|k| k.iter().all(Value::is_string))))
             .unwrap_or(Value::Null);
-        let known = old.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
+        let known = &old["files"];
         let since = old.get("seq").and_then(Value::as_i64);
-        // Files to write again: those that went missing, and below, exports a crash left empty or stale.
-        let mut rewrite: std::collections::HashSet<String> = known.keys().filter(|f| !dir.join(f.as_str()).exists()).cloned().collect();
+        // Export checks for missing files. Only mark exports a crash left empty or stale here.
+        let mut rewrite = std::collections::HashSet::new();
         // A tag changes a memory in place, without a newer seq, so memories tagged since the mark count as changed.
         let tagged = since.map(|w| self.tagged_since(w)).transpose()?.unwrap_or_default();
         let mut entries: Vec<PathBuf> = fs::read_dir(dir)?.flatten().map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md") && p.is_file()).collect();
+            .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md")).collect();
         entries.sort();
         let mut stored = 0;
         // Files the cleanup must leave alone: those this sync could not store (a secret, no header, a name it cannot
@@ -1237,10 +1338,10 @@ impl Store {
         let kept_before: std::collections::HashSet<String> = old.get("keep").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
         let mut keep = std::collections::HashSet::new();
         for path in entries {
+            let Some(meta) = fs::metadata(&path).ok().filter(|m| m.is_file()) else { continue };
             let file = path.file_name().unwrap().to_string_lossy().into_owned();
             let seen = known.get(&file);
-            let st = stamp(&fs::metadata(&path)?);
-            let text = if seen.is_some_and(|k| k[1] == st) { None } else { Some(fs::read_to_string(&path)?) };
+            let text = if seen.is_some_and(|k| k[1] == stamp(&meta)) { None } else { Some(fs::read_to_string(&path)?) };
             let Some(text) = text.filter(|t| seen.is_none_or(|k| k[0] != hex(&Sha256::digest(t.as_bytes())))) else {
                 if kept_before.contains(&file) { keep.insert(file); }
                 continue
@@ -1249,10 +1350,9 @@ impl Store {
                 if seen.is_some() && text.trim().is_empty() { rewrite.insert(file); } else { keep.insert(file); }
                 continue
             };
-            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(yaml_unstr));
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-            let name = get("name").filter(|n| valid_word(n)).unwrap_or(stem);
-            let (title, body) = (get("description").unwrap_or_else(|| name.clone()), body.trim().to_string());
+            let name = front_value(front, "name").filter(|n| valid_word(n)).unwrap_or(stem);
+            let (title, body) = (front_value(front, "description").unwrap_or_else(|| name.clone()), body.trim().to_string());
             if looks_secret(&title) || looks_secret(&body) { keep.insert(file); continue }
             let current = self.conn.prepare_cached("SELECT id, title, seq, tags FROM memories WHERE name=?1 AND valid_to IS NULL")?
                 .query_row([&name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))).optional()?;
@@ -1274,12 +1374,12 @@ impl Store {
                         let Some(tag) = scope_tag else { keep.insert(file); continue };
                         let renamed = format!("{tag}-{name}");
                         if self.resolve(&renamed).is_ok() { keep.insert(file); continue }
-                        let kind = get("type").unwrap_or_else(|| "reference".into());
+                        let kind = front_value(front, "type").unwrap_or_else(|| "reference".into());
                         self.add(actor, Fields { kind: Some(kind.clone()), title: Some(title), body: Some(body), name: Some(renamed), tags: vec![kind, format!("in-{tag}")], ..Default::default() })?;
                     }
                 }
                 None => {
-                    let kind = get("type").filter(|k| valid_word(k)).unwrap_or_else(|| "reference".into());
+                    let kind = front_value(front, "type").filter(|k| valid_word(k)).unwrap_or_else(|| "reference".into());
                     let mut tags = vec![kind.clone()];
                     if let Some(t) = scope_tag { tags.push(format!("in-{t}")) }
                     self.add(actor, Fields { kind: Some(kind), title: Some(title), body: Some(body), name: Some(name), tags, ..Default::default() })?;
@@ -1298,7 +1398,7 @@ impl Store {
         }
         // Rewritten only when a file changed: an older `seq` is always safe, it only means a few more checks next time.
         // Also rewritten when the mark falls 1,000 events behind, so the next sync reads few events for names that left.
-        if since.is_none_or(|s| upto - s > 1000) || files != known || keep != kept_before {
+        if since.is_none_or(|s| upto - s > 1000) || known.as_object() != Some(&files) || keep != kept_before {
             let mut keep: Vec<_> = keep.into_iter().collect();
             keep.sort();
             write_if_changed(&dir.join(".mem-export.json"), &json!({"seq": upto, "files": files, "keep": keep}).to_string())?;
@@ -1324,42 +1424,40 @@ impl Store {
         // never push one out; one more in scope only marks that the kind goes on.
         let mut stmt = self.conn.prepare_cached("SELECT id, name, title, seq, tags FROM memories
             WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND name IS NOT NULL ORDER BY seq DESC")?;
-        let mut rows: Vec<(String, String, (i64, String, i64))> = Vec::new();
-        for kind in EXPORT_KINDS {
+        let mut rows: Vec<(&str, String, i64, String, i64)> = Vec::new();
+        for &kind in EXPORT_KINDS {
             let (mut found, mut kept) = (stmt.query([kind])?, 0);
             while let Some(r) = found.next()? {
                 if scopes.is_some_and(|s| !in_scope(r.get_ref(4).ok().and_then(|v| v.as_str().ok()).unwrap_or(""), s)) { continue }
-                if budget > 0 && kept == BRIEF_SCAN { rows.push((kind.to_string(), String::new(), (0, String::new(), 0))); break }
+                if budget > 0 && kept == BRIEF_SCAN { rows.push((kind, String::new(), 0, String::new(), 0)); break }
                 kept += 1;
                 let name: String = r.get(1)?;
                 ensure!(valid_word(&name) && !name.eq_ignore_ascii_case("memory"), "memory name {name:?} is not a safe file name");
-                rows.push((kind.to_string(), name, (r.get(0)?, r.get(2)?, r.get(3)?)));
+                rows.push((kind, name, r.get(0)?, r.get(2)?, r.get(3)?));
             }
         }
         const FOOTER: &str = "Memories named here are files; open one by name. Any other: mememory show NAME, or mememory search WORDS.";
-        let line = |_: &str, name: &str, (_, title, _): (i64, String, i64)| format!("* [{name}]({name}.md): {}", clip(&title, 100));
+        let line = |_: &str, name: &str, title: &str| format!("* [{name}]({name}.md): {}", clip(title, 100));
         let max = budget.saturating_mul(4);
         let footer = budget == 0 || FOOTER.len() < max;
-        let meta: std::collections::HashMap<String, (String, i64, String, i64)> = rows.iter().filter(|r| !r.1.is_empty()).map(|(k, n, (id, t, s))| (n.clone(), (k.clone(), *id, t.clone(), *s))).collect();
-        let (mut lines, named) = if budget == 0 {
-            let names = meta.keys().cloned().collect();
-            (rows.into_iter().filter(|r| !r.1.is_empty()).map(|(k, n, d)| line(&k, &n, d)).collect(), names)
+        let (mut lines, names) = if budget == 0 {
+            rows.iter().map(|(k, n, _, t, _)| (line(k, n, t), n.clone())).unzip()
         } else {
-            fit_named(rows, if footer { max - FOOTER.len() - 1 } else { max }, line)
+            let items = rows.iter().map(|(k, n, _, t, _)| (k.to_string(), n.clone(), t.as_str()));
+            fit_named(items, if footer { max - FOOTER.len() - 1 } else { max }, line)
         };
         if footer { lines.push(FOOTER.into()) }
         // Files first and the index last, so an index never names a file not yet written. A file sync keeps (a
         // refused edit, a note with no header) is never written over.
-        let mut written = std::collections::HashSet::new();
-        for name in &named {
-            let Some((kind, id, title, seq)) = meta.get(name) else { continue };
+        let named: std::collections::HashSet<_> = names.into_iter().collect();
+        for (kind, name, id, title, seq) in &rows {
+            if !named.contains(name) { continue }
             let file = format!("{name}.md");
-            if keep.is_some_and(|k| k.contains(&file)) { written.insert(file); continue }
+            if keep.is_some_and(|k| k.contains(&file)) { continue }
             if since.is_none_or(|w| *seq > w) || rewrite.contains(&file) || tagged.contains(id) || !dir.join(&file).exists() {
                 let body = memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
                 write_if_changed(&dir.join(&file), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(title)))?;
             }
-            written.insert(file);
         }
         write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
         // Files of memories not named in the index go. A current name is one indexed lookup. A name only in history
@@ -1372,7 +1470,7 @@ impl Store {
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
             let Some(stem) = file.strip_suffix(".md") else { continue };
-            if file == "MEMORY.md" || written.contains(&file) || keep.is_some_and(|k| k.contains(&file)) || !e.file_type()?.is_file() { continue }
+            if file == "MEMORY.md" || named.contains(stem) || keep.is_some_and(|k| k.contains(&file)) || !e.file_type()?.is_file() { continue }
             let current = self.conn.prepare_cached("SELECT 1 FROM memories WHERE name=?1 AND valid_to IS NULL LIMIT 1")?.query_row([stem], |_| Ok(())).optional()?.is_some();
             if current || left.as_ref().is_some_and(|l| l.contains(stem)) { fs::remove_file(e.path())? }
             else if left.is_none() { past.insert(stem.to_string(), e.path()); }
@@ -1385,7 +1483,7 @@ impl Store {
                 if past.is_empty() { break }
             }
         }
-        Ok(written.len())
+        Ok(named.len())
     }
 
     pub fn import_md(&mut self, actor: &str, dir: &Path) -> Result<usize> {
@@ -1396,11 +1494,10 @@ impl Store {
         for path in &entries {
             let text = fs::read_to_string(path)?;
             let Some((front, body)) = split_frontmatter(&text) else { continue };
-            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(yaml_unstr));
-            let name = get("name").unwrap_or_else(|| path.file_stem().unwrap().to_string_lossy().into_owned());
+            let name = front_value(front, "name").unwrap_or_else(|| path.file_stem().unwrap().to_string_lossy().into_owned());
             if self.resolve(&name).is_ok() { continue }
-            let kind = get("type").unwrap_or_else(|| "reference".into());
-            let (_, created) = self.add(actor, Fields { kind: Some(kind.clone()), title: get("description").or(Some(name.clone())), body: Some(body.trim().to_string()),
+            let kind = front_value(front, "type").unwrap_or_else(|| "reference".into());
+            let (_, created) = self.add(actor, Fields { kind: Some(kind.clone()), title: Some(front_value(front, "description").unwrap_or_else(|| name.clone())), body: Some(body.trim().to_string()),
                 name: Some(name.clone()), source: Some(format!("~/{}", path.strip_prefix(home()).unwrap_or(path).display())), tags: vec![kind], ..Default::default() })?;
             n += usize::from(created);
             pending.extend(wiki_links(body).into_iter().map(|t| (name.clone(), t)));
@@ -1437,6 +1534,7 @@ impl Store {
     /// hook. A shared lock keeps the line out of a segment a fold is reading; if a fold renamed the log after this
     /// open, the line goes to the new log instead.
     pub fn note_use(&self, what: &str, ids: &[i64]) {
+        use std::fmt::Write as _;
         use std::os::unix::fs::MetadataExt;
         let path = self.usage_path(".usage");
         for _ in 0..16 {
@@ -1446,7 +1544,14 @@ impl Store {
             if !m.is_file() || !try_for(&f, true, 50, std::time::Duration::from_micros(200)) { return }
             if fs::symlink_metadata(&path).is_ok_and(|p| p.ino() == m.ino() && p.dev() == m.dev()) {
                 // The time is taken under the lock, so lines reach the log in time order.
-                let line = format!("{} {what} {}\n", now(), ids.iter().map(|i| hex_id(*i)).collect::<Vec<_>>().join(","));
+                // Allow 20 timestamp bytes, two spaces, a newline and up to 16 hex digits plus a comma per id.
+                let mut line = String::with_capacity(23 + what.len() + 17 * ids.len());
+                write!(line, "{} {what} ", now()).unwrap();
+                for (i, id) in ids.iter().enumerate() {
+                    if i != 0 { line.push(',') }
+                    write!(line, "{id:012x}").unwrap();
+                }
+                line.push('\n');
                 let _ = (&f).write_all(line.as_bytes());
                 drop(f);
                 // Past 64 KB the log is sealed and old lines fold, so it never grows without bound however rarely
@@ -1514,7 +1619,7 @@ impl Store {
         let fold: Vec<bool> = (0..segs.len()).map(|i| lines.iter().filter(|(j, _)| *j == i).all(|(_, l)| l.0 < cutoff)).collect();
         // Rows an earlier format kept inside the totals count once old enough, like any sealed line.
         let raw = std::mem::take(&mut t.raw);
-        if !fold.contains(&true) && raw.iter().all(|l| l.0 >= cutoff) && still.len() == t.folded.len() { t.raw = raw; return Ok(()) }
+        if !fold.contains(&true) && raw.iter().all(|l| l.0 >= cutoff) && still.len() == t.folded.len() { return Ok(()) }
         let (old, young): (Vec<_>, Vec<_>) = raw.into_iter().partition(|l| l.0 < cutoff);
         let shows = Shows::new(lines.iter().map(|(_, l)| l).chain(&old).chain(&young));
         for (_, l) in lines.iter().filter(|(i, _)| fold[*i]) { t.count(l, &shows) }
@@ -1580,14 +1685,18 @@ fn read_plain(path: &Path) -> Result<String> {
 }
 
 /// One usage line: time, action and memory ids; `None` for anything malformed.
-type UseLine = (i64, String, Vec<String>);
+type UseLine = (i64, String, String);
+
+fn use_ids(ids: &str) -> impl Iterator<Item = &str> {
+    ids.split(',').filter(|s| !s.is_empty())
+}
 
 fn use_line(l: &str) -> Option<UseLine> {
     let mut f = l.split(' ');
     let at = f.next()?.parse().ok().filter(|t| (0..=253_402_300_799).contains(t))?;
-    let what = f.next().filter(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase()))?.to_string();
-    let ids: Vec<String> = f.next().unwrap_or("").split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
-    (f.next().is_none() && ids.iter().all(|i| i.chars().all(|c| c.is_ascii_hexdigit()))).then_some((at, what, ids))
+    let what = f.next().filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()))?;
+    let ids = f.next().unwrap_or("");
+    (f.next().is_none() && ids.bytes().all(|b| b == b',' || b.is_ascii_hexdigit())).then(|| (at, what.to_string(), ids.to_string()))
 }
 
 /// When each memory was opened with show, sorted, to ask whether a show follows an offer within a day.
@@ -1596,7 +1705,7 @@ struct Shows<'a>(std::collections::HashMap<&'a str, Vec<i64>>);
 impl<'a> Shows<'a> {
     fn new(lines: impl Iterator<Item = &'a UseLine>) -> Self {
         let mut m: std::collections::HashMap<&str, Vec<i64>> = Default::default();
-        for (at, what, ids) in lines { if what == "show" { for id in ids { m.entry(id.as_str()).or_default().push(*at) } } }
+        for (at, what, ids) in lines { if what == "show" { for id in use_ids(ids) { m.entry(id).or_default().push(*at) } } }
         for v in m.values_mut() { v.sort_unstable() }
         Shows(m)
     }
@@ -1614,12 +1723,11 @@ impl Usage {
     /// Use for all time and for the last 7 days: how often each action ran, how many memories it touched, and
     /// how often a memory that recall or search showed was opened with show within a day; then each month.
     fn lines(&self) -> Vec<String> {
-        let t = self;
-        if t.days.is_empty() { return Vec::new() }
+        let Some(((first, _), _)) = self.days.first_key_value() else { return Vec::new() };
         let week = fmt_time(now() - 6 * 86_400)[..10].to_string();
         let sum = |since: &str| {
             let mut s: std::collections::BTreeMap<&str, [u64; 4]> = Default::default();
-            for ((day, what), c) in &t.days { if day.as_str() >= since { for (a, b) in s.entry(what.as_str()).or_default().iter_mut().zip(c) { *a += b } } }
+            for ((day, what), c) in &self.days { if day.as_str() >= since { for (a, b) in s.entry(what.as_str()).or_default().iter_mut().zip(c) { *a += b } } }
             s
         };
         let line = |label: String, s: &std::collections::BTreeMap<&str, [u64; 4]>| {
@@ -1627,10 +1735,9 @@ impl Usage {
             let opened = ["recall", "search"].iter().filter_map(|w| s.get(w).filter(|c| c[2] > 0).map(|c| format!("{w} {} of {} opened ({:.0}%)", c[3], c[2], 100.0 * c[3] as f64 / c[2] as f64))).collect::<Vec<_>>();
             format!("{label}: {counts}{}", if opened.is_empty() { String::new() } else { format!("; {}", opened.join(", ")) })
         };
-        let first = t.days.keys().next().map(|k| k.0.clone()).unwrap_or_default();
         let mut out = vec![line(format!("usage since {first}"), &sum("")), line("last 7 days".into(), &sum(&week))];
         let mut months: std::collections::BTreeMap<&str, std::collections::BTreeMap<&str, u64>> = Default::default();
-        for ((day, what), c) in &t.days { *months.entry(&day[..7]).or_default().entry(what.as_str()).or_default() += c[0] }
+        for ((day, what), c) in &self.days { *months.entry(&day[..7]).or_default().entry(what.as_str()).or_default() += c[0] }
         if months.len() > 1 { out.extend(months.iter().map(|(m, c)| format!("  {m}: {}", c.iter().map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")))) }
         out
     }
@@ -1647,7 +1754,8 @@ impl Usage {
         let mut out = Vec::new();
         while at <= end {
             let day = fmt_time(at)[..10].to_string();
-            out.push((day.clone(), per.get(day.as_str()).copied().unwrap_or(0)));
+            let count = per.get(day.as_str()).copied().unwrap_or(0);
+            out.push((day, count));
             at += 86_400;
         }
         Ok(out)
@@ -1674,17 +1782,25 @@ impl Usage {
     fn write(&self) -> String {
         let mut s = format!("mememory usage 2\nfolded {}\n", self.folded.join(" "));
         for ((day, what), c) in &self.days { s += &format!("day {day} {what} {} {} {} {}\n", c[0], c[1], c[2], c[3]) }
-        for (at, what, ids) in &self.raw { s += &format!("raw {at} {what} {}\n", ids.join(",")) }
+        for (at, what, ids) in &self.raw {
+            let mut ids = use_ids(ids);
+            s += &format!("raw {at} {what} {}", ids.next().unwrap_or(""));
+            for id in ids { s.push(','); s.push_str(id) }
+            s.push('\n')
+        }
         s
     }
 
     fn count(&mut self, (at, what, ids): &UseLine, shows: &Shows) {
         let c = self.days.entry((fmt_time(*at)[..10].to_string(), what.clone())).or_default();
         c[0] += 1;
-        c[1] += ids.len() as u64;
-        if what == "recall" || what == "search" {
-            c[2] += ids.len() as u64;
-            c[3] += ids.iter().filter(|id| shows.opened(id, *at)).count() as u64;
+        let offered = what == "recall" || what == "search";
+        for id in use_ids(ids) {
+            c[1] += 1;
+            if offered {
+                c[2] += 1;
+                c[3] += u64::from(shows.opened(id, *at));
+            }
         }
     }
 }
@@ -1736,15 +1852,13 @@ fn resolve(conn: &Connection, s: &str) -> Result<i64> {
         return Ok(id);
     }
     ensure!((4..=12).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()), "no memory named {s}");
-    let pad = 12 - s.len();
-    let lo = i64::from_str_radix(&format!("{s}{}", "0".repeat(pad)), 16)?;
-    let hi = i64::from_str_radix(&format!("{s}{}", "f".repeat(pad)), 16)?;
-    let ids: Vec<i64> = conn.prepare_cached("SELECT id FROM memories WHERE id BETWEEN ?1 AND ?2 LIMIT 2")?.query_map([lo, hi], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    match ids.as_slice() {
-        [one] => Ok(*one),
-        [] => bail!("no memory matches {s}"),
-        _ => bail!("{s} matches more than one memory"),
-    }
+    let span = 1_i64 << (4 * (12 - s.len()));
+    let lo = i64::from_str_radix(s, 16)? * span;
+    let mut stmt = conn.prepare_cached("SELECT id FROM memories WHERE id BETWEEN ?1 AND ?2 LIMIT 2")?;
+    let mut ids = stmt.query_map([lo, lo + span - 1], |r| r.get::<_, i64>(0))?;
+    let Some(id) = ids.next().transpose()? else { bail!("no memory matches {s}") };
+    ensure!(ids.next().transpose()?.is_none(), "{s} matches more than one memory");
+    Ok(id)
 }
 
 /// The stored record of a memory, read from the event that created it.
@@ -1758,11 +1872,22 @@ fn memory_record(conn: &Connection, id: i64, seq: i64) -> Result<Value> {
 
 /// Sign and insert one event; returns its sequence number and the new head.
 fn append(conn: &Connection, key: &[u8], actor: &str, op: &str, body: &Value, at: i64) -> Result<(i64, [u8; 32])> {
-    let raw = body.to_string();
+    let mut stored = Vec::with_capacity(64);
+    stored.push(0);
+    serde_json::to_writer(&mut stored, body)?;
+    // Keep the storage marker out of the signed JSON.
+    let raw = &stored[1..];
     let head: Vec<u8> = conn.query_row("SELECT v FROM meta WHERE k='head'", [], |r| r.get(0)).optional()?.unwrap_or_else(|| vec![0u8; 32]);
     let seq: i64 = conn.query_row("SELECT coalesce(max(seq), 0) + 1 FROM events", [], |r| r.get(0))?;
-    let (next, mac) = chain(key, &head, seq, at, actor, op, raw.as_bytes());
-    conn.prepare_cached("INSERT INTO events(seq, at, actor, op, body, mac) VALUES (?1,?2,?3,?4,?5,?6)")?.execute(params![seq, at, actor, op, pack(raw.as_bytes())?, &mac[..]])?;
+    let (next, mac) = chain(key, &head, seq, at, actor, op, raw);
+    if raw.len() > COMPRESS_OVER {
+        let mut compressed = std::io::Cursor::new(Vec::new());
+        compressed.get_mut().try_reserve_exact(1 + zstd::compress_bound(raw.len()))?;
+        compressed.write_all(&[1])?;
+        zstd::bulk::Compressor::new(9)?.compress_to_buffer(raw, &mut compressed)?;
+        stored = compressed.into_inner();
+    }
+    conn.prepare_cached("INSERT INTO events(seq, at, actor, op, body, mac) VALUES (?1,?2,?3,?4,?5,?6)")?.execute(params![seq, at, actor, op, stored, &mac[..]])?;
     conn.prepare_cached("INSERT INTO meta(k, v) VALUES ('head', ?1) ON CONFLICT(k) DO UPDATE SET v=excluded.v")?.execute([&next[..]])?;
     Ok((seq, next))
 }
@@ -1874,9 +1999,10 @@ fn record(conn: &Connection, f: Fields) -> Result<Value> {
     for text in [Some(&title), Some(&body), f.source.as_ref(), f.name.as_ref()].into_iter().flatten() {
         ensure!(!looks_secret(text), "refusing to store text that looks like a secret");
     }
-    let mut seed = format!("{kind}\0{title}\0{body}");
-    if kind == "event" { seed += &format!("\0{}\0{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(), std::process::id()) }
-    let d = Sha256::digest(seed.as_bytes());
+    let mut seed = Sha256::new();
+    for part in [kind.as_bytes(), &[0], title.as_bytes(), &[0], body.as_bytes()] { seed.update(part) }
+    if kind == "event" { write!(seed, "\0{}\0{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(), std::process::id())? }
+    let d = seed.finalize();
     tags.sort();
     tags.dedup();
     let mut v = json!({"id": i64::from_be_bytes([0, 0, d[0], d[1], d[2], d[3], d[4], d[5]]), "kind": kind, "title": title, "body": body, "tags": tags});
@@ -1916,30 +2042,34 @@ fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-fn pack(raw: &[u8]) -> Result<Vec<u8>> {
-    if raw.len() <= COMPRESS_OVER { return Ok([&[0u8][..], raw].concat()) }
-    Ok([&[1u8][..], &zstd::bulk::compress(raw, 9)?].concat())
-}
-
-fn unpack(stored: &[u8]) -> Result<Vec<u8>> {
+fn unpack(stored: &[u8]) -> Result<Cow<'_, [u8]>> {
     match stored.split_first() {
-        Some((0, rest)) => Ok(rest.to_vec()),
+        Some((0, rest)) => Ok(Cow::Borrowed(rest)),
         Some((1, rest)) => {
             // One context per thread: making one per event cost most of a replay's decompression time.
             thread_local! { static DCTX: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) }; }
             match zstd::zstd_safe::get_frame_content_size(rest) {
                 Ok(Some(n)) if n <= 64 << 20 => DCTX.with_borrow_mut(|d| {
                     let d = match d { Some(d) => d, None => d.insert(zstd::bulk::Decompressor::new()?) };
-                    Ok(d.decompress(rest, n as usize)?)
+                    Ok(Cow::Owned(d.decompress(rest, n as usize)?))
                 }),
-                _ => Ok(zstd::stream::decode_all(rest)?),
+                _ => Ok(Cow::Owned(zstd::stream::decode_all(rest)?)),
             }
         }
         _ => bail!("unknown body encoding"),
     }
 }
 
-fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
+    out
+}
+
 pub fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -1981,6 +2111,10 @@ fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
     let rest = text.strip_prefix("---\n")?;
     let end = rest.find("\n---")?;
     Some((&rest[..end], rest[end + 4..].trim_start_matches('\n')))
+}
+
+fn front_value(front: &str, key: &str) -> Option<String> {
+    front.lines().find_map(|line| line.trim_start().strip_prefix(key)?.strip_prefix(':').map(yaml_unstr))
 }
 
 fn wiki_links(body: &str) -> Vec<String> {
@@ -2102,9 +2236,12 @@ fn migrate_v1_into(path: &Path, tmp: &Path) -> Result<()> {
 
 /// At most `max` characters, cut at a word and marked with an ellipsis.
 pub fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max { return s.to_string() }
-    let cut: String = s.chars().take(max).collect();
-    format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(a, _)| a).trim_end_matches([',', ';', ':']))
+    // Count short titles in bulk. The usual 100 Unicode scalars need at most 400 bytes.
+    if s.len() <= max || (s.len() <= 400 && s.chars().count() <= max) { return s.to_string() }
+    let Some((end, _)) = s.char_indices().nth(max) else { return s.to_string() };
+    let cut = &s[..end];
+    let word = cut.rsplit_once(' ').map_or(cut, |(a, _)| a);
+    [word.trim_end_matches([',', ';', ':']), "…"].concat()
 }
 
 impl Store {

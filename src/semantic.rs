@@ -7,6 +7,7 @@ use std::fs::File;
 
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::slice::from_ref;
 
 /// The published weights, pinned to one revision and checked by hash before use.
 const REPO: &str = "https://huggingface.co/Snowflake/snowflake-arctic-embed-xs/resolve/d8c86521100d3556476a063fc2342036d45c106f";
@@ -46,14 +47,16 @@ pub fn installed() -> bool {
     File::open(cache_dir().join(FILE)).and_then(|f| f.read_exact_at(&mut m, 0)).is_ok() && &m == MAGIC
 }
 
-/// A linear layer: `rows` outputs over `cols` inputs, its int8 weights row by row.
-/// `wide` holds the same weights as 16 bit integers once `widen` ran, for a process that embeds many texts.
+/// A linear layer stores each weight once, as a signed byte or a widened 16 bit integer.
 struct Linear { w: Vec<u8>, wide: Vec<i16>, cols: usize, scale: Vec<f32>, bias: Vec<f32>, gelu: bool }
 
-struct Layer { q: Linear, k: Linear, v: Linear, out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
+struct Layer { qkv: [Linear; 3], out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
 
 /// `voc` holds the vocabulary sorted by bytes: `count + 1` offsets, `count` ids, then the text, searched in place.
-pub struct Embedder { voc: Vec<u8>, count: usize, file: File, words: u64, pos: Linear, kind: Vec<f32>, ln: [Vec<f32>; 2], layers: Vec<Layer> }
+pub struct Embedder {
+    voc: Vec<u8>, count: usize, file: File, words: u64, pos: Linear, kind: Vec<f32>, ln: [Vec<f32>; 2], layers: Vec<Layer>,
+    query_key: Option<[u8; 32]>, query_vector: Vec<f32>,
+}
 
 impl Embedder {
     /// Load the model; downloads and converts it first only when `download` is set.
@@ -99,10 +102,10 @@ impl Embedder {
         let pos = next()?;
         let (kind, ln) = (nf()?, [nf()?, nf()?]);
         let layers = (0..LAYERS).map(|_| Ok(Layer {
-            q: next()?, k: next()?, v: next()?, out: next()?, ln1: [nf()?, nf()?],
+            qkv: [next()?, next()?, next()?], out: next()?, ln1: [nf()?, nf()?],
             up: Linear { gelu: true, ..next()? }, down: next()?, ln2: [nf()?, nf()?],
         })).collect::<Result<Vec<_>>>()?;
-        Ok(Some(Embedder { voc, count, file, words, pos, kind, ln, layers }))
+        Ok(Some(Embedder { voc, count, file, words, pos, kind, ln, layers, query_key: None, query_vector: Vec::new() }))
     }
 
     /// Embed documents, one thread per core.
@@ -110,20 +113,36 @@ impl Embedder {
         let this = &*self;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(texts.len().max(1));
         let chunk = texts.len().div_ceil(threads).max(1);
+        let mut vectors = vec![Vec::new(); texts.len()];
         std::thread::scope(|s| {
-            let parts: Vec<_> = texts.chunks(chunk).map(|c| s.spawn(move || c.iter().map(|t| this.embed(t, 1)).collect::<Result<Vec<_>>>())).collect();
-            parts.into_iter().map(|p| p.join().map_err(|_| anyhow::anyhow!("an embedding thread failed"))?).collect::<Result<Vec<_>>>().map(|v| v.concat())
-        })
+            let workers: Vec<_> = texts.chunks(chunk).zip(vectors.chunks_mut(chunk)).map(|(batch, out)| {
+                s.spawn(move || -> Result<()> {
+                    for (text, slot) in batch.iter().zip(out) { *slot = this.embed(text, 1)? }
+                    Ok(())
+                })
+            }).collect();
+            workers.into_iter().try_for_each(|worker| worker.join().map_err(|_| anyhow::anyhow!("an embedding thread failed"))?)
+        })?;
+        Ok(vectors)
     }
 
-    /// Widen every weight to 16 bits once (about 22 MB), so a long running process skips that step per text.
+    /// Replace each layer matrix with its widened weights for repeated inference.
     pub fn widen(&mut self) {
-        for l in self.layers.iter_mut().flat_map(|l| [&mut l.q, &mut l.k, &mut l.v, &mut l.out, &mut l.up, &mut l.down]) {
-            l.wide = l.w.iter().map(|&b| i16::from(b as i8)).collect();
+        for l in self.layers.iter_mut().flat_map(|l| l.qkv.iter_mut().chain([&mut l.out, &mut l.up, &mut l.down])) {
+            if l.w.is_empty() { continue }
+            l.wide = std::mem::take(&mut l.w).into_iter().map(|b| i16::from(b as i8)).collect();
         }
     }
 
-    pub fn query(&mut self, q: &str) -> Result<Vec<f32>> { self.embed(&format!("{QUERY_PREFIX}{q}"), std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)) }
+    pub fn query(&mut self, q: &str) -> Result<Vec<f32>> {
+        // A widened model keeps only the last query digest and vector. Search still reads the current store.
+        let key = (!self.layers[0].out.wide.is_empty()).then(|| Sha256::digest(q).into());
+        if key.is_some() && key == self.query_key { return Ok(self.query_vector.clone()) }
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        let vector = self.embed(&format!("{QUERY_PREFIX}{q}"), threads)?;
+        if key.is_some() { self.query_key = key; self.query_vector.clone_from(&vector); }
+        Ok(vector)
+    }
 
     /// The [CLS] vector of the encoder's last layer, unit length. With more than one thread, a pool lives for
     /// the whole text and each layer's matrices are split across it by output rows.
@@ -133,17 +152,18 @@ impl Embedder {
         let share = |rows: usize, p: usize| { let part = rows.div_ceil(threads); (p * part).min(rows)..((p + 1) * part).min(rows) };
         std::thread::scope(|s| {
             let (done_tx, done) = mpsc::channel::<(usize, Vec<Vec<f32>>)>();
-            let workers: Vec<mpsc::Sender<(Vec<&Linear>, Arc<Quant>)>> = (0..threads).map(|p| {
-                let (tx, rx) = mpsc::channel::<(Vec<&Linear>, Arc<Quant>)>();
+            let workers: Vec<_> = (0..threads).map(|p| {
+                let (tx, rx) = mpsc::channel::<Arc<(&[Linear], Quant)>>();
                 let done = done_tx.clone();
-                s.spawn(move || for (ls, x) in rx {
-                    if done.send((p, ls.iter().map(|l| self.rows(l, &x, share(l.bias.len(), p))).collect())).is_err() { break }
+                s.spawn(move || for job in rx {
+                    let (ls, x) = &*job;
+                    if done.send((p, ls.iter().map(|l| self.rows(l, x, share(l.bias.len(), p))).collect())).is_err() { break }
                 });
                 tx
             }).collect();
             let out = self.encode(text, &|ls, x, t| {
-                let x = Arc::new(quantize(x, t));
-                for w in &workers { let _ = w.send((ls.to_vec(), x.clone())); }
+                let job = Arc::new((ls, quantize(x, t)));
+                for w in &workers { let _ = w.send(job.clone()); }
                 let mut parts = vec![Vec::new(); threads];
                 for _ in 0..threads { if let Ok((p, out)) = done.recv() { parts[p] = out } }
                 ls.iter().enumerate().map(|(i, l)| {
@@ -163,7 +183,7 @@ impl Embedder {
 
     /// The encoder itself; `run` multiplies one input by several layers and returns their outputs.
     #[allow(clippy::type_complexity)]
-    fn encode<'a>(&'a self, text: &str, run: &dyn Fn(&[&'a Linear], &[f32], usize) -> Vec<Vec<f32>>) -> Result<Vec<f32>> {
+    fn encode<'a>(&'a self, text: &str, run: &dyn Fn(&'a [Linear], &[f32], usize) -> Vec<Vec<f32>>) -> Result<Vec<f32>> {
         let ids = self.tokens(text);
         let t = ids.len();
         let mut x = vec![0f32; t * D];
@@ -182,11 +202,11 @@ impl Embedder {
             // query, attention, residual and feed forward: exact, and 13% fewer multiply adds at 20 tokens.
             let rows = if li + 1 == LAYERS { 1 } else { t };
             let (mut q, k, v) = if rows == t {
-                let mut qkv = run(&[&l.q, &l.k, &l.v], &x, t).into_iter();
+                let mut qkv = run(&l.qkv, &x, t).into_iter();
                 (qkv.next().unwrap_or_default(), qkv.next().unwrap_or_default(), qkv.next().unwrap_or_default())
             } else {
-                let mut kv = run(&[&l.k, &l.v], &x, t).into_iter();
-                (run(&[&l.q], &x[..D], 1).swap_remove(0), kv.next().unwrap_or_default(), kv.next().unwrap_or_default())
+                let mut kv = run(&l.qkv[1..], &x, t).into_iter();
+                (run(&l.qkv[..1], &x[..D], 1).swap_remove(0), kv.next().unwrap_or_default(), kv.next().unwrap_or_default())
             };
             for h in 0..HEADS {
                 let r = h * dh..(h + 1) * dh;
@@ -201,13 +221,13 @@ impl Embedder {
                 }
             }
             drop((k, v));
-            let mut out = run(&[&l.out], &q, rows).swap_remove(0);
+            let mut out = run(from_ref(&l.out), &q, rows).swap_remove(0);
             drop(q);
             add(&mut out, &x);
             x = out;
             norm(&mut x, &l.ln1);
-            let up = run(&[&l.up], &x, rows).swap_remove(0);
-            add(&mut x, &run(&[&l.down], &up, rows)[0]);
+            let up = run(from_ref(&l.up), &x, rows).swap_remove(0);
+            add(&mut x, &run(from_ref(&l.down), &up, rows)[0]);
             norm(&mut x, &l.ln2);
         }
         let n = x.iter().map(|z| z * z).sum::<f32>().sqrt().max(1e-12);
@@ -266,11 +286,15 @@ impl Embedder {
         let clean = text.chars().filter(|&c| !(c == '\0' || c == '\u{fffd}' || (!matches!(c, '\t' | '\n' | '\r') && c.is_other())));
         for c in clean.nfd().filter(|c| !c.is_mark_nonspacing()).flat_map(char::to_lowercase) {
             if ids.len() >= MAX_TOKENS - 1 { return }
-            if c.is_whitespace() || c.is_ascii_punctuation() || c.is_punctuation() || is_cjk(c) {
+            let separate = if c.is_ascii() { c.is_ascii_punctuation() } else { c.is_punctuation() || is_cjk(c) };
+            if separate || c.is_whitespace() {
                 self.pieces(&word, ids);
                 word.clear();
-                if !c.is_whitespace() { self.pieces(c.encode_utf8(&mut [0; 4]), ids) }
-            } else { word.push(c) }
+                if separate { self.pieces(c.encode_utf8(&mut [0; 4]), ids) }
+            } else if word.len() <= 100 * 4 {
+                // More than 400 bytes guarantees over 100 characters, so `pieces` emits UNK.
+                word.push(c)
+            }
         }
         self.pieces(&word, ids);
     }
@@ -292,14 +316,22 @@ impl Embedder {
     }
 
     fn pieces(&self, word: &str, ids: &mut Vec<u32>) {
+        const MAX_CHARS: usize = 100;
         if word.is_empty() { return }
-        if word.chars().count() > 100 { return ids.push(UNK) }
+        if word.len() > MAX_CHARS && word.chars().nth(MAX_CHARS).is_some() { return ids.push(UNK) }
         let mark = ids.len();
+        // Reserve two bytes for ## and up to four per character.
+        let mut continuation = [b'#'; 2 + 4 * MAX_CHARS];
         let mut start = 0;
         while start < word.len() {
-            let found = word[start..].char_indices().map(|(i, c)| start + i + c.len_utf8()).rev().find_map(|end| {
-                let piece = if start == 0 { word[..end].to_string() } else { format!("##{}", &word[start..end]) };
-                self.id(piece.as_bytes()).map(|id| (id, end))
+            let rest = &word[start..];
+            let (bytes, prefix) = if start == 0 { (rest.as_bytes(), 0) } else {
+                continuation[2..2 + rest.len()].copy_from_slice(rest.as_bytes());
+                (&continuation[..], 2)
+            };
+            let found = rest.char_indices().rev().find_map(|(i, c)| {
+                let len = i + c.len_utf8();
+                self.id(&bytes[..prefix + len]).map(|id| (id, start + len))
             });
             let Some((id, end)) = found else { ids.truncate(mark); return ids.push(UNK) };
             ids.push(id);
@@ -467,13 +499,28 @@ pub fn to_blob(v: &[f32]) -> Vec<u8> {
 
 /// Cosine against a stored vector, read in place: the int8 form, or four byte floats written by earlier versions.
 pub fn cosine_bytes(a: &[f32], b: &[u8]) -> f32 {
+    cosine(a, b, None)
+}
+
+pub(super) fn cosine_scorer(a: &[f32]) -> impl Fn(&[u8]) -> f32 + Copy {
+    let na = a.iter().fold(0f32, |sum, x| sum + x * x).sqrt();
+    move |b| cosine(a, b, Some(na))
+}
+
+#[inline]
+fn cosine(a: &[f32], b: &[u8], norm: Option<f32>) -> f32 {
     let (mut d, mut na, mut nb) = (0f32, 0f32, 0f32);
+    let mut add = |x: &f32, y: f32| {
+        d += x * y;
+        if norm.is_none() { na += x * x }
+        nb += y * y;
+    };
     if b.len() == 4 * a.len() {
-        for (x, y) in a.iter().zip(f32s(b)) { d += x * y; na += x * x; nb += y * y; }
+        for (x, y) in a.iter().zip(f32s(b)) { add(x, y) }
     } else if b.len() == 4 + a.len() {
-        for (x, &y) in a.iter().zip(&b[4..]) { let y = f32::from(y as i8); d += x * y; na += x * x; nb += y * y; }
-    }
-    d / (na.sqrt() * nb.sqrt() + 1e-9)
+        for (x, &y) in a.iter().zip(&b[4..]) { add(x, f32::from(y as i8)) }
+    } else { return 0.0 }
+    d / (norm.unwrap_or_else(|| na.sqrt()) * nb.sqrt() + 1e-9)
 }
 
 /// A stored vector in either form as floats.

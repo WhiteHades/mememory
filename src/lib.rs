@@ -40,6 +40,7 @@ const SECRET_MARKERS: &[&str] = &[
 ];
 const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "bearer"];
 const EXPORT_KINDS: &[&str] = &["feedback", "user", "project", "reference"];
+const SESSION_KINDS: [&str; 3] = ["task", "decision", "audit"];
 const COMPRESS_OVER: usize = 192;
 
 /// Text that looks like a credential: a known token prefix, `password=x`-style
@@ -660,13 +661,29 @@ impl Store {
     /// and at most `limit` of those `keep` accepts. Rows stream until then, so memories `keep` turns away, such
     /// as newer ones from other projects, never push out one it wants.
     pub fn facts(&self, kinds: &[&str], since: i64, limit: usize, keep: impl Fn(&Fact) -> bool) -> Result<Vec<Fact>> {
-        let kinds = format!(" {} ", kinds.join(" "));
-        // Everything (`since` 0) reads the small index of current facts; a delta walks seq from `since`, so neither
-        // plan visits the events in between.
-        let order = if since == 0 { "+seq" } else { "seq" };
-        Ok(self.conn.prepare_cached(&format!("SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND {order} > ?1
-             AND (?2 = '  ' OR instr(?2, ' ' || kind || ' ') > 0) ORDER BY {order} DESC"))?
-            .query_map(params![since, kinds], |r| Ok(Fact { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, seq: r.get(5)? }))?
+        let mut stmt;
+        let rows = if since == 0 && kinds == SESSION_KINDS {
+            // Merge ordered ranges of the facts index. The last three keep the padded string
+            // match for any older records whose kind contains spaces.
+            stmt = self.conn.prepare_cached("WITH facts AS NOT MATERIALIZED (
+                SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND seq > 0)
+                SELECT * FROM facts WHERE kind = ?1
+                UNION ALL SELECT * FROM facts WHERE kind = ?2
+                UNION ALL SELECT * FROM facts WHERE kind = ?3
+                UNION ALL SELECT * FROM facts WHERE kind = ?1 || ' ' || ?2
+                UNION ALL SELECT * FROM facts WHERE kind = ?2 || ' ' || ?3
+                UNION ALL SELECT * FROM facts WHERE kind = ?1 || ' ' || ?2 || ' ' || ?3
+                ORDER BY seq DESC")?;
+            stmt.query(SESSION_KINDS)?
+        } else {
+            let kinds = format!(" {} ", kinds.join(" "));
+            // Use the smaller facts index for a full read and the sequence index for a delta.
+            let order = if since == 0 { "+seq" } else { "seq" };
+            stmt = self.conn.prepare_cached(&format!("SELECT id, name, kind, title, tags, seq FROM memories WHERE valid_to IS NULL AND kind != 'event' AND {order} > ?1
+                AND (?2 = '  ' OR instr(?2, ' ' || kind || ' ') > 0) ORDER BY {order} DESC"))?;
+            stmt.query(params![since, kinds])?
+        };
+        Ok(rows.mapped(|r| Ok(Fact { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, seq: r.get(5)? }))
             .filter(|f| f.as_ref().map_or(true, &keep)).take(limit).collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1162,7 +1179,7 @@ impl Store {
         let synced = ready && dir.is_none_or(|d| self.sync_locked(actor, d, Some(scopes), Some(tag)).is_ok());
         let seq = self.max_seq()?;
         let limit = if bytes.is_some() { BRIEF_SCAN } else { usize::MAX };
-        let facts = self.facts(&["task", "decision", "audit"], 0, limit, |f| in_scope(&f.tags, scopes))?;
+        let facts = self.facts(&SESSION_KINDS, 0, limit, |f| in_scope(&f.tags, scopes))?;
         let more = if facts.len() == limit { vec![("task".to_string(), String::new(), String::new()), ("decision".to_string(), String::new(), String::new())] } else { Vec::new() };
         let mut audits = 0;
         let items = facts.into_iter()

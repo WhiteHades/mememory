@@ -1046,22 +1046,41 @@ impl Store {
         let (name, kind, title, tags, vf, vt, sup, seq): (Option<String>, String, String, String, i64, Option<i64>, Option<i64>, i64) =
             self.conn.query_row("SELECT name, kind, title, tags, valid_from, valid_to, superseded_by, seq FROM memories WHERE id=?1", [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).optional()?.with_context(|| format!("no memory {}", hex_id(id)))?;
-        let rec = memory_record(&self.conn, id, seq)?;
+        let mut rec = memory_record(&self.conn, id, seq)?;
         let (actor, at): (String, i64) = self.conn.query_row("SELECT actor, at FROM events WHERE seq=?1", [seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut stmt = self.conn.prepare_cached(
             "SELECT 'out', l.rel, l.dst, m.title FROM links l LEFT JOIN memories m ON m.id=l.dst WHERE l.src=?1
              UNION ALL SELECT 'in', l.rel, l.src, m.title FROM links l LEFT JOIN memories m ON m.id=l.src WHERE l.dst=?1")?;
-        let links: Vec<Value> = stmt.query_map([id], |r| Ok(json!({"dir": r.get::<_, String>(0)?, "rel": r.get::<_, String>(1)?, "id": hex_id(r.get(2)?), "title": r.get::<_, Option<String>>(3)?})))?
-            .collect::<rusqlite::Result<_>>()?;
+        let links = stmt.query_map([id], |r| {
+            let mut link = json!({});
+            link["dir"] = Value::String(r.get(0)?);
+            link["rel"] = Value::String(r.get(1)?);
+            link["id"] = hex_id(r.get(2)?).into();
+            link["title"] = r.get::<_, Option<String>>(3)?.into();
+            Ok(link)
+        })?.collect::<rusqlite::Result<_>>()?;
         let (mut history, mut cur) = (Vec::new(), id);
         while let Some((p, pvf, pvt)) = self.conn.prepare_cached("SELECT id, valid_from, valid_to FROM memories WHERE superseded_by=?1")?
             .query_row([cur], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))).optional()? {
             history.push(json!({"id": hex_id(p), "valid_from": fmt_time(pvf), "valid_to": pvt.map(fmt_time)}));
             cur = p;
         }
-        Ok(json!({"id": hex_id(id), "name": name, "kind": kind, "title": title, "tags": tags, "body": rec["body"], "source": rec["source"],
-            "actor": actor, "created_at": fmt_time(at), "valid_from": fmt_time(vf), "valid_to": vt.map(fmt_time), "superseded_by": sup.map(hex_id),
-            "links": links, "history": history}))
+        let mut out = json!({});
+        out["id"] = hex_id(id).into();
+        out["name"] = name.into();
+        out["kind"] = kind.into();
+        out["title"] = title.into();
+        out["tags"] = tags.into();
+        out["body"] = rec.get_mut("body").map(Value::take).into();
+        out["source"] = rec.get_mut("source").map(Value::take).into();
+        out["actor"] = actor.into();
+        out["created_at"] = fmt_time(at).into();
+        out["valid_from"] = fmt_time(vf).into();
+        out["valid_to"] = vt.map(fmt_time).into();
+        out["superseded_by"] = sup.map(hex_id).into();
+        out["links"] = Value::Array(links);
+        out["history"] = Value::Array(history);
+        Ok(out)
     }
 
     pub fn log(&self, limit: usize) -> Result<Vec<String>> {

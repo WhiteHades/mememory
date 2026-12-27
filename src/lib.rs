@@ -1106,7 +1106,7 @@ impl Store {
                 ensure!(seq == seen + 1, "event {} is missing", seen + 1);
                 let raw = unpack(stored)?;
                 let (next, sig) = chain(&key, &head, seq, at, actor, op, &raw);
-                ensure!(sig[..] == mac[..], "event {seq}: content, order or signature changed after it was written");
+                ensure!(sig == mac, "event {seq}: content, order or signature changed after it was written");
                 (head, seen) = (next, seq);
                 if let Some((s, h)) = &anchor && *s == seq { anchored |= *h == hex(&head) }
                 apply(&replay, seq, at, op, &serde_json::from_slice(&raw)?, false)?;

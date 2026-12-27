@@ -1618,12 +1618,11 @@ impl Usage {
     /// Use for all time and for the last 7 days: how often each action ran, how many memories it touched, and
     /// how often a memory that recall or search showed was opened with show within a day; then each month.
     fn lines(&self) -> Vec<String> {
-        let t = self;
-        if t.days.is_empty() { return Vec::new() }
+        let Some(((first, _), _)) = self.days.first_key_value() else { return Vec::new() };
         let week = fmt_time(now() - 6 * 86_400)[..10].to_string();
         let sum = |since: &str| {
             let mut s: std::collections::BTreeMap<&str, [u64; 4]> = Default::default();
-            for ((day, what), c) in &t.days { if day.as_str() >= since { for (a, b) in s.entry(what.as_str()).or_default().iter_mut().zip(c) { *a += b } } }
+            for ((day, what), c) in &self.days { if day.as_str() >= since { for (a, b) in s.entry(what.as_str()).or_default().iter_mut().zip(c) { *a += b } } }
             s
         };
         let line = |label: String, s: &std::collections::BTreeMap<&str, [u64; 4]>| {
@@ -1631,10 +1630,9 @@ impl Usage {
             let opened = ["recall", "search"].iter().filter_map(|w| s.get(w).filter(|c| c[2] > 0).map(|c| format!("{w} {} of {} opened ({:.0}%)", c[3], c[2], 100.0 * c[3] as f64 / c[2] as f64))).collect::<Vec<_>>();
             format!("{label}: {counts}{}", if opened.is_empty() { String::new() } else { format!("; {}", opened.join(", ")) })
         };
-        let first = t.days.keys().next().map(|k| k.0.clone()).unwrap_or_default();
         let mut out = vec![line(format!("usage since {first}"), &sum("")), line("last 7 days".into(), &sum(&week))];
         let mut months: std::collections::BTreeMap<&str, std::collections::BTreeMap<&str, u64>> = Default::default();
-        for ((day, what), c) in &t.days { *months.entry(&day[..7]).or_default().entry(what.as_str()).or_default() += c[0] }
+        for ((day, what), c) in &self.days { *months.entry(&day[..7]).or_default().entry(what.as_str()).or_default() += c[0] }
         if months.len() > 1 { out.extend(months.iter().map(|(m, c)| format!("  {m}: {}", c.iter().map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")))) }
         out
     }
@@ -1651,7 +1649,8 @@ impl Usage {
         let mut out = Vec::new();
         while at <= end {
             let day = fmt_time(at)[..10].to_string();
-            out.push((day.clone(), per.get(day.as_str()).copied().unwrap_or(0)));
+            let count = per.get(day.as_str()).copied().unwrap_or(0);
+            out.push((day, count));
             at += 86_400;
         }
         Ok(out)

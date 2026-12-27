@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use mememory::{Fields, History, Hit, Store, fmt_time, esc, hex_id, label, looks_secret};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -152,11 +153,10 @@ fn run(cli: Cli) -> Result<()> {
             let history = History { as_of: as_of.as_deref(), since: since.as_deref(), until: until.as_deref(), all, offset };
             let hits = store.search_history(&query.join(" "), kind.as_deref(), tag.as_deref(), history, limit)?;
             store.note_use("search", &hits.iter().map(|h| h.id).collect::<Vec<_>>());
-            if json { println!("{}", Value::Array(hits.iter().map(hit_json).collect())) } else { print!("{}", hits_text(&hits, history.dated())) }
+            if json { print_hits_json(&hits) } else { print!("{}", hits_text(&hits, history.dated())) }
         }
         Cmd::Show { target, json } => {
-            let v = store.show(&target)?;
-            store.note_use("show", &[store.resolve(&target)?]);
+            let v = show_and_note(&store, &target)?;
             if json { println!("{v}") } else { print!("{}", show_text(&v)) }
         }
         Cmd::Log { limit } => println!("{}", store.log(limit)?.join("\n")),
@@ -178,9 +178,35 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn hit_json(h: &Hit) -> Value {
-    json!({"id": hex_id(h.id), "name": h.name, "kind": h.kind, "title": h.title, "tags": h.tags, "current": h.valid_to.is_none(),
-        "valid_from": fmt_time(h.valid_from), "valid_to": h.valid_to.map(fmt_time)})
+fn show_and_note(store: &Store, target: &str) -> Result<Value> {
+    let id = store.resolve(target)?;
+    let v = store.show_id(id)?;
+    store.note_use("show", &[id]);
+    Ok(v)
+}
+
+fn print_hits_json(hits: &[Hit]) {
+    let mut row = Vec::new();
+    print!("[");
+    for (i, h) in hits.iter().enumerate() {
+        row.clear();
+        if i != 0 { row.push(b',') }
+        write!(row, r#"{{"current":{}"#, h.valid_to.is_none()).unwrap();
+        let mut field = |key: &str, value: Option<&str>| {
+            write!(row, r#","{key}":"#).unwrap();
+            serde_json::to_writer(&mut row, &value).unwrap();
+        };
+        field("id", Some(&hex_id(h.id)));
+        field("kind", Some(&h.kind));
+        field("name", h.name.as_deref());
+        field("tags", Some(&h.tags));
+        field("title", Some(&h.title));
+        field("valid_from", Some(&fmt_time(h.valid_from)));
+        field("valid_to", h.valid_to.map(fmt_time).as_deref());
+        row.push(b'}');
+        print!("{}", std::str::from_utf8(&row).unwrap());
+    }
+    println!("]");
 }
 
 fn validity(from: &str, to: Option<&str>) -> String {
@@ -191,32 +217,37 @@ fn validity(from: &str, to: Option<&str>) -> String {
 }
 
 fn hits_text(hits: &[Hit], dated: bool) -> String {
-    hits.iter().map(|h| {
-        let tags = if h.tags.is_empty() { String::new() } else { format!("  [{}]", h.tags.replace(' ', ", ")) };
-        let dates = if dated {
-            format!("  ({})", validity(&fmt_time(h.valid_from), h.valid_to.map(fmt_time).as_deref()))
-        } else { String::new() };
-        let name = h.name.as_deref().map(|n| format!("{n}: ")).unwrap_or_default();
-        format!("{}  {:<9} {name}{}{tags}{dates}\n", hex_id(h.id), h.kind, h.title)
-    }).collect()
+    let mut out = String::new();
+    for h in hits {
+        write!(out, "{}  {:<9} ", hex_id(h.id), h.kind).unwrap();
+        if let Some(name) = &h.name { write!(out, "{name}: ").unwrap() }
+        out += &h.title;
+        if !h.tags.is_empty() { write!(out, "  [{}]", h.tags.replace(' ', ", ")).unwrap() }
+        if dated { write!(out, "  ({})", validity(&fmt_time(h.valid_from), h.valid_to.map(fmt_time).as_deref())).unwrap() }
+        out.push('\n');
+    }
+    out
 }
 
 fn show_text(v: &Value) -> String {
-    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-    let mut out = format!("{}  {}  {}\n", s("id"), s("kind"), s("title"));
-    if !s("name").is_empty() { out += &format!("name:    {}\n", s("name")) }
-    out += &format!("valid:   {}\n", validity(&s("valid_from"), v["valid_to"].as_str()));
-    if !s("source").is_empty() { out += &format!("source:  {}\n", s("source")) }
-    out += &format!("actor:   {} at {}\n", s("actor"), s("created_at"));
-    if !s("tags").is_empty() { out += &format!("tags:    {}\n", s("tags").replace(' ', ", ")) }
+    fn text(v: &Value) -> &str { v.as_str().unwrap_or("") }
+    let mut out = format!("{}  {}  {}\n", text(&v["id"]), text(&v["kind"]), text(&v["title"]));
+    let name = text(&v["name"]);
+    if !name.is_empty() { writeln!(out, "name:    {name}").unwrap() }
+    writeln!(out, "valid:   {}", validity(text(&v["valid_from"]), v["valid_to"].as_str())).unwrap();
+    let source = text(&v["source"]);
+    if !source.is_empty() { writeln!(out, "source:  {source}").unwrap() }
+    writeln!(out, "actor:   {} at {}", text(&v["actor"]), text(&v["created_at"])).unwrap();
+    let tags = text(&v["tags"]);
+    if !tags.is_empty() { writeln!(out, "tags:    {}", tags.replace(' ', ", ")).unwrap() }
     for l in v["links"].as_array().into_iter().flatten() {
         let dir = if l["dir"] == "out" { "to" } else { "from" };
-        out += &format!("link:    {} {dir} {}  {}\n", l["rel"].as_str().unwrap_or(""), l["id"].as_str().unwrap_or(""), l["title"].as_str().unwrap_or(""));
+        writeln!(out, "link:    {} {dir} {}  {}", text(&l["rel"]), text(&l["id"]), text(&l["title"])).unwrap();
     }
     for h in v["history"].as_array().into_iter().flatten() {
-        out += &format!("earlier: {} ({} to {})\n", h["id"].as_str().unwrap_or(""), h["valid_from"].as_str().unwrap_or(""), h["valid_to"].as_str().unwrap_or(""));
+        writeln!(out, "earlier: {} ({} to {})", text(&h["id"]), text(&h["valid_from"]), text(&h["valid_to"])).unwrap();
     }
-    out + "\n" + &s("body") + "\n"
+    out + "\n" + text(&v["body"]) + "\n"
 }
 
 /// Tags for a working directory: its folder name, plus each MEM_PATH_TAGS entry
@@ -231,9 +262,14 @@ fn place_tags(cwd: &str) -> Vec<String> {
     tags
 }
 
-fn clean(text: &str, max: usize) -> Option<String> {
+fn clean(text: &str, max: usize) -> Option<&str> {
     if looks_secret(text) { return None }
-    Some(text.trim().chars().take(max).collect())
+    let text = text.trim();
+    Some(&text[..text.char_indices().nth(max).map_or(text.len(), |(i, _)| i)])
+}
+
+fn event_title(text: &str) -> String {
+    text.lines().next().unwrap_or("").trim().chars().take(160).collect()
 }
 
 fn log_event(actor: &str, title: String, body: String, source: String, tags: Vec<String>) -> Result<()> {
@@ -257,17 +293,19 @@ fn hook(actor: &str) -> Result<()> {
         "SessionStart" => return session_start(actor, &session, &cwd),
         "UserPromptSubmit" => {
             let prompt = v["prompt"].as_str().unwrap_or("");
-            if let (Some(title), Some(body)) = (clean(prompt.lines().next().unwrap_or(""), 160), clean(prompt, 4000))
-                && !title.is_empty() {
+            if let Some(body) = clean(prompt, 4000) {
+                let title = event_title(prompt);
+                if !title.is_empty() {
                     tags.push("prompt".into());
-                    let _ = log_event(actor, title, body, source, tags);
+                    let _ = log_event(actor, title, body.into(), source, tags);
                 }
+            }
             return prompt_delta(&session, &cwd, prompt);
         }
         _ => {}
     }
     if v["tool_name"] != "Bash" { return Ok(()) }
-    let cmd = v["tool_input"]["command"].as_str().unwrap_or("").trim().to_string();
+    let cmd = v["tool_input"]["command"].as_str().unwrap_or("").trim();
     const NOTABLE: &[&str] = &[
         "git push", "git commit", "gh pr create", "gh pr merge", "gh pr review", "gh pr comment", "gh pr close", "gh pr ready",
         "gh issue create", "gh issue comment", "gh issue close", "gh release create", "gh repo create", "gh repo edit",
@@ -275,9 +313,9 @@ fn hook(actor: &str) -> Result<()> {
         "hf upload", "huggingface-cli upload",
     ];
     let Some(what) = NOTABLE.iter().find(|p| cmd.contains(**p)) else { return Ok(()) };
-    let (Some(title), Some(body)) = (clean(cmd.lines().next().unwrap_or(""), 160), clean(&cmd, 4000)) else { return Ok(()) };
+    let Some(body) = clean(cmd, 4000) else { return Ok(()) };
     tags.push(what.replace(' ', "-").to_lowercase());
-    log_event(actor, title, body, source, tags)
+    log_event(actor, event_title(cmd), body.into(), source, tags)
 }
 
 // ---------------------------------------------------------------- shared memory folders and scope
@@ -729,7 +767,8 @@ fn codex_notify(payload: &str) -> Result<()> {
     let cwd = v["cwd"].as_str().unwrap_or("").to_string();
     let asked = v["input-messages"].as_array().and_then(|a| a.last()).and_then(Value::as_str).unwrap_or("");
     let answer = v["last-assistant-message"].as_str().unwrap_or("");
-    let (Some(title), Some(q), Some(a)) = (clean(asked.lines().next().unwrap_or(""), 160), clean(asked, 2000), clean(answer, 2000)) else { return Ok(()) };
+    let (Some(q), Some(a)) = (clean(asked, 2000), clean(answer, 2000)) else { return Ok(()) };
+    let title = event_title(asked);
     if title.is_empty() { return Ok(()) }
     let mut tags = place_tags(&cwd);
     tags.extend(["auto".into(), "prompt".into()]);
@@ -833,7 +872,10 @@ fn call(store: &mut Store, actor: &str, p: &Value) -> Result<String> {
             store.note_use("search", &hits.iter().map(|h| h.id).collect::<Vec<_>>());
             if hits.is_empty() { "no matches".into() } else { hits_text(&hits, history.dated()) }
         }
-        "mem_show" => { let t = s("target").context("target")?; let v = store.show(&t)?; store.note_use("show", &[store.resolve(&t)?]); show_text(&v) }
+        "mem_show" => {
+            let target = a["target"].as_str().context("target")?;
+            show_text(&show_and_note(store, target)?)
+        }
         "mem_add" => { let (id, created) = store.add(actor, fields())?; if created { sync_all(store, actor); } format!("{}{}", hex_id(id), if created { "" } else { " (exists)" }) }
         "mem_update" => { let id = store.update(actor, &s("target").context("target")?, Fields { kind: None, name: None, ..fields() })?; sync_all(store, actor); hex_id(id) }
         "mem_retire" => { let id = store.retire(actor, &s("target").context("target")?, &s("reason").context("reason")?)?; sync_all(store, actor); format!("{} retired", hex_id(id)) }

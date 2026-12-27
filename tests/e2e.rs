@@ -105,8 +105,22 @@ fn end_to_end() {
     assert!(!ok(&dir, &["search", "deploy"]).contains(&a), "superseded version hidden by default");
     assert!(ok(&dir, &["search", "--everywhere", "deploy", "-n", "2305843009213693952"]).contains("deploy"), "a huge limit still searches");
 
-    let (good, text) = mem(&dir, &["add", "--kind", "reference", "--title", "token", "--body", "ghp_abcdefabcdefabcdef"]);
-    assert!(!good && text.contains("secret"), "secrets refused");
+    for text in ["token is invalid", "bearer of good news", "the --token flag is documented", "curl --user demo https://example.invalid",
+        r#"{"password":"","token":null}"#, "if token == 0", "Bearer tokens expire.", "Use the --token flag.", "git push -u git@example.invalid:team/repo.git main",
+        "git push --verbose -u git@example.invalid:team/repo.git main",
+        r#"git push -o "merge_request.title=Fix (payments)" -u git@example.invalid:team/repo.git main"#,
+        "git push --force-with-lease=main -o ci.skip -u git@example.invalid:team/repo.git main"] {
+        assert!(!mememory::looks_secret(text), "{text}");
+    }
+    for body in ["ghp_abcdefabcdefabcdef", r#"{"API_KEY":"x"}"#, "login --access-token x", "Bearer 7", "https://u:p@example.org",
+        "AWS_SECRET_ACCESS_KEY=demo", "curl --user demo:x https://example.invalid", "curl -udemo:x", "Bearer of", "login --token flag",
+        "git push --verbose && curl -u demo:x https://example.invalid",
+        "git push && curl -d 'git push' -s -u demo:x https://example.invalid",
+        r#"git push -o "merge_request.title=Fix payments" -u git@example.invalid:team/repo.git main && curl -u demo:x"#,
+        r#"{"password ":"x"}"#, r#"{"token":null,"api_key":"x"}"#, r#"curl --user "Demo Name:x""#] {
+        let (good, text) = mem(&dir, &["add", "--kind", "reference", "--title", "token", "--body", body]);
+        assert!(!good && text.contains("secret"), "secrets refused");
+    }
 
     ok(&dir, &["tag", "status-update", "team"]);
     // Concurrent writers queue on the write lock: one current version survives and the log verifies.
@@ -360,6 +374,9 @@ fn isolated_start() {
             std::fs::write(spool.join(queued(file)), event.to_string()).unwrap();
             if round == 0 && file == 3 {
                 let mut invalid = event;
+                invalid["rec"]["source"] = "password=x".into();
+                std::fs::write(spool.join(queued(0)), invalid.to_string()).unwrap();
+                invalid["rec"].as_object_mut().unwrap().remove("source");
                 invalid["at"] = serde_json::Value::Null;
                 std::fs::write(spool.join(queued(4)), invalid.to_string()).unwrap();
             }
@@ -367,7 +384,8 @@ fn isolated_start() {
         assert_eq!(ok(&dir, &later).trim(), if round == 0 { "ae4f929e6eac" } else { "ae4f929e6eac (exists)" });
         assert_eq!(ok(&dir, &["search", "--kind", "event", "repeat"]).lines().count(), 2);
         assert!(spool.join(format!(".bad-{}", queued(4))).is_file());
-        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 1);
+        assert!(spool.join(format!(".bad-{}", queued(0))).is_file());
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 2);
         assert!(ok(&dir, &["verify"]).starts_with("ok: 5 events"));
     }
     assert_eq!(ok(&dir, &later).trim(), "ae4f929e6eac (exists)");

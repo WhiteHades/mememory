@@ -39,26 +39,106 @@ CREATE VIRTUAL TABLE fts_events USING fts5(title, body, tags, name, content='', 
 const SECRET_MARKERS: &[&str] = &[
     "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "sk-ant-", "sk-proj-", "xoxb-", "xoxp-", "hf_", "AKIA", "-----BEGIN",
 ];
-const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "bearer"];
 const EXPORT_KINDS: &[&str] = &["feedback", "user", "project", "reference"];
 const SESSION_KINDS: [&str; 3] = ["task", "decision", "audit"];
 const COMPRESS_OVER: usize = 192;
 
-/// Text that looks like a credential: a known token prefix, `password=x`-style
-/// assignments, or a long mixed case alphanumeric run.
+fn secret_key(key: &str) -> bool {
+    let key = key.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+    let suffix = key.bytes().rev().filter(|b| !matches!(b, b'_' | b'-')).map(|b| b.to_ascii_lowercase());
+    ["password", "passwd", "passphrase", "secret", "token", "apikey", "bearer", "authorization",
+        "privatekey", "secretkey", "secretaccesskey"].iter().any(|word| suffix.clone().take(word.len()).eq(word.bytes().rev()))
+}
+
+/// Refuse likely credentials, including short values in explicit assignments and flags.
 pub fn looks_secret(text: &str) -> bool {
+    if text.len() < 3 { return false }
     if SECRET_MARKERS.iter().any(|m| text.contains(m)) { return true }
-    let lower = text.to_lowercase();
-    for w in SECRET_WORDS {
-        for (i, _) in lower.match_indices(w) {
-            let rest = lower[i + w.len()..].trim_start_matches(['"', '\'', ' ']);
-            if let Some(v) = rest.strip_prefix(['=', ':'])
-                && v.trim_start().chars().take_while(|c| !c.is_whitespace()).count() >= 6 { return true }
+    for (i, sep) in text.match_indices(['=', ':']) {
+        let key = text[..i].trim_end();
+        let value = &text[i + 1..];
+        if secret_key(key) {
+            if sep == "=" && text[..i].ends_with(char::is_whitespace) && value.starts_with(['=', '>']) { continue }
+            let value = value.trim_start();
+            if sep == ":" && key.ends_with('"')
+                && let Some(rest) = value.strip_prefix("null").or_else(|| value.strip_prefix("\"\""))
+                && rest.trim_start().starts_with([',', '}']) { continue }
+            if !value.is_empty() { return true }
+        }
+        if sep == ":" && let Some(url) = value.strip_prefix("//") {
+            let authority = url.split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#')).next().unwrap();
+            if authority.rsplit_once('@').is_some_and(|(login, _)| login.contains(':')) { return true }
         }
     }
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
-        t.len() >= 32 && t.chars().any(|c| c.is_ascii_uppercase()) && t.chars().any(|c| c.is_ascii_lowercase()) && t.chars().any(|c| c.is_ascii_digit())
-    })
+    let mut words = text.split_whitespace();
+    let (mut previous, mut push_options, mut quote) = ("", false, None::<char>);
+    while let Some(raw) = words.next() {
+        let token = raw;
+        let raw = raw.trim_start_matches(['"', '\'', '`']);
+        let word = raw.trim_end_matches(['"', '\'', '`']);
+        if word.eq_ignore_ascii_case("bearer") {
+            let mut rest = words.clone();
+            if let Some(value) = rest.next() {
+                let noun = value.strip_suffix('s').unwrap_or(value);
+                let description = (value == "of" || noun.eq_ignore_ascii_case("token"))
+                    && rest.next().is_some_and(|w| w.starts_with(char::is_alphabetic));
+                if !description { return true }
+            }
+        } else if word.starts_with('-') {
+            let mut args = words.clone();
+            if word.starts_with("--") && secret_key(word) && let Some(value) = args.clone().next() {
+                let noun = value.trim_end_matches(|c: char| c.is_ascii_punctuation());
+                if !previous.eq_ignore_ascii_case("the") || !matches!(noun, "flag" | "option") { return true }
+            }
+            let login = match word {
+                "-u" if push_options && quote.is_none() && args.clone().next().is_some_and(|s|
+                    s.split_once(':').is_some_and(|(host, path)| host.contains('@') && !path.is_empty())) => None,
+                "-u" | "--user" => args.next(),
+                _ => raw.strip_prefix("-u").or_else(|| raw.strip_prefix("--user=")),
+            };
+            if let Some(mut login) = login {
+                if login.starts_with(['"', '\'']) {
+                    let quote = &login[..1];
+                    login = &login[1..];
+                    while !login.contains(':') && !login.contains(quote) {
+                        let Some(part) = args.next() else { break };
+                        login = part;
+                    }
+                }
+                if login.split_once(':').is_some_and(|(_, pass)| !pass.starts_with("//")) { return true }
+            }
+        }
+        if push_options {
+            // Keep checking the contents of quoted option values for credentials.
+            push_options = quote.is_some() || token.starts_with('-') || matches!(previous, "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec");
+            if push_options {
+                for c in token.chars() {
+                    if quote == Some(c) { quote = None }
+                    else if quote.is_none() {
+                        if matches!(c, '\'' | '"') { quote = Some(c) }
+                        else if matches!(c, ';' | '|' | '&' | '(' | ')' | '`') { push_options = false; break }
+                    }
+                }
+            } else { quote = None }
+        }
+        if previous == "git" && token == "push" { push_options = true }
+        previous = token;
+        if word.len() >= 32 && word.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
+            t.len() >= 32 && t.bytes().any(|b| b.is_ascii_uppercase()) && t.bytes().any(|b| b.is_ascii_lowercase()) && t.bytes().any(|b| b.is_ascii_digit())
+        }) { return true }
+    }
+    false
+}
+
+fn queued_secret(value: &Value) -> bool {
+    match value {
+        Value::String(s) => looks_secret(s),
+        Value::Array(items) => items.iter().any(queued_secret),
+        Value::Object(fields) => fields.iter().any(|(key, v)| {
+            (secret_key(key) && !v.is_null() && v != "") || looks_secret(key) || queued_secret(v)
+        }),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Default, Debug)]
@@ -209,13 +289,17 @@ pub fn fit<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, 
 
 /// `fit`, also returning the names its lines show, kept or folded.
 pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> (Vec<String>, Vec<String>) {
+    fit_items(items, max, line)
+}
+
+fn fit_items<T, S: std::ops::Deref<Target = str> + Eq + Default>(items: impl IntoIterator<Item = (S, S, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> (Vec<String>, Vec<S>) {
     const NAMES: usize = 320;
     #[derive(Default)]
-    struct Fold { group: String, count: usize, names: Vec<String>, bytes: usize, more: bool }
+    struct Fold<S> { group: S, count: usize, names: Vec<S>, bytes: usize, more: bool }
     let reserve = (max / 4).min(240);
-    let (mut kept, mut used): (Vec<(String, String, String)>, usize) = (Vec::new(), 0);
-    let mut folded: Vec<Fold> = Vec::new();
-    fn group(folded: &mut Vec<Fold>, g: String) -> &mut Fold {
+    let (mut kept, mut used): (Vec<(S, S, String)>, usize) = (Vec::new(), 0);
+    let mut folded: Vec<Fold<S>> = Vec::new();
+    fn group<S: Eq + Default>(folded: &mut Vec<Fold<S>>, g: S) -> &mut Fold<S> {
         let i = folded.iter().rposition(|f| f.group == g).unwrap_or_else(|| {
             folded.push(Fold { group: g, ..Default::default() });
             folded.len() - 1
@@ -235,7 +319,7 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
             f.names.push(name);
         }
     }
-    let count_bytes = |f: &Fold| "+0 more :\n".len() + f.group.len() + usize::from(f.more) + f.count.max(1).ilog10() as usize;
+    let count_bytes = |f: &Fold<S>| "+0 more :\n".len() + f.group.len() + usize::from(f.more) + f.count.max(1).ilog10() as usize;
     let mut need = folded.iter().map(count_bytes).sum::<usize>();
     // Give back kept lines until the count lines fit.
     while used + need > max {
@@ -255,7 +339,7 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
     let (mut out, mut names): (Vec<_>, Vec<_>) = kept.into_iter().map(|(_, name, line)| (line, name)).unzip();
     let left = folded.len();
     for (i, f) in folded.into_iter().enumerate() {
-        let mut l = format!("+{}{} more {}:", f.count, if f.more { "+" } else { "" }, f.group);
+        let mut l = format!("+{}{} more {}:", f.count, if f.more { "+" } else { "" }, &*f.group);
         let start = l.len();
         let room = start + (spare / (left - i)).min(NAMES);
         let mut shown = 0;
@@ -486,7 +570,7 @@ impl Store {
     /// A file lock spans commit and anchor publication, so anchors are written in order, and
     /// a database older than the anchor (restored from a copy) refuses further writes.
     fn commit(&mut self, actor: &str, plan: impl FnOnce(&Connection) -> Result<Option<(&'static str, Value)>>) -> Result<Option<i64>> {
-        ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
+        ensure!(valid_word(actor), "actor names use letters, digits, dot, dash or underscore");
         let key = self.key()?;
         let anchor = self.anchor_path();
         let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(anchor.with_extension("lock"))?;
@@ -529,7 +613,7 @@ impl Store {
     /// with its time kept, in the same transaction as the next write or session start. A file is
     /// written under a dot name and renamed, so a reader never sees half of it.
     pub fn spool(&self, actor: &str, f: Fields) -> Result<()> {
-        ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
+        ensure!(valid_word(actor), "actor names use letters, digits, dot, dash or underscore");
         let rec = record(&self.conn, f)?;
         let dir = Self::queue_dir(&self.canonical_path);
         // A queue reached through a link could be another store's; the caller writes directly instead.
@@ -582,9 +666,10 @@ impl Store {
                 out.push(file);
                 continue;
             }
-            // A queued event that does not parse is set aside under a hidden name, never over another file.
+            // Quarantine malformed events and credentials missed by older writers.
             let parsed = serde_json::from_slice::<Value>(&bytes).ok()
-                .filter(|v| v["rec"]["kind"] == "event" && v["actor"].as_str().is_some_and(valid_word) && v["rec"]["id"].is_i64() && v["at"].is_i64());
+                .filter(|v| v["rec"]["kind"] == "event" && v["actor"].as_str().is_some_and(valid_word)
+                    && v["rec"]["id"].is_i64() && v["at"].is_i64() && !queued_secret(&v["rec"]));
             let Some(mut v) = parsed else {
                 if fs::hard_link(&file, file.with_file_name(format!(".bad-{}", name.to_string_lossy()))).is_ok() { let _ = fs::remove_file(&file); }
                 continue;
@@ -761,23 +846,23 @@ impl Store {
         let score = semantic::cosine_scorer(q);
         let mut pool = (4 * k + 64).max(512);
         for _ in 0..2 {
-            // The dense file, scored on every core: each thread streams its own part through one small buffer (no
-            // large allocation to fault in) and keeps its best `pool` plus a count of everything that passed `min`,
-            // so the merged list holds the overall best and `seen` tells whether any were cut. A read error falls
-            // back to the table.
+            // Each worker keeps its best pool and counts all qualifying rows to detect truncation.
+            // A read error falls back to the table.
             let dense = file.as_ref().and_then(|(f, n)| {
                 let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(n / 4096 + 1);
                 let per = n.div_ceil(threads).max(1);
                 std::thread::scope(|s| {
                     let hs: Vec<_> = (0..threads).map(|p| s.spawn(move || -> std::io::Result<(Vec<(f32, i64)>, usize)> {
                         use std::os::unix::fs::FileExt;
-                        let (mut best, mut seen, mut buf) = (Vec::new(), 0, vec![0u8; 2048 * VEC_REC]);
+                        let batch = 2048.min(*n);
+                        let (mut best, mut seen, mut buf) = (Vec::new(), 0, vec![0u8; batch * VEC_REC]);
                         let (mut at, end) = (p * per, ((p + 1) * per).min(*n));
                         while at < end {
-                            let len = (end - at).min(2048);
-                            f.read_exact_at(&mut buf[..len * VEC_REC], (VEC_HEAD + at * VEC_REC) as u64)?;
+                            let len = (end - at).min(batch);
+                            let chunk = &mut buf[..len * VEC_REC];
+                            f.read_exact_at(chunk, (VEC_HEAD + at * VEC_REC) as u64)?;
                             at += len;
-                            for (id, v) in buf[..len * VEC_REC].as_chunks::<VEC_REC>().0.iter().filter_map(|rec| rec.split_first_chunk::<8>()) {
+                            for (id, v) in chunk.as_chunks::<VEC_REC>().0.iter().filter_map(|rec| rec.split_first_chunk::<8>()) {
                                 let sc = score(v);
                                 if sc >= min { seen += 1; best.push((sc, i64::from_le_bytes(*id))); if best.len() >= 2 * pool { top(&mut best, pool) } }
                             }
@@ -1068,23 +1153,24 @@ impl Store {
         ensure!(since.zip(until).is_none_or(|(a, b)| a < b), "since must precede until");
         let as_of = as_of.map(parse_time).transpose()?;
         if limit == 0 { return Ok(Vec::new()) }
-        let mut filters = Vec::new();
-        let mut args: Vec<&dyn ToSql> = Vec::new();
-        if since.is_some() { filters.push("m.valid_from >= ?"); args.push(&since); }
-        if until.is_some() { filters.push("m.valid_from < ?"); args.push(&until); }
-        match as_of {
-            Some(_) => { filters.push("m.valid_from <= ? AND (m.valid_to IS NULL OR m.valid_to > ?)"); args.push(&as_of); args.push(&as_of); }
-            None if !all && !ranged => filters.push("m.valid_to IS NULL"),
-            None => {}
-        }
-        match kind {
-            // The extra condition lets SQLite use the small facts index for any other than event kind.
-            Some(k) => { filters.push(if k == "event" { "m.kind = ?" } else { "m.kind = ? AND m.kind != 'event'" }); args.push(&kind); }
-            None => filters.push("m.kind != 'event'"),
-        }
-        let tag = tag.map(|t| format!(" {t} "));
-        if tag.is_some() { filters.push("instr(' ' || m.tags || ' ', ?) > 0"); args.push(&tag); }
-        let filter = filters.join(" AND ");
+        let tag = tag.map(|t| [" ", t, " "].concat());
+        // Two date bounds, kind and tag.
+        let mut args: [&dyn ToSql; 4] = [&kind; 4];
+        let mut count = 0;
+        let mut bind = |value| { args[count] = value; count += 1; };
+        let filter = [
+            if since.is_some() { bind(&since); "m.valid_from >= ? AND " } else { "" },
+            if until.is_some() { bind(&until); "m.valid_from < ? AND " } else { "" },
+            if as_of.is_some() { bind(&as_of); bind(&as_of); "m.valid_from <= ? AND (m.valid_to IS NULL OR m.valid_to > ?) AND " }
+            else if !all && !ranged { "m.valid_to IS NULL AND " } else { "" },
+            // Keep the partial facts index available for other kinds.
+            if let Some(k) = kind {
+                bind(&kind);
+                if k == "event" { "m.kind = ?" } else { "m.kind = ? AND m.kind != 'event'" }
+            } else { "m.kind != 'event'" },
+            if tag.is_some() { bind(&tag); " AND instr(' ' || m.tags || ' ', ?) > 0" } else { "" },
+        ].concat();
+        let args = args[..count].iter();
         let cols = "m.id, m.name, m.kind, m.title, m.tags, m.valid_to, m.valid_from";
         // Check scope before counting a hit. No fixed amount of overfetch can cover a busy sibling project.
         let visible = |r: &rusqlite::Row| -> rusqlite::Result<bool> {
@@ -1095,7 +1181,7 @@ impl Store {
         // match is empty, even when the full scan had to replace the first pool.
         let run = |sql: &str, first: Option<&str>| -> Result<(Vec<Hit>, usize, bool)> {
             let mut stmt = self.conn.prepare_cached(sql)?;
-            let mut rows = stmt.query(params_from_iter(first.iter().map(|q| q as &dyn ToSql).chain(args.iter().copied())))?;
+            let mut rows = stmt.query(params_from_iter(first.iter().map(|q| q as &dyn ToSql).chain(args.clone().copied())))?;
             let (mut out, mut seen, mut skip) = (Vec::new(), 0, offset);
             while out.len() < limit && let Some(row) = rows.next()? {
                 seen += 1;
@@ -1107,13 +1193,20 @@ impl Store {
         };
         // Stemming already joins forms of a word, so only the last word, the one still being typed, matches as a
         // prefix: a short earlier word such as "read" would otherwise expand to most of the store's terms.
-        let mut words: Vec<String> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| format!("\"{w}\"")).collect();
-        if let Some(last) = words.last_mut() { last.push('*') }
-        if words.is_empty() {
+        let mut words = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+        let Some(first) = words.next() else {
             // Facts: read the small partial index, then sort; events: walk the seq index newest first.
             let order = if ranged { "m.valid_from DESC, m.seq" } else if kind == Some("event") || history.dated() { "m.seq" } else { "+m.seq" };
             return run(&format!("SELECT {cols} FROM memories m WHERE {filter} ORDER BY {order} DESC"), None).map(|page| page.0);
+        };
+        let mut matched = String::with_capacity(first.len() + 3);
+        matched.push('"');
+        matched.push_str(first);
+        for word in words {
+            matched.push_str("\" \"");
+            matched.push_str(word);
         }
+        matched.push_str("\"*");
         // Auto-logged events have their own index, so a growing log never slows fact search.
         let t = if kind == Some("event") { "fts_events" } else { "fts" };
         // Rank inside the index first and look up only the best `pool`: a common word matches most memories, and
@@ -1123,7 +1216,6 @@ impl Store {
         let rank = format!("bm25({t}, 4.0, 1.0, 2.0, 3.0)");
         // A memory the filter turns away comes back as a row of nulls, so one pass both fills the hits and counts the
         // pool: a pool that was not full held every match.
-        let matched = words.join(" ");
         let (mut hits, seen, mut skipped) = run(&format!("WITH f AS MATERIALIZED (SELECT rowid AS id, {rank} AS r FROM {t} WHERE {t} MATCH ? ORDER BY r, id LIMIT {pool})
              SELECT {cols} FROM f LEFT JOIN memories m ON m.id = f.id AND {filter} ORDER BY f.r, f.id"), Some(&matched))?;
         if hits.len() < limit && seen == pool {
@@ -1131,18 +1223,25 @@ impl Store {
                 WHERE {t} MATCH ? AND {filter} ORDER BY {rank}, m.id"), Some(&matched))?;
         }
         if !hits.is_empty() || skipped || kind == Some("event") { return Ok(hits) }
-        // Nothing matched exactly: typo tolerant pass with neo_frizbee, the matcher fff uses, over eligible facts.
-        let mut stmt = self.conn.prepare_cached(&format!("SELECT {cols}, coalesce(m.name,'') || ' ' || m.title || ' ' || m.tags FROM memories m WHERE {filter} ORDER BY m.seq DESC"))?;
+        // Rank borrowed text and read only the requested page of hits from the same snapshot.
+        let snapshot = self.conn.unchecked_transaction()?;
+        let mut stmt = snapshot.prepare_cached(&format!("SELECT {cols}, coalesce(m.name,'') || ' ' || m.title || ' ' || m.tags FROM memories m WHERE {filter} ORDER BY m.seq DESC"))?;
         let mut stream = stmt.query(args.as_slice())?;
-        let mut rows: Vec<(Hit, String)> = Vec::new();
-        while let Some(r) = stream.next()? {
-            if visible(r)? { rows.push((read_hit(r)?, r.get(7)?)) }
-        }
-        let hay: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
         let config = neo_frizbee::Config { max_typos: Some((query.chars().count() / 4).min(3) as u16), ..Default::default() };
-        let order: Vec<usize> = neo_frizbee::Matcher::from_query(query, &config).match_list(&hay).into_iter().skip(offset).take(limit).map(|m| m.index as usize).collect();
-        let mut rows: Vec<Option<Hit>> = rows.into_iter().map(|r| Some(r.0)).collect();
-        Ok(order.into_iter().filter_map(|i| rows[i].take()).collect())
+        let mut matcher = neo_frizbee::Matcher::from_query(query, &config);
+        let end = offset.saturating_add(limit);
+        let mut best = std::collections::BinaryHeap::new();
+        for index in 0usize.. {
+            let Some(r) = stream.next()? else { break };
+            if !visible(r)? { continue }
+            let Some(rank) = matcher.match_one(r.get_ref(7)?.as_str()?, index.try_into()?) else { continue };
+            let candidate = (rank, r.get::<_, i64>(0)?);
+            if best.len() < end { best.push(candidate) }
+            else if let Some(mut worst) = best.peek_mut() && candidate < *worst { *worst = candidate }
+        }
+        if best.len() <= offset { return Ok(hits) }
+        let mut by_id = snapshot.prepare_cached(&format!("SELECT {cols} FROM memories m WHERE m.id = ?"))?;
+        Ok(best.into_sorted_vec().into_iter().skip(offset).map(|(_, id)| by_id.query_row([id], read_hit)).collect::<rusqlite::Result<_>>()?)
     }
 
     /// What an agent needs first, one line each: tasks, decisions, rules, other facts by kind, then the three
@@ -1257,15 +1356,26 @@ impl Store {
     }
 
     pub fn log(&self, limit: usize) -> Result<Vec<String>> {
+        use rusqlite::{Error, types::ValueRef};
+        use std::fmt::Write as _;
         let mut stmt = self.conn.prepare_cached("SELECT seq, at, actor, op, body FROM events ORDER BY seq DESC LIMIT ?1")?;
-        let rows = stmt.query_map([limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Vec<u8>>(4)?)))?;
-        rows.map(|r| {
-            let (seq, at, actor, op, body) = r?;
-            let v: Value = serde_json::from_slice(&unpack(&body)?)?;
-            let what = v.get("title").or_else(|| v.get("new").and_then(|n| n.get("title"))).and_then(Value::as_str).map(str::to_string)
-                .unwrap_or_else(|| v.to_string().chars().take(80).collect());
-            Ok(format!("{seq:>6}  {}  {actor:<7} {op:<9} {what}", fmt_time(at)))
-        }).collect()
+        stmt.query_and_then([limit as i64], |r| {
+            let (seq, at) = (r.get::<_, i64>(0)?, r.get(1)?);
+            let text = |i| match r.get_ref(i)? {
+                ValueRef::Text(s) => std::str::from_utf8(s).map_err(|e| Error::Utf8Error(i, e)),
+                v => Err(Error::InvalidColumnType(i, r.as_ref().column_name(i)?.into(), v.data_type())),
+            };
+            let (actor, op) = (text(2)?, text(3)?);
+            let body = r.get_ref(4)?;
+            let stored = body.as_blob().map_err(|_| Error::InvalidColumnType(4, "body".into(), body.data_type()))?;
+            let v: Value = serde_json::from_slice(&unpack(stored)?)?;
+            let title = v.get("title").or_else(|| v.get("new")?.get("title")).and_then(Value::as_str);
+            // The prefix takes 48 bytes with a standard timestamp and fields that fit their widths in ASCII.
+            let mut line = String::with_capacity(48 + title.map_or(80, str::len));
+            write!(line, "{seq:>6}  {}  {actor:<7} {op:<9} ", fmt_time(at))?;
+            if let Some(s) = title { line.push_str(s) } else { line.extend(v.to_string().chars().take(80)) }
+            Ok(line)
+        })?.collect()
     }
 
     /// Check every signature and the chain, the outside anchor, and that the derived
@@ -1323,7 +1433,7 @@ impl Store {
     /// Sync the folder and return the scoped session lines within the given byte budget.
     /// Reuse them while the signed head, settings and export files match.
     pub fn session_lines(&mut self, actor: &str, dir: Option<&Path>, scopes: &[String], tag: &str, bytes: Option<usize>) -> Result<(i64, Vec<String>)> {
-        let view = json!([scopes, tag, bytes, setting("MEM_INDEX_TOKENS")]);
+        let view = serde_json::to_vec(&(scopes, tag, bytes, setting("MEM_INDEX_TOKENS")))?;
         let mut location = Sha256::new();
         location.update(self.path.as_os_str().as_encoded_bytes());
         location.update([0]);
@@ -1334,14 +1444,15 @@ impl Store {
         let ready = dir.is_none() || lock.is_some();
         let before = bytes.filter(|_| ready).and_then(|_| self.start_snapshot(dir, &view).ok());
         let key = before.as_ref().filter(|(seq, _)| *seq > 0).and_then(|_| self.key().ok());
-        let signature = |key: &[u8], snapshot: &str, lines: &[String]| {
-            hex(&hmac(key, json!(["session", snapshot, lines]).to_string().as_bytes()))
+        let signature = |key: &[u8], snapshot: &str, lines: &[String]| -> Result<String> {
+            let message = serde_json::to_vec(&("session", snapshot, lines))?;
+            Ok(hex(&hmac(key, &message)))
         };
         if let (Some((seq, snapshot)), Some(key)) = (&before, &key)
             && let Ok(file) = fs::OpenOptions::new().read(true).custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32).open(&cache)
             && file.metadata().is_ok_and(|m| m.is_file())
             && let Ok((saved, lines)) = serde_json::from_reader::<_, (String, Vec<String>)>(std::io::BufReader::new(file))
-            && saved == signature(key, snapshot, &lines) {
+            && saved == signature(key, snapshot, &lines)? {
             return Ok((*seq, lines))
         }
         let synced = ready && dir.is_none_or(|d| self.sync_locked(actor, d, Some(scopes), Some(tag)).is_ok());
@@ -1369,17 +1480,17 @@ impl Store {
         };
         // A change during sync or rendering needs another full pass.
         if let (Some(before), Some(key)) = (before, key) && synced && self.start_snapshot(dir, &view).ok().as_ref() == Some(&before) {
-            let bytes = serde_json::to_vec(&(signature(&key, &before.1, &lines), &lines))?;
+            let bytes = serde_json::to_vec(&(signature(&key, &before.1, &lines)?, &lines))?;
             let _ = write_private(&cache, &bytes, false);
         }
         Ok((seq, lines))
     }
 
-    fn start_snapshot(&self, dir: Option<&Path>, view: &Value) -> Result<(i64, String)> {
+    fn start_snapshot(&self, dir: Option<&Path>, view: &[u8]) -> Result<(i64, String)> {
         let (seq, mac): (i64, String) = self.conn.query_row("SELECT seq, hex(mac) FROM events ORDER BY seq DESC LIMIT 1",
             [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.unwrap_or_default();
         let mut hash = Sha256::new();
-        hash.update(view.to_string());
+        hash.update(view);
         hash.update(mac);
         hash.update(stamp(&fs::metadata(std::env::current_exe()?)?).to_string());
         if let Some(dir) = dir {
@@ -1540,18 +1651,17 @@ impl Store {
         let line = |_: &str, name: &str, title: &str| format!("* [{name}]({name}.md): {}", clip(title, 100));
         let max = budget.saturating_mul(4);
         let footer = budget == 0 || FOOTER.len() < max;
-        let (mut lines, names) = if budget == 0 {
-            rows.iter().map(|(k, n, _, t, _)| (line(k, n, t), n.clone())).unzip()
+        let items = rows.iter().map(|(k, n, _, t, _)| (*k, n.as_str(), t.as_str()));
+        let (lines, names) = if budget == 0 {
+            items.map(|(k, n, t)| (line(k, n, t), n)).unzip()
         } else {
-            let items = rows.iter().map(|(k, n, _, t, _)| (k.to_string(), n.clone(), t.as_str()));
-            fit_named(items, if footer { max - FOOTER.len() - 1 } else { max }, line)
+            fit_items(items, if footer { max - FOOTER.len() - 1 } else { max }, line)
         };
-        if footer { lines.push(FOOTER.into()) }
         // Files first and the index last, so an index never names a file not yet written. A file sync keeps (a
         // refused edit, a note with no header) is never written over.
         let named: std::collections::HashSet<_> = names.into_iter().collect();
         for (kind, name, id, title, seq) in &rows {
-            if !named.contains(name) { continue }
+            if !named.contains(name.as_str()) { continue }
             let file = format!("{name}.md");
             if keep.is_some_and(|k| k.contains(&file)) { continue }
             if since.is_none_or(|w| *seq > w) || rewrite.contains(&file) || tagged.contains(id) || !dir.join(&file).exists() {
@@ -1559,7 +1669,13 @@ impl Store {
                 write_if_changed(&dir.join(&file), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(title)))?;
             }
         }
-        write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
+        {
+            let parts = lines.iter().map(String::as_str).chain(footer.then_some(FOOTER));
+            let mut index = String::with_capacity(parts.clone().map(|s| s.len() + 1).sum());
+            for part in parts { index.push_str(part); index.push('\n') }
+            if index.is_empty() { index.push('\n') }
+            write_if_changed(&dir.join("MEMORY.md"), &index)?;
+        }
         // Files of memories not named in the index go. A current name is one indexed lookup. A name only in history
         // would need the whole log, so a plain export checks those together in one pass. A sync never needs that
         // pass: every file it saw changed was stored (so its name is current) or is in `keep`, and a file the last
@@ -1877,19 +1993,23 @@ impl Usage {
     /// Use per day up to today, oldest first, at least the last 30 days, idle days as zero: (day, times any
     /// action ran). Empty before the first use.
     fn per_day(&self) -> Result<DayCounts> {
-        let mut per: std::collections::BTreeMap<&str, u64> = Default::default();
-        // A damaged totals line with an impossible date is left out, never the rest.
-        for ((day, _), c) in self.days.iter().filter(|((day, _), _)| parse_time(day).is_ok()) { *per.entry(day.as_str()).or_default() += c[0] }
-        let Some((&first, _)) = per.first_key_value() else { return Ok(Vec::new()) };
+        let Some(first) = self.days.keys().find_map(|(day, _)| parse_time(day).ok()) else { return Ok(Vec::new()) };
         let end = parse_time(&fmt_time(now())[..10])?;
-        let mut at = parse_time(first)?.min(end - 29 * 86_400);
-        let mut out = Vec::new();
-        while at <= end {
-            let day = fmt_time(at)[..10].to_string();
-            let count = per.get(day.as_str()).copied().unwrap_or(0);
-            out.push((day, count));
-            at += 86_400;
+        let mut at = first.min(end - 29 * 86_400);
+        let mut out = Vec::with_capacity(((end - at) / 86_400 + 1) as usize);
+        let idle = |from, to| (from..to).step_by(86_400).map(|t| (fmt_time(t)[..10].to_string(), 0));
+        let mut rows = self.days.iter().peekable();
+        while let Some(((day, _), c)) = rows.next() {
+            let Ok(date) = parse_time(day) else { continue };
+            let mut count = c[0];
+            while let Some((_, c)) = rows.next_if(|((d, _), _)| d == day) { count += c[0] }
+            if date <= end {
+                out.extend(idle(at, date));
+                out.push((day.clone(), count));
+                at = date + 86_400;
+            }
         }
+        out.extend(idle(at, end + 86_400));
         Ok(out)
     }
     /// Rows that do not parse are skipped, so a damaged file loses those counts, never the rest.
@@ -1995,9 +2115,14 @@ fn resolve(conn: &Connection, s: &str) -> Result<i64> {
 
 /// The stored record of a memory, read from the event that created it.
 fn memory_record(conn: &Connection, id: i64, seq: i64) -> Result<Value> {
-    let (op, body): (String, Vec<u8>) = conn.prepare_cached("SELECT op, body FROM events WHERE seq=?1")?.query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let v: Value = serde_json::from_slice(&unpack(&body)?)?;
-    let rec = if op == "supersede" { v["new"].clone() } else { v };
+    let mut stmt = conn.prepare_cached("SELECT op, body FROM events WHERE seq=?1")?;
+    let mut rows = stmt.query([seq])?;
+    let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let op: String = row.get(0)?;
+    let data = row.get_ref(1)?;
+    let bytes = data.as_blob().map_err(|_| rusqlite::Error::InvalidColumnType(1, "body".into(), data.data_type()))?;
+    let mut v: Value = serde_json::from_slice(&unpack(bytes)?)?;
+    let rec = if op == "supersede" { v.get_mut("new").map(Value::take).unwrap_or_default() } else { v };
     ensure!(rec["id"].as_i64() == Some(id), "event {seq} does not hold memory {}", hex_id(id));
     Ok(rec)
 }
@@ -2051,10 +2176,11 @@ fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value, text: bool) 
             let mut all: Vec<&str> = tags.split(' ').filter(|t| !t.is_empty()).chain(b["tag"].as_str()).collect();
             all.sort();
             all.dedup();
-            conn.prepare_cached("UPDATE memories SET tags=?2 WHERE id=?1")?.execute(params![id, all.join(" ")])?;
+            let tags = all.join(" ");
+            conn.prepare_cached("UPDATE memories SET tags=?2 WHERE id=?1")?.execute(params![id, tags])?;
             if text {
                 let rec = memory_record(conn, id, mseq)?;
-                index(conn, id, &kind, &title, rec["body"].as_str().unwrap_or(""), &all.join(" "), name.as_deref(), true)?;
+                index(conn, id, &kind, &title, rec["body"].as_str().unwrap_or(""), &tags, name.as_deref(), true)?;
             }
         }
         other => bail!("unknown event op {other}"),
@@ -2064,7 +2190,12 @@ fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value, text: bool) 
 
 fn insert_memory(conn: &Connection, seq: i64, at: i64, r: &Value, text: bool) -> Result<()> {
     let id = r["id"].as_i64().context("memory without id")?;
-    let tags = r["tags"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let fields = r["tags"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let mut tags = String::with_capacity(fields.clone().map(|t| t.len() + 1).sum::<usize>().saturating_sub(1));
+    for (i, tag) in fields.enumerate() {
+        if i != 0 { tags.push(' ') }
+        tags.push_str(tag);
+    }
     let (kind, title, name) = (r["kind"].as_str().unwrap_or(""), r["title"].as_str().unwrap_or(""), r["name"].as_str());
     conn.prepare_cached("INSERT INTO memories(id, name, kind, title, tags, valid_from, seq) VALUES (?1,?2,?3,?4,?5,?6,?7)")?
         .execute(params![id, name, kind, title, tags, r["valid_from"].as_i64().unwrap_or(at), seq])?;
@@ -2128,7 +2259,7 @@ fn record(conn: &Connection, f: Fields) -> Result<Value> {
     tags.retain(|t| !t.is_empty());
     ensure!(tags.iter().all(|t| valid_word(t)), "tags use letters, digits, dot, dash or underscore");
     if let Some(n) = &f.name { ensure!(valid_word(n) && !n.eq_ignore_ascii_case("memory"), "names use letters, digits, dot, dash or underscore, and MEMORY is reserved") }
-    for text in [Some(&title), Some(&body), f.source.as_ref(), f.name.as_ref()].into_iter().flatten() {
+    for text in [Some(&title), Some(&body), f.source.as_ref()].into_iter().flatten() {
         ensure!(!looks_secret(text), "refusing to store text that looks like a secret");
     }
     let mut seed = Sha256::new();
@@ -2234,9 +2365,15 @@ pub fn parse_time(s: &str) -> Result<i64> {
     let n = |a: usize, e: usize| -> Result<i64> { Ok(s[a..e].parse::<i64>()?) };
     let (y, m, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
     let (hh, mm, ss) = if s.len() == 20 { (n(11, 13)?, n(14, 16)?, n(17, 19)?) } else { (0, 0, 0) };
-    let days = days_from_civil(y, m, d);
-    ensure!((1..=12).contains(&m) && d >= 1 && fmt_time(days * 86_400)[..10] == s[..10] && hh < 24 && mm < 60 && ss < 60, "{s} is not a real date");
-    Ok(days * 86_400 + hh * 3600 + mm * 60 + ss)
+    let last_day = match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    };
+    ensure!((1..=last_day).contains(&d) && hh < 24 && mm < 60 && ss < 60, "{s} is not a real date");
+    Ok(days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
 fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
@@ -2296,8 +2433,22 @@ fn yaml_unstr(v: &str) -> String {
 
 /// Atomic replace; a symlink at the destination is replaced, never followed.
 fn write_if_changed(path: &Path, text: &str) -> Result<()> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) && fs::read_to_string(path).ok().as_deref() == Some(text) { return Ok(()) }
-    write_private(path, text.as_bytes(), false)
+    let data = text.as_bytes();
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
+        && let Ok(Some(mut file)) = open_plain(path)
+    {
+        let mut buf = [0; 8192];
+        let mut rest = data;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) if rest.is_empty() => return Ok(()),
+                Ok(n) if n != 0 && rest.starts_with(&buf[..n]) => rest = &rest[n..],
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                _ => break,
+            }
+        }
+    }
+    write_private(path, data, false)
 }
 
 /// Version 1 to 3: verify the old chain with the existing key and, while holding the old

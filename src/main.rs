@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use mememory::{Fields, History, Hit, Store, fmt_time, esc, hex_id, label, looks_secret};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -191,14 +192,16 @@ fn validity(from: &str, to: Option<&str>) -> String {
 }
 
 fn hits_text(hits: &[Hit], dated: bool) -> String {
-    hits.iter().map(|h| {
-        let tags = if h.tags.is_empty() { String::new() } else { format!("  [{}]", h.tags.replace(' ', ", ")) };
-        let dates = if dated {
-            format!("  ({})", validity(&fmt_time(h.valid_from), h.valid_to.map(fmt_time).as_deref()))
-        } else { String::new() };
-        let name = h.name.as_deref().map(|n| format!("{n}: ")).unwrap_or_default();
-        format!("{}  {:<9} {name}{}{tags}{dates}\n", hex_id(h.id), h.kind, h.title)
-    }).collect()
+    let mut out = String::new();
+    for h in hits {
+        write!(out, "{}  {:<9} ", hex_id(h.id), h.kind).unwrap();
+        if let Some(name) = &h.name { write!(out, "{name}: ").unwrap() }
+        out += &h.title;
+        if !h.tags.is_empty() { write!(out, "  [{}]", h.tags.replace(' ', ", ")).unwrap() }
+        if dated { write!(out, "  ({})", validity(&fmt_time(h.valid_from), h.valid_to.map(fmt_time).as_deref())).unwrap() }
+        out.push('\n');
+    }
+    out
 }
 
 fn show_text(v: &Value) -> String {

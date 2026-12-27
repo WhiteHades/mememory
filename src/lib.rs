@@ -1060,21 +1060,36 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories
              WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND (?2 = '  ' OR instr(' ' || tags || ' ', ?2) > 0) ORDER BY seq DESC")?;
-        let mut items = Vec::new();
+        let max = budget.map_or(usize::MAX, |b| b.saturating_mul(4));
+        let mut remaining = max;
+        let (mut lines, mut groups) = (Vec::new(), Vec::new());
         for k in kinds {
-            // With a budget, each kind keeps at most BRIEF_SCAN rows in scope, counted after the scope check so other
-            // projects' newer memories never push one out; one more in scope only marks that the kind goes on.
+            // Count only visible rows. One more marks that the kind goes on.
             let (mut found, mut kept) = (stmt.query(params![k, t])?, 0);
+            let mut names = Vec::new();
             while let Some(r) = found.next()? {
                 if let Some(scopes) = &self.scopes && !in_scope(r.get_ref(3)?.as_str()?, scopes) { continue }
-                if budget.is_some() && kept == BRIEF_SCAN { items.push((k, String::new(), (0, String::new()))); break }
-                items.push((k.clone(), r.get(0)?, (r.get(2)?, r.get(1)?)));
+                if budget.is_some() && kept == BRIEF_SCAN { names.push(String::new()); remaining = 0; break }
+                let name: String = r.get(0)?;
+                let from = r.get(2)?;
+                let title = r.get_ref(1)?.as_str()?;
+                // After the first line over budget, fit only uses names. Its reserve can only move that point earlier.
+                if remaining > 0 {
+                    let line = format!("{k} {name} ({}): {}", &fmt_time(from)[..10], clip(title, 100));
+                    remaining = remaining.saturating_sub(line.len() + 1);
+                    lines.push(line);
+                }
+                if budget.is_some() { names.push(name) }
                 kept += 1;
                 if kept == 3 && k == "audit" { break }
             }
+            groups.push((k, names));
         }
-        let line = |kind: &str, name: &str, (from, title): (i64, String)| format!("{kind} {name} ({}): {}", &fmt_time(from)[..10], clip(&title, 100));
-        let lines = match budget { Some(b) => fit(items, b.saturating_mul(4), line), None => items.into_iter().map(|(k, n, d)| line(&k, &n, d)).collect() };
+        if budget.is_some() {
+            let names = groups.into_iter().flat_map(|(k, names)| names.into_iter().map(move |n| (k.clone(), n)));
+            let mut rendered = lines.into_iter();
+            lines = fit(names.map(|(k, n)| (k, n, rendered.next().unwrap_or_default())), max, |_, _, line| line);
+        }
         Ok(lines.join("\n"))
     }
 

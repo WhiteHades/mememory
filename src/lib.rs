@@ -1872,11 +1872,22 @@ fn memory_record(conn: &Connection, id: i64, seq: i64) -> Result<Value> {
 
 /// Sign and insert one event; returns its sequence number and the new head.
 fn append(conn: &Connection, key: &[u8], actor: &str, op: &str, body: &Value, at: i64) -> Result<(i64, [u8; 32])> {
-    let raw = body.to_string();
+    let mut stored = Vec::with_capacity(64);
+    stored.push(0);
+    serde_json::to_writer(&mut stored, body)?;
+    // Keep the storage marker out of the signed JSON.
+    let raw = &stored[1..];
     let head: Vec<u8> = conn.query_row("SELECT v FROM meta WHERE k='head'", [], |r| r.get(0)).optional()?.unwrap_or_else(|| vec![0u8; 32]);
     let seq: i64 = conn.query_row("SELECT coalesce(max(seq), 0) + 1 FROM events", [], |r| r.get(0))?;
-    let (next, mac) = chain(key, &head, seq, at, actor, op, raw.as_bytes());
-    conn.prepare_cached("INSERT INTO events(seq, at, actor, op, body, mac) VALUES (?1,?2,?3,?4,?5,?6)")?.execute(params![seq, at, actor, op, pack(raw.as_bytes())?, &mac[..]])?;
+    let (next, mac) = chain(key, &head, seq, at, actor, op, raw);
+    if raw.len() > COMPRESS_OVER {
+        let mut compressed = std::io::Cursor::new(Vec::new());
+        compressed.get_mut().try_reserve_exact(1 + zstd::compress_bound(raw.len()))?;
+        compressed.write_all(&[1])?;
+        zstd::bulk::Compressor::new(9)?.compress_to_buffer(raw, &mut compressed)?;
+        stored = compressed.into_inner();
+    }
+    conn.prepare_cached("INSERT INTO events(seq, at, actor, op, body, mac) VALUES (?1,?2,?3,?4,?5,?6)")?.execute(params![seq, at, actor, op, stored, &mac[..]])?;
     conn.prepare_cached("INSERT INTO meta(k, v) VALUES ('head', ?1) ON CONFLICT(k) DO UPDATE SET v=excluded.v")?.execute([&next[..]])?;
     Ok((seq, next))
 }
@@ -2029,11 +2040,6 @@ fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
     outer.update(k.map(|b| b ^ 0x5c));
     outer.update(inner.finalize());
     outer.finalize().into()
-}
-
-fn pack(raw: &[u8]) -> Result<Vec<u8>> {
-    if raw.len() <= COMPRESS_OVER { return Ok([&[0u8][..], raw].concat()) }
-    Ok([&[1u8][..], &zstd::bulk::compress(raw, 9)?].concat())
 }
 
 fn unpack(stored: &[u8]) -> Result<Cow<'_, [u8]>> {

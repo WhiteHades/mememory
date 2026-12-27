@@ -1137,18 +1137,25 @@ impl Store {
                 WHERE {t} MATCH ? AND {filter} ORDER BY {rank}, m.id"), Some(&matched))?;
         }
         if !hits.is_empty() || skipped || kind == Some("event") { return Ok(hits) }
-        // Nothing matched exactly: typo tolerant pass with neo_frizbee, the matcher fff uses, over eligible facts.
-        let mut stmt = self.conn.prepare_cached(&format!("SELECT {cols}, coalesce(m.name,'') || ' ' || m.title || ' ' || m.tags FROM memories m WHERE {filter} ORDER BY m.seq DESC"))?;
+        // Rank borrowed text and read only the requested page of hits from the same snapshot.
+        let snapshot = self.conn.unchecked_transaction()?;
+        let mut stmt = snapshot.prepare_cached(&format!("SELECT {cols}, coalesce(m.name,'') || ' ' || m.title || ' ' || m.tags FROM memories m WHERE {filter} ORDER BY m.seq DESC"))?;
         let mut stream = stmt.query(args.as_slice())?;
-        let mut rows: Vec<(Hit, String)> = Vec::new();
-        while let Some(r) = stream.next()? {
-            if visible(r)? { rows.push((read_hit(r)?, r.get(7)?)) }
-        }
-        let hay: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
         let config = neo_frizbee::Config { max_typos: Some((query.chars().count() / 4).min(3) as u16), ..Default::default() };
-        let order: Vec<usize> = neo_frizbee::Matcher::from_query(query, &config).match_list(&hay).into_iter().skip(offset).take(limit).map(|m| m.index as usize).collect();
-        let mut rows: Vec<Option<Hit>> = rows.into_iter().map(|r| Some(r.0)).collect();
-        Ok(order.into_iter().filter_map(|i| rows[i].take()).collect())
+        let mut matcher = neo_frizbee::Matcher::from_query(query, &config);
+        let end = offset.saturating_add(limit);
+        let mut best = std::collections::BinaryHeap::new();
+        for index in 0usize.. {
+            let Some(r) = stream.next()? else { break };
+            if !visible(r)? { continue }
+            let Some(rank) = matcher.match_one(r.get_ref(7)?.as_str()?, index.try_into()?) else { continue };
+            let candidate = (rank, r.get::<_, i64>(0)?);
+            if best.len() < end { best.push(candidate) }
+            else if let Some(mut worst) = best.peek_mut() && candidate < *worst { *worst = candidate }
+        }
+        if best.len() <= offset { return Ok(hits) }
+        let mut by_id = snapshot.prepare_cached(&format!("SELECT {cols} FROM memories m WHERE m.id = ?"))?;
+        Ok(best.into_sorted_vec().into_iter().skip(offset).map(|(_, id)| by_id.query_row([id], read_hit)).collect::<rusqlite::Result<_>>()?)
     }
 
     /// What an agent needs first, one line each: tasks, decisions, rules, other facts by kind, then the three

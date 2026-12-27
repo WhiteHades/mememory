@@ -1179,7 +1179,16 @@ impl Store {
         let items = facts.into_iter()
             .filter(|f| f.kind != "audit" || { audits += 1; audits == 1 })
             .map(|f| (f.kind, label(f.name, f.id), f.title)).chain(more);
-        let line = |kind: &str, name: &str, title: String| format!("{kind} {name}: {}", esc(&clip(&title, 100)));
+        let line = |kind: &str, name: &str, title: String| {
+            let title = if title.len() <= 100 { title } else { clip(&title, 100) };
+            let mut out = String::with_capacity(kind.len() + name.len() + 3 + title.len());
+            out.push_str(kind);
+            out.push(' ');
+            out.push_str(name);
+            out.push_str(": ");
+            push_escaped(&mut out, &title);
+            out
+        };
         let lines = match bytes {
             Some(b) => fit(items, b, line),
             None => items.map(|(k, n, t)| line(&k, &n, t)).collect(),

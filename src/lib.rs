@@ -2026,10 +2026,11 @@ fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value, text: bool) 
             let mut all: Vec<&str> = tags.split(' ').filter(|t| !t.is_empty()).chain(b["tag"].as_str()).collect();
             all.sort();
             all.dedup();
-            conn.prepare_cached("UPDATE memories SET tags=?2 WHERE id=?1")?.execute(params![id, all.join(" ")])?;
+            let tags = all.join(" ");
+            conn.prepare_cached("UPDATE memories SET tags=?2 WHERE id=?1")?.execute(params![id, tags])?;
             if text {
                 let rec = memory_record(conn, id, mseq)?;
-                index(conn, id, &kind, &title, rec["body"].as_str().unwrap_or(""), &all.join(" "), name.as_deref(), true)?;
+                index(conn, id, &kind, &title, rec["body"].as_str().unwrap_or(""), &tags, name.as_deref(), true)?;
             }
         }
         other => bail!("unknown event op {other}"),

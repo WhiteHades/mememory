@@ -836,7 +836,10 @@ fn call(store: &mut Store, actor: &str, p: &Value) -> Result<String> {
             store.note_use("search", &hits.iter().map(|h| h.id).collect::<Vec<_>>());
             if hits.is_empty() { "no matches".into() } else { hits_text(&hits, history.dated()) }
         }
-        "mem_show" => { let t = s("target").context("target")?; show_text(&show_and_note(store, &t)?) }
+        "mem_show" => {
+            let target = a["target"].as_str().context("target")?;
+            show_text(&show_and_note(store, target)?)
+        }
         "mem_add" => { let (id, created) = store.add(actor, fields())?; if created { sync_all(store, actor); } format!("{}{}", hex_id(id), if created { "" } else { " (exists)" }) }
         "mem_update" => { let id = store.update(actor, &s("target").context("target")?, Fields { kind: None, name: None, ..fields() })?; sync_all(store, actor); hex_id(id) }
         "mem_retire" => { let id = store.retire(actor, &s("target").context("target")?, &s("reason").context("reason")?)?; sync_all(store, actor); format!("{} retired", hex_id(id)) }

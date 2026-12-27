@@ -1392,6 +1392,7 @@ impl Store {
             .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md")).collect();
         entries.sort();
         let (mut n, mut pending) = (0, Vec::new());
+        let mut targets = Vec::new();
         for path in &entries {
             let text = fs::read_to_string(path)?;
             let Some((front, body)) = split_frontmatter(&text) else { continue };
@@ -1401,10 +1402,16 @@ impl Store {
             let (_, created) = self.add(actor, Fields { kind: Some(kind.clone()), title: Some(front_value(front, "description").unwrap_or_else(|| name.clone())), body: Some(body.trim().to_string()),
                 name: Some(name.clone()), source: Some(format!("~/{}", path.strip_prefix(home()).unwrap_or(path).display())), tags: vec![kind], ..Default::default() })?;
             n += usize::from(created);
-            pending.extend(wiki_links(body).into_iter().map(|t| (name.clone(), t)));
+            let start = targets.len();
+            targets.extend(wiki_links(body));
+            let count = targets.len() - start;
+            if count != 0 { pending.push((name, count)) }
         }
-        for (src, dst) in pending {
-            if self.resolve(&src).is_ok() && self.resolve(&dst).is_ok() { self.link(actor, &src, "relates", &dst, false)? }
+        let mut targets = targets.into_iter();
+        for (src, count) in pending {
+            for dst in targets.by_ref().take(count) {
+                if self.resolve(&src).is_ok() && self.resolve(&dst).is_ok() { self.link(actor, &src, "relates", &dst, false)? }
+            }
         }
         Ok(n)
     }

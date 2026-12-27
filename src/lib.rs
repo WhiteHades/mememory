@@ -2230,8 +2230,9 @@ fn wiki_links(body: &str) -> impl Iterator<Item = Box<str>> {
 
 fn yaml_str(s: &str) -> Cow<'_, str> {
     use std::fmt::Write as _;
-    let plain = !s.contains(['"', ':', '#']) && !s.starts_with(['-', '[', '{', '*', '&', '!', '|', '>', '\'']) && !s.chars().any(char::is_control);
-    if plain { return Cow::Borrowed(s) }
+    let quote = s.starts_with(['-', '[', '{', '*', '&', '!', '|', '>', '\''])
+        || s.chars().any(|c| matches!(c, '"' | ':' | '#') || c.is_control());
+    if !quote { return Cow::Borrowed(s) }
     // Double quoted, with every control character escaped, so the value stays on one line.
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');

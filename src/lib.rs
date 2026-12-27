@@ -918,12 +918,14 @@ impl Store {
             }
             tx.commit()?;
         }
-        if full { let _lock = self.vec_lock()?; self.vec_rebuild()? }
         // The checkpoint only moves forward, so a slow sync that ends late cannot undo a newer one. A sync cut
         // short by `limit` stops it at the last memory embedded, so the next one continues from there.
-        let reached = if rows.len() == limit { rows.last().map_or(head, |r| r.1) } else { head };
+        let count = rows.len();
+        let reached = if count == limit { rows.last().map_or(head, |r| r.1) } else { head };
+        drop(rows);
+        if full { let _lock = self.vec_lock()?; self.vec_rebuild()? }
         self.conn.execute("INSERT INTO vector_state(k, v) VALUES ('seq', ?1) ON CONFLICT(k) DO UPDATE SET v = max(v, excluded.v)", [reached])?;
-        Ok(rows.len())
+        Ok(count)
     }
 
     /// Keyword search: BM25 over the full text index, then a typo tolerant pass when nothing matches.

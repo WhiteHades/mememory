@@ -769,7 +769,7 @@ fn serve(actor: &str, everywhere: bool) -> Result<()> {
 fn tools() -> Value {
     let s = |d: &str| json!({"type": "string", "description": d});
     let mut tools = json!([
-        {"name": "mem_brief", "description": "Start here: one line per current task, decision, rule and fact, with its date, plus the latest audits. Pass a tag (e.g. my-project) to narrow it.",
+        {"name": "mem_brief", "description": "Start here. One dated line per current task, decision, rule or fact, plus the latest audits.",
          "inputSchema": {"type": "object", "properties": {"tag": s("only memories with this tag"), "budget": {"type": "integer", "minimum": 0, "description": "about this many tokens; 0 means everything"}}}},
         {"name": "mem_search", "description": "Search memories by keywords (typo tolerant). Returns id, kind, name and title.",
          "inputSchema": {"type": "object", "properties": {"query": s("words to find; empty lists newest"), "kind": s("user|feedback|project|reference|decision|audit|task|event"),
@@ -780,17 +780,17 @@ fn tools() -> Value {
     if mememory::setting("MEM_TOOLS").as_deref() == Some("read") { return tools }
     let tags = json!({"type": "array", "items": {"type": "string"}});
     let mut more = json!([
-        {"name": "mem_add", "description": "Add a durable memory. Same content twice does nothing. Never store secrets.",
+        {"name": "mem_add", "description": "Save durable memories. Ignores duplicate content. Never store secrets.",
          "inputSchema": {"type": "object", "properties": {"kind": s("user|feedback|project|reference|decision|audit|task"), "title": s("one line"),
             "body": s("details"), "name": s("stable slug"), "source": s("path, URL, commit or message id"), "tags": tags,
             "links": {"type": "array", "items": {"type": "string"}, "description": "REL:TARGET"}}, "required": ["kind", "title"]}},
-        {"name": "mem_update", "description": "New version of a memory; the old version stays in history and links follow.",
+        {"name": "mem_update", "description": "New versions preserve history and inherit links.",
          "inputSchema": {"type": "object", "properties": {"target": s("name or id"), "title": s(""), "body": s(""), "source": s(""), "tags": tags}, "required": ["target"]}},
-        {"name": "mem_retire", "description": "Mark a memory as no longer true (done task, outdated fact). Nothing is deleted.",
+        {"name": "mem_retire", "description": "End validity without deletion.",
          "inputSchema": {"type": "object", "properties": {"target": s("name or id"), "reason": s("why")}, "required": ["target", "reason"]}},
         {"name": "mem_link", "description": "Link two memories, e.g. relates, derived_from, contradicts.",
          "inputSchema": {"type": "object", "properties": {"src": s(""), "rel": s(""), "dst": s("")}, "required": ["src", "rel", "dst"]}},
-        {"name": "mem_log", "description": "Latest events in the history.",
+        {"name": "mem_log", "description": "Latest events.",
          "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}}}}
     ]);
     tools.as_array_mut().unwrap().append(more.as_array_mut().unwrap());

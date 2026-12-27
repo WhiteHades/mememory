@@ -486,11 +486,17 @@ fn convert(weights: &Path, vocab: &Path, out: &Path) -> Result<()> {
 /// A stored vector: one scale, then each value as a signed byte (388 bytes for 384 values). Small enough to
 /// sit inside its SQLite row, so a scan reads the table in order with no overflow pages.
 pub fn to_blob(v: &[f32]) -> Vec<u8> {
+    let mut b = vec![0; 4 + v.len()];
+    pack_blob(v, &mut b);
+    b
+}
+
+pub(super) fn pack_blob(v: &[f32], b: &mut [u8]) {
+    debug_assert_eq!(b.len(), 4 + v.len());
     let s = v.iter().fold(0f32, |a, x| a.max(x.abs())) / 127.0;
     let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
-    let mut b = s.to_le_bytes().to_vec();
-    b.extend(v.iter().map(|x| (x * inv).round().clamp(-127.0, 127.0) as i8 as u8));
-    b
+    b[..4].copy_from_slice(&s.to_le_bytes());
+    for (y, x) in b[4..].iter_mut().zip(v) { *y = (x * inv).round().clamp(-127.0, 127.0) as i8 as u8 }
 }
 
 /// Cosine against a stored vector, read in place: the int8 form, or four byte floats written by earlier versions.

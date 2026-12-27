@@ -79,7 +79,26 @@ pub struct Hit {
     pub kind: String,
     pub title: String,
     pub tags: String,
+    pub valid_from: i64,
     pub valid_to: Option<i64>,
+}
+
+fn read_hit(r: &rusqlite::Row) -> rusqlite::Result<Hit> {
+    Ok(Hit { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, valid_to: r.get(5)?, valid_from: r.get(6)? })
+}
+
+/// A snapshot selects facts valid at an instant. A range lists versions starting in [since, until).
+#[derive(Default, Clone, Copy)]
+pub struct History<'a> {
+    pub as_of: Option<&'a str>,
+    pub since: Option<&'a str>,
+    pub until: Option<&'a str>,
+    pub all: bool,
+    pub offset: usize,
+}
+
+impl History<'_> {
+    pub fn dated(&self) -> bool { self.as_of.is_some() || self.since.is_some() || self.until.is_some() || self.all }
 }
 
 pub struct Fact {
@@ -120,8 +139,14 @@ pub struct Store {
 
 /// A memory is global unless it has `in-` tags; then it belongs to those scopes only.
 pub fn in_scope(tags: &str, scopes: &[String]) -> bool {
-    let own: Vec<String> = tags.split(' ').filter_map(|t| t.strip_prefix("in-")).map(str::to_lowercase).collect();
-    own.is_empty() || own.iter().any(|o| scopes.contains(o))
+    let mut global = true;
+    for own in tags.split(' ').filter_map(|t| t.strip_prefix("in-")) {
+        if own.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            if scopes.iter().any(|s| s == own) { return true }
+        } else if scopes.contains(&own.to_lowercase()) { return true }
+        global = false;
+    }
+    global
 }
 
 /// A memory's name, or its id when it has none.
@@ -649,14 +674,27 @@ impl Store {
     /// Search current memories by meaning and keywords together (reciprocal rank fusion).
     /// History searches, event searches and a missing model use keywords alone, so search always answers.
     pub fn search(&mut self, query: &str, kind: Option<&str>, tag: Option<&str>, as_of: Option<&str>, all: bool, limit: usize) -> Result<Vec<Hit>> {
-        let scopes = self.scopes.clone();
-        let visible = |h: &Hit| scopes.as_deref().is_none_or(|s| in_scope(&h.tags, s));
-        let wide = if scopes.is_some() { limit.saturating_mul(8).max(80) } else { limit };
-        let meaning = !query.trim().is_empty() && as_of.is_none() && !all && kind != Some("event") && !flag("MEM_NO_VECTORS");
-        if !meaning || self.embedder().is_none() {
-            return Ok(self.keyword_search(query, kind, tag, as_of, all, wide)?.into_iter().filter(visible).take(limit).collect());
+        self.search_history(query, kind, tag, History { as_of, all, ..Default::default() }, limit)
+    }
+
+    pub fn search_history(&mut self, query: &str, kind: Option<&str>, tag: Option<&str>, history: History<'_>, limit: usize) -> Result<Vec<Hit>> {
+        let query = query.trim();
+        let meaning = limit > 0 && !query.is_empty() && !history.dated() && kind != Some("event") && !flag("MEM_NO_VECTORS");
+        ensure!(history.offset == 0 || query.is_empty() || history.dated() || kind == Some("event"),
+            "use offset for a listing, events, a date search or all versions");
+        // A single exact name needs only the current name index.
+        if limit == 1 && kind != Some("event") && !history.dated() && history.offset == 0 && !query.is_empty() && query.len() <= 64
+            && !query.contains(char::is_whitespace) {
+            let mut stmt = self.conn.prepare_cached("SELECT id, name, kind, title, tags, valid_to, valid_from FROM memories WHERE name = ? AND valid_to IS NULL")?;
+            if let Some(h) = stmt.query_row([query], read_hit).optional()?
+                && kind.map_or(h.kind != "event", |k| k == h.kind)
+                && tag.is_none_or(|t| h.tags.split(' ').any(|x| x == t))
+                && self.scopes.as_deref().is_none_or(|s| in_scope(&h.tags, s)) { return Ok(vec![h]) }
         }
-        let keyword: Vec<Hit> = self.keyword_search(query, kind, tag, None, false, wide.max(20))?.into_iter().filter(visible).take(limit.max(20)).collect();
+        if !meaning || self.embedder().is_none() {
+            return self.keyword_history(query, kind, tag, history, limit);
+        }
+        let keyword = self.keyword_history(query, kind, tag, history, limit.max(20))?;
         let Ok(q) = self.sync_vectors(false, QUICK_EMBED).and_then(|_| self.embedder().context("model unloaded")?.query(query)) else {
             return Ok(keyword.into_iter().take(limit).collect());
         };
@@ -788,11 +826,11 @@ impl Store {
     /// The candidates, best first, that are current, of `kind`, carry `tag` and are in scope; at most `k`.
     fn passing(&self, mut best: Vec<(f32, i64)>, kind: Option<&str>, tag: Option<&str>, k: usize) -> Result<Vec<(Hit, f32)>> {
         best.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        let mut stmt = self.conn.prepare_cached("SELECT id, name, kind, title, tags, valid_to FROM memories WHERE id = ?1 AND valid_to IS NULL AND kind != 'event'")?;
+        let mut stmt = self.conn.prepare_cached("SELECT id, name, kind, title, tags, valid_to, valid_from FROM memories WHERE id = ?1 AND valid_to IS NULL AND kind != 'event'")?;
         let mut hits = Vec::new();
         for (s, id) in best {
             if hits.len() == k { break }
-            let Some(h) = stmt.query_row([id], |r| Ok(Hit { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, valid_to: r.get(5)? })).optional()? else { continue };
+            let Some(h) = stmt.query_row([id], read_hit).optional()? else { continue };
             let wanted = kind.is_none_or(|k| h.kind == k) && tag.is_none_or(|t| h.tags.split(' ').any(|x| x == t));
             if wanted && self.scopes.as_deref().is_none_or(|sc| in_scope(&h.tags, sc)) { hits.push((h, s)) }
         }
@@ -991,26 +1029,54 @@ impl Store {
 
     /// Keyword search: BM25 over the full text index, then a typo tolerant pass when nothing matches.
     pub fn keyword_search(&self, query: &str, kind: Option<&str>, tag: Option<&str>, as_of: Option<&str>, all: bool, limit: usize) -> Result<Vec<Hit>> {
+        self.keyword_history(query, kind, tag, History { as_of, all, ..Default::default() }, limit)
+    }
+
+    fn keyword_history(&self, query: &str, kind: Option<&str>, tag: Option<&str>, history: History<'_>, limit: usize) -> Result<Vec<Hit>> {
+        let History { as_of, since, until, all, offset } = history;
+        let since = since.map(parse_time).transpose()?;
+        let until = until.map(parse_time).transpose()?;
+        let ranged = since.is_some() || until.is_some();
+        ensure!(!ranged || as_of.is_none(), "use either as_of or a date range");
+        ensure!(since.zip(until).is_none_or(|(a, b)| a < b), "since must precede until");
+        let as_of = as_of.map(parse_time).transpose()?;
+        if limit == 0 { return Ok(Vec::new()) }
         let mut filters = Vec::new();
-        let mut args: Vec<Box<dyn ToSql>> = Vec::new();
-        match as_of.map(parse_time).transpose()? {
-            Some(d) => { filters.push("m.valid_from <= ? AND (m.valid_to IS NULL OR m.valid_to > ?)"); args.push(Box::new(d)); args.push(Box::new(d)); }
-            None if !all => filters.push("m.valid_to IS NULL"),
+        let mut args: Vec<&dyn ToSql> = Vec::new();
+        if since.is_some() { filters.push("m.valid_from >= ?"); args.push(&since); }
+        if until.is_some() { filters.push("m.valid_from < ?"); args.push(&until); }
+        match as_of {
+            Some(_) => { filters.push("m.valid_from <= ? AND (m.valid_to IS NULL OR m.valid_to > ?)"); args.push(&as_of); args.push(&as_of); }
+            None if !all && !ranged => filters.push("m.valid_to IS NULL"),
             None => {}
         }
         match kind {
             // The extra condition lets SQLite use the small facts index for any other than event kind.
-            Some(k) => { filters.push(if k == "event" { "m.kind = ?" } else { "m.kind = ? AND m.kind != 'event'" }); args.push(Box::new(k.to_string())); }
+            Some(k) => { filters.push(if k == "event" { "m.kind = ?" } else { "m.kind = ? AND m.kind != 'event'" }); args.push(&kind); }
             None => filters.push("m.kind != 'event'"),
         }
-        if let Some(t) = tag { filters.push("instr(' ' || m.tags || ' ', ?) > 0"); args.push(Box::new(format!(" {t} "))); }
+        let tag = tag.map(|t| format!(" {t} "));
+        if tag.is_some() { filters.push("instr(' ' || m.tags || ' ', ?) > 0"); args.push(&tag); }
         let filter = filters.join(" AND ");
-        let cols = "m.id, m.name, m.kind, m.title, m.tags, m.valid_to";
-        let hit = |r: &rusqlite::Row| Ok(Hit { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, tags: r.get(4)?, valid_to: r.get(5)? });
-        let run = |sql: &str, first: Option<String>| -> Result<Vec<Hit>> {
-            let lim = limit as i64;
-            let all_args = first.iter().map(|q| q as &dyn ToSql).chain(args.iter().map(|b| b.as_ref())).chain(std::iter::once(&lim as &dyn ToSql));
-            Ok(self.conn.prepare_cached(sql)?.query_map(params_from_iter(all_args), hit)?.collect::<rusqlite::Result<_>>()?)
+        let cols = "m.id, m.name, m.kind, m.title, m.tags, m.valid_to, m.valid_from";
+        // Check scope before counting a hit. No fixed amount of overfetch can cover a busy sibling project.
+        let visible = |r: &rusqlite::Row| -> rusqlite::Result<bool> {
+            let Some(scopes) = self.scopes.as_deref() else { return Ok(true) };
+            Ok(in_scope(r.get_ref(4)?.as_str()?, scopes))
+        };
+        // Count ranked rows separately from eligible matches. A page past the last
+        // match is empty, even when the full scan had to replace the first pool.
+        let run = |sql: &str, first: Option<&str>| -> Result<(Vec<Hit>, usize, bool)> {
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            let mut rows = stmt.query(params_from_iter(first.iter().map(|q| q as &dyn ToSql).chain(args.iter().copied())))?;
+            let (mut out, mut seen, mut skip) = (Vec::new(), 0, offset);
+            while out.len() < limit && let Some(row) = rows.next()? {
+                seen += 1;
+                if row.get_ref(0)?.data_type() == rusqlite::types::Type::Null || !visible(row)? { continue }
+                if skip > 0 { skip -= 1; continue }
+                out.push(read_hit(row)?);
+            }
+            Ok((out, seen, skip < offset))
         };
         // Stemming already joins forms of a word, so only the last word, the one still being typed, matches as a
         // prefix: a short earlier word such as "read" would otherwise expand to most of the store's terms.
@@ -1018,8 +1084,8 @@ impl Store {
         if let Some(last) = words.last_mut() { last.push('*') }
         if words.is_empty() {
             // Facts: read the small partial index, then sort; events: walk the seq index newest first.
-            let order = if kind == Some("event") { "m.seq" } else { "+m.seq" };
-            return run(&format!("SELECT {cols} FROM memories m WHERE {filter} ORDER BY {order} DESC LIMIT ?"), None);
+            let order = if ranged { "m.valid_from DESC, m.seq" } else if kind == Some("event") || history.dated() { "m.seq" } else { "+m.seq" };
+            return run(&format!("SELECT {cols} FROM memories m WHERE {filter} ORDER BY {order} DESC"), None).map(|page| page.0);
         }
         // Auto-logged events have their own index, so a growing log never slows fact search.
         let t = if kind == Some("event") { "fts_events" } else { "fts" };
@@ -1031,26 +1097,23 @@ impl Store {
         // A memory the filter turns away comes back as a row of nulls, so one pass both fills the hits and counts the
         // pool: a pool that was not full held every match.
         let matched = words.join(" ");
-        let mut stmt = self.conn.prepare_cached(&format!("WITH f AS MATERIALIZED (SELECT rowid AS id, {rank} AS r FROM {t} WHERE {t} MATCH ? ORDER BY r LIMIT {pool})
-             SELECT {cols} FROM f LEFT JOIN memories m ON m.id = f.id AND {filter} ORDER BY f.r"))?;
-        let mut rows = stmt.query(params_from_iter(std::iter::once(&matched as &dyn ToSql).chain(args.iter().map(|b| b.as_ref()))))?;
-        let (mut hits, mut seen) = (Vec::new(), 0);
-        while hits.len() < limit && let Some(r) = rows.next()? {
-            seen += 1;
-            if r.get_ref(0)?.data_type() != rusqlite::types::Type::Null { hits.push(hit(r)?) }
+        let (mut hits, seen, mut skipped) = run(&format!("WITH f AS MATERIALIZED (SELECT rowid AS id, {rank} AS r FROM {t} WHERE {t} MATCH ? ORDER BY r, id LIMIT {pool})
+             SELECT {cols} FROM f LEFT JOIN memories m ON m.id = f.id AND {filter} ORDER BY f.r, f.id"), Some(&matched))?;
+        if hits.len() < limit && seen == pool {
+            (hits, _, skipped) = run(&format!("SELECT {cols} FROM {t} JOIN memories m ON m.id = {t}.rowid
+                WHERE {t} MATCH ? AND {filter} ORDER BY {rank}, m.id"), Some(&matched))?;
         }
-        drop(rows);
-        drop(stmt);
-        let hits = if hits.len() >= limit || seen < pool { hits } else {
-            run(&format!("SELECT {cols} FROM {t} JOIN memories m ON m.id = {t}.rowid WHERE {t} MATCH ? AND {filter} ORDER BY {rank} LIMIT ?"), Some(words.join(" ")))?
-        };
-        if !hits.is_empty() || kind == Some("event") { return Ok(hits) }
+        if !hits.is_empty() || skipped || kind == Some("event") { return Ok(hits) }
         // Nothing matched exactly: typo tolerant pass with neo_frizbee, the matcher fff uses, over eligible facts.
-        let mut stmt = self.conn.prepare_cached(&format!("SELECT {cols}, coalesce(m.name,'') || ' ' || m.title || ' ' || m.tags FROM memories m WHERE {filter}"))?;
-        let rows: Vec<(Hit, String)> = stmt.query_map(params_from_iter(args.iter().map(|b| b.as_ref())), |r| Ok((hit(r)?, r.get(6)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut stmt = self.conn.prepare_cached(&format!("SELECT {cols}, coalesce(m.name,'') || ' ' || m.title || ' ' || m.tags FROM memories m WHERE {filter} ORDER BY m.seq DESC"))?;
+        let mut stream = stmt.query(args.as_slice())?;
+        let mut rows: Vec<(Hit, String)> = Vec::new();
+        while let Some(r) = stream.next()? {
+            if visible(r)? { rows.push((read_hit(r)?, r.get(7)?)) }
+        }
         let hay: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
         let config = neo_frizbee::Config { max_typos: Some((query.chars().count() / 4).min(3) as u16), ..Default::default() };
-        let order: Vec<usize> = neo_frizbee::Matcher::from_query(query, &config).match_list(&hay).into_iter().take(limit).map(|m| m.index as usize).collect();
+        let order: Vec<usize> = neo_frizbee::Matcher::from_query(query, &config).match_list(&hay).into_iter().skip(offset).take(limit).map(|m| m.index as usize).collect();
         let mut rows: Vec<Option<Hit>> = rows.into_iter().map(|r| Some(r.0)).collect();
         Ok(order.into_iter().filter_map(|i| rows[i].take()).collect())
     }

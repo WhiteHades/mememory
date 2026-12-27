@@ -43,6 +43,8 @@ mememory doctor --fix
 | `mememory brief` | One line per current task, decision, rule and fact, within a token budget. Agents read this first. |
 | `mememory search <words>` | Find memories by keywords and meaning, with typo tolerance. |
 | `mememory search <words> --as-of 2026-11-15` | What was true on that date. |
+| `mememory search --since 2026-11-01 --until 2026-12-01` | List versions that started in November, newest first. |
+| `mememory search --kind event --offset 10 -n 10` | Get the next ten visible events. |
 | `mememory recall <words>` | Memories close in meaning, with their scores. |
 | `mememory show <name>` | Body, source, valid dates, tags, links and earlier versions. |
 | `mememory add --kind feedback --name <name> --title <line> --body <text>` | Store a memory. The same memory twice does nothing. |
@@ -55,6 +57,10 @@ mememory doctor --fix
 
 Kinds are `user`, `feedback`, `project`, `reference`, `decision`, `audit`, `task` and `event`.
 Search and the brief cover the current folder's project and global memories; add `--everywhere` for all projects.
+
+Use UTC dates (midnight) or timestamps such as `2026-11-15T12:00:00Z`. A snapshot with `--as-of` finds versions valid at that instant. A range includes versions starting on or after `--since` and before `--until`, even if they have since expired. Either bound can stand alone. Use `--all` for every version. History searches use keywords and show validity dates. JSON includes `valid_from` and `valid_to`.
+
+Use `--offset` for listings, events and history. Only visible results count. When searching current facts with `-n 1`, an exact name takes priority within the selected project, kind and tag. The same options work in `mem_search` as `as_of`, `since`, `until`, `all`, `offset` and `limit`.
 
 Agents get memory without being asked:
 

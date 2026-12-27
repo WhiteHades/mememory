@@ -93,6 +93,15 @@ fn end_to_end() {
     assert!(status.success(), "search with a pipe at the usage log failed");
     std::fs::remove_file(&log).unwrap();
     assert!(ok(&dir, &["search", "deploy", "--as-of", "2026-11-15"]).contains(&a));
+    assert!(ok(&dir, &["search", "deploy", "--as-of", "2026-12-01"]).contains("2026-12-01T00:00:00Z onward"));
+    let page = ok(&dir, &["search", "deploy", "--since", "2026-11-01", "--until", "2026-12-01", "--tag", "ops", "--json"]);
+    let rows: serde_json::Value = serde_json::from_str(&page).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], a);
+    assert_eq!(rows[0]["valid_to"], "2026-12-01T00:00:00Z");
+    assert!(ok(&dir, &["search", "--kind", "reference", "--all", "--offset", "1"]).contains(&a));
+    assert!(ok(&dir, &["search", "deploy", "--all", "--offset", "2"]).is_empty());
+    assert!(!mem(&dir, &["search", "--as-of", "2026-12-01", "--since", "2026-11-01"]).0);
     assert!(!ok(&dir, &["search", "deploy"]).contains(&a), "superseded version hidden by default");
     assert!(ok(&dir, &["search", "--everywhere", "deploy", "-n", "2305843009213693952"]).contains("deploy"), "a huge limit still searches");
 

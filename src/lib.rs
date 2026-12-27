@@ -842,23 +842,23 @@ impl Store {
         let score = semantic::cosine_scorer(q);
         let mut pool = (4 * k + 64).max(512);
         for _ in 0..2 {
-            // The dense file, scored on every core: each thread streams its own part through one small buffer (no
-            // large allocation to fault in) and keeps its best `pool` plus a count of everything that passed `min`,
-            // so the merged list holds the overall best and `seen` tells whether any were cut. A read error falls
-            // back to the table.
+            // Each worker keeps its best pool and counts all qualifying rows to detect truncation.
+            // A read error falls back to the table.
             let dense = file.as_ref().and_then(|(f, n)| {
                 let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(n / 4096 + 1);
                 let per = n.div_ceil(threads).max(1);
                 std::thread::scope(|s| {
                     let hs: Vec<_> = (0..threads).map(|p| s.spawn(move || -> std::io::Result<(Vec<(f32, i64)>, usize)> {
                         use std::os::unix::fs::FileExt;
-                        let (mut best, mut seen, mut buf) = (Vec::new(), 0, vec![0u8; 2048 * VEC_REC]);
+                        let batch = 2048.min(*n);
+                        let (mut best, mut seen, mut buf) = (Vec::new(), 0, vec![0u8; batch * VEC_REC]);
                         let (mut at, end) = (p * per, ((p + 1) * per).min(*n));
                         while at < end {
-                            let len = (end - at).min(2048);
-                            f.read_exact_at(&mut buf[..len * VEC_REC], (VEC_HEAD + at * VEC_REC) as u64)?;
+                            let len = (end - at).min(batch);
+                            let chunk = &mut buf[..len * VEC_REC];
+                            f.read_exact_at(chunk, (VEC_HEAD + at * VEC_REC) as u64)?;
                             at += len;
-                            for (id, v) in buf[..len * VEC_REC].as_chunks::<VEC_REC>().0.iter().filter_map(|rec| rec.split_first_chunk::<8>()) {
+                            for (id, v) in chunk.as_chunks::<VEC_REC>().0.iter().filter_map(|rec| rec.split_first_chunk::<8>()) {
                                 let sc = score(v);
                                 if sc >= min { seen += 1; best.push((sc, i64::from_le_bytes(*id))); if best.len() >= 2 * pool { top(&mut best, pool) } }
                             }

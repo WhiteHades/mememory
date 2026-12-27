@@ -262,10 +262,11 @@ impl Embedder {
         let clean = text.chars().filter(|&c| !(c == '\0' || c == '\u{fffd}' || (!matches!(c, '\t' | '\n' | '\r') && c.is_other())));
         for c in clean.nfd().filter(|c| !c.is_mark_nonspacing()).flat_map(char::to_lowercase) {
             if ids.len() >= MAX_TOKENS - 1 { return }
-            if c.is_whitespace() || c.is_ascii_punctuation() || c.is_punctuation() || is_cjk(c) {
+            let separate = if c.is_ascii() { c.is_ascii_punctuation() } else { c.is_punctuation() || is_cjk(c) };
+            if separate || c.is_whitespace() {
                 self.pieces(&word, ids);
                 word.clear();
-                if !c.is_whitespace() { self.pieces(c.encode_utf8(&mut [0; 4]), ids) }
+                if separate { self.pieces(c.encode_utf8(&mut [0; 4]), ids) }
             } else if word.len() <= 100 * 4 {
                 // More than 400 bytes guarantees over 100 characters, so `pieces` emits UNK.
                 word.push(c)

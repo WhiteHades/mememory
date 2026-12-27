@@ -904,10 +904,17 @@ impl Store {
             // A sync running at the same time may have embedded some already, so only rows inserted here count. Any
             // other error stops the sync before its checkpoint moves past the memory.
             let mut buf = Vec::new();
+            let mut blob = [0; VEC_REC - 8];
+            let mut insert = tx.prepare("INSERT OR IGNORE INTO vectors(id, v) VALUES (?1, ?2)")?;
             for ((id, _), v) in batch.iter().zip(vecs) {
-                let v = semantic::to_blob(&v);
-                if tx.execute("INSERT OR IGNORE INTO vectors(id, v) VALUES (?1, ?2)", params![id, v])? == 1 { buf.extend(id.to_le_bytes()); buf.extend(v) }
+                semantic::pack_blob(&v, &mut blob);
+                if insert.execute(params![id, &blob[..]])? == 1 && file.is_some() {
+                    if buf.is_empty() { buf.reserve_exact(batch.len() * VEC_REC) }
+                    buf.extend(id.to_le_bytes());
+                    buf.extend_from_slice(&blob);
+                }
             }
+            drop(insert);
             let generation = Self::vec_bump(&tx)?;
             if let Some((_, n)) = file {
                 use std::os::unix::fs::FileExt;

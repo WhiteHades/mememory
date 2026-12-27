@@ -446,7 +446,7 @@ impl Store {
         // A store with events and no anchor at its path was moved or renamed; this write records where it is now.
         let moved = found.is_none() && last > 0;
         match found {
-            Some((seq, head)) => ensure!(last > seq || (last == seq && (cur.map(|c| hex(&c)) == Some(head.clone()) || (seq == 0 && head == GENESIS))), "the log is older than the last write recorded outside it (rolled back or truncated); run `mememory verify`"),
+            Some((seq, head)) => ensure!(last > seq || (last == seq && (cur.is_some_and(|c| hex(&c) == head) || (seq == 0 && head == GENESIS))), "the log is older than the last write recorded outside it (rolled back or truncated); run `mememory verify`"),
             // Before the first event, publish the empty chain, so a process that ends between the first commit
             // and its anchor leaves a store that still verifies.
             None if last == 0 => write_private(&anchor, format!("0 {GENESIS}\n").as_bytes(), true)?,
@@ -1979,7 +1979,16 @@ fn unpack(stored: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
+    out
+}
+
 pub fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {

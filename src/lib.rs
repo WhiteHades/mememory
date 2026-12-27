@@ -233,17 +233,24 @@ fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn write_private(path: &Path, data: &[u8], durable: bool) -> Result<()> {
+    write_private_with(path, durable, |f| Ok(f.write_all(data)?))
+}
+
 /// Write a private file atomically: a freshly created, unpredictable temp file (mode 0600, never an existing
 /// path or symlink), then a rename over the target. `durable` files (the anchor) are synced, file and folder;
 /// derived files such as exports are not, since the store rebuilds them and each sync costs milliseconds.
-fn write_private(path: &Path, data: &[u8], durable: bool) -> Result<()> {
+fn write_private_with(path: &Path, durable: bool, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
     let mut nonce = [0u8; 8];
     fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     let tmp = path.with_file_name(format!(".{}.{}", path.file_name().unwrap_or_default().to_string_lossy(), hex(&nonce)));
     let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-    f.write_all(data)?;
-    if durable { f.sync_all()? }
-    fs::rename(tmp, path)?;
+    let placed = write(&mut f).and_then(|()| {
+        if durable { f.sync_all()? }
+        Ok(fs::rename(&tmp, path)?)
+    });
+    if placed.is_err() { let _ = fs::remove_file(&tmp); }
+    placed?;
     // The rename lives in the directory, so sync it too, or a power cut can bring back the old file.
     if durable { fs::File::open(folder(path))?.sync_all()?; }
     Ok(())

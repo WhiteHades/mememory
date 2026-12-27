@@ -134,7 +134,7 @@ impl Embedder {
         let share = |rows: usize, p: usize| { let part = rows.div_ceil(threads); (p * part).min(rows)..((p + 1) * part).min(rows) };
         std::thread::scope(|s| {
             let (done_tx, done) = mpsc::channel::<(usize, Vec<Vec<f32>>)>();
-            let workers: Vec<mpsc::Sender<Arc<(&[Linear], Quant)>>> = (0..threads).map(|p| {
+            let workers: Vec<_> = (0..threads).map(|p| {
                 let (tx, rx) = mpsc::channel::<Arc<(&[Linear], Quant)>>();
                 let done = done_tx.clone();
                 s.spawn(move || for job in rx {

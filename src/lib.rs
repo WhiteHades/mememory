@@ -2102,9 +2102,11 @@ fn migrate_v1_into(path: &Path, tmp: &Path) -> Result<()> {
 
 /// At most `max` characters, cut at a word and marked with an ellipsis.
 pub fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max { return s.to_string() }
-    let cut: String = s.chars().take(max).collect();
-    format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(a, _)| a).trim_end_matches([',', ';', ':']))
+    // Count short titles in bulk. The usual 100 Unicode scalars need at most 400 bytes.
+    if s.len() <= max || (s.len() <= 400 && s.chars().count() <= max) { return s.to_string() }
+    let Some((end, _)) = s.char_indices().nth(max) else { return s.to_string() };
+    let cut = &s[..end];
+    format!("{}…", cut.rsplit_once(' ').map_or(cut, |(a, _)| a).trim_end_matches([',', ';', ':']))
 }
 
 impl Store {

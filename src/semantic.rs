@@ -118,7 +118,7 @@ impl Embedder {
                     Ok(())
                 })
             }).collect();
-            workers.into_iter().map(|worker| worker.join().map_err(|_| anyhow::anyhow!("an embedding thread failed"))?).collect::<Result<Vec<_>>>()
+            workers.into_iter().try_for_each(|worker| worker.join().map_err(|_| anyhow::anyhow!("an embedding thread failed"))?)
         })?;
         Ok(vectors)
     }

@@ -107,7 +107,8 @@ fn end_to_end() {
 
     for text in ["token is invalid", "bearer of good news", "the --token flag is documented", "curl --user demo https://example.invalid",
         r#"{"password":"","token":null}"#, "if token == 0", "Bearer tokens expire.", "Use the --token flag.", "git push -u git@example.invalid:team/repo.git main",
-        "git push --verbose -u git@example.invalid:team/repo.git main"] {
+        "git push --verbose -u git@example.invalid:team/repo.git main",
+        "git push --force-with-lease=main -o ci.skip -u git@example.invalid:team/repo.git main"] {
         assert!(!mememory::looks_secret(text), "{text}");
     }
     for body in ["ghp_abcdefabcdefabcdef", r#"{"API_KEY":"x"}"#, "login --access-token x", "Bearer 7", "https://u:p@example.org",

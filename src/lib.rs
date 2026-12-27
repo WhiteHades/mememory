@@ -105,7 +105,8 @@ pub fn looks_secret(text: &str) -> bool {
             }
         }
         push_options = (previous == "git" && word == "push")
-            || (push_options && word.starts_with('-') && word.bytes().all(|b| b == b'-' || b.is_ascii_alphabetic()));
+            || (push_options && !word.contains([';', '|', '&', '(', ')', '`'])
+                && (word.starts_with('-') || matches!(previous, "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec")));
         previous = word;
         if word.len() >= 32 && word.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
             t.len() >= 32 && t.bytes().any(|b| b.is_ascii_uppercase()) && t.bytes().any(|b| b.is_ascii_lowercase()) && t.bytes().any(|b| b.is_ascii_digit())

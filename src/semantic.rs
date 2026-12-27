@@ -290,7 +290,7 @@ impl Embedder {
     fn pieces(&self, word: &str, ids: &mut Vec<u32>) {
         const MAX_CHARS: usize = 100;
         if word.is_empty() { return }
-        if word.chars().count() > MAX_CHARS { return ids.push(UNK) }
+        if word.len() > MAX_CHARS && word.chars().nth(MAX_CHARS).is_some() { return ids.push(UNK) }
         let mark = ids.len();
         // Reserve two bytes for ## and up to four per character.
         let mut continuation = [b'#'; 2 + 4 * MAX_CHARS];

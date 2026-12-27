@@ -1545,12 +1545,11 @@ impl Store {
         let max = budget.saturating_mul(4);
         let footer = budget == 0 || FOOTER.len() < max;
         let items = rows.iter().map(|(k, n, _, t, _)| (*k, n.as_str(), t.as_str()));
-        let (mut lines, names) = if budget == 0 {
+        let (lines, names) = if budget == 0 {
             items.map(|(k, n, t)| (line(k, n, t), n)).unzip()
         } else {
             fit_items(items, if footer { max - FOOTER.len() - 1 } else { max }, line)
         };
-        if footer { lines.push(FOOTER.into()) }
         // Files first and the index last, so an index never names a file not yet written. A file sync keeps (a
         // refused edit, a note with no header) is never written over.
         let named: std::collections::HashSet<_> = names.into_iter().collect();
@@ -1563,7 +1562,13 @@ impl Store {
                 write_if_changed(&dir.join(&file), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(title)))?;
             }
         }
-        write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
+        {
+            let parts = lines.iter().map(String::as_str).chain(footer.then_some(FOOTER));
+            let mut index = String::with_capacity(parts.clone().map(|s| s.len() + 1).sum());
+            for part in parts { index.push_str(part); index.push('\n') }
+            if index.is_empty() { index.push('\n') }
+            write_if_changed(&dir.join("MEMORY.md"), &index)?;
+        }
         // Files of memories not named in the index go. A current name is one indexed lookup. A name only in history
         // would need the whole log, so a plain export checks those together in one pass. A sync never needs that
         // pass: every file it saw changed was stored (so its name is current) or is in `keep`, and a file the last

@@ -1149,23 +1149,24 @@ impl Store {
         ensure!(since.zip(until).is_none_or(|(a, b)| a < b), "since must precede until");
         let as_of = as_of.map(parse_time).transpose()?;
         if limit == 0 { return Ok(Vec::new()) }
-        let mut filters = Vec::new();
-        let mut args: Vec<&dyn ToSql> = Vec::new();
-        if since.is_some() { filters.push("m.valid_from >= ?"); args.push(&since); }
-        if until.is_some() { filters.push("m.valid_from < ?"); args.push(&until); }
-        match as_of {
-            Some(_) => { filters.push("m.valid_from <= ? AND (m.valid_to IS NULL OR m.valid_to > ?)"); args.push(&as_of); args.push(&as_of); }
-            None if !all && !ranged => filters.push("m.valid_to IS NULL"),
-            None => {}
-        }
-        match kind {
-            // The extra condition lets SQLite use the small facts index for any other than event kind.
-            Some(k) => { filters.push(if k == "event" { "m.kind = ?" } else { "m.kind = ? AND m.kind != 'event'" }); args.push(&kind); }
-            None => filters.push("m.kind != 'event'"),
-        }
-        let tag = tag.map(|t| format!(" {t} "));
-        if tag.is_some() { filters.push("instr(' ' || m.tags || ' ', ?) > 0"); args.push(&tag); }
-        let filter = filters.join(" AND ");
+        let tag = tag.map(|t| [" ", t, " "].concat());
+        // Two date bounds, kind and tag.
+        let mut args: [&dyn ToSql; 4] = [&kind; 4];
+        let mut count = 0;
+        let mut bind = |value| { args[count] = value; count += 1; };
+        let filter = [
+            if since.is_some() { bind(&since); "m.valid_from >= ? AND " } else { "" },
+            if until.is_some() { bind(&until); "m.valid_from < ? AND " } else { "" },
+            if as_of.is_some() { bind(&as_of); bind(&as_of); "m.valid_from <= ? AND (m.valid_to IS NULL OR m.valid_to > ?) AND " }
+            else if !all && !ranged { "m.valid_to IS NULL AND " } else { "" },
+            // Keep the partial facts index available for other kinds.
+            if let Some(k) = kind {
+                bind(&kind);
+                if k == "event" { "m.kind = ?" } else { "m.kind = ? AND m.kind != 'event'" }
+            } else { "m.kind != 'event'" },
+            if tag.is_some() { bind(&tag); " AND instr(' ' || m.tags || ' ', ?) > 0" } else { "" },
+        ].concat();
+        let args = args[..count].iter();
         let cols = "m.id, m.name, m.kind, m.title, m.tags, m.valid_to, m.valid_from";
         // Check scope before counting a hit. No fixed amount of overfetch can cover a busy sibling project.
         let visible = |r: &rusqlite::Row| -> rusqlite::Result<bool> {
@@ -1176,7 +1177,7 @@ impl Store {
         // match is empty, even when the full scan had to replace the first pool.
         let run = |sql: &str, first: Option<&str>| -> Result<(Vec<Hit>, usize, bool)> {
             let mut stmt = self.conn.prepare_cached(sql)?;
-            let mut rows = stmt.query(params_from_iter(first.iter().map(|q| q as &dyn ToSql).chain(args.iter().copied())))?;
+            let mut rows = stmt.query(params_from_iter(first.iter().map(|q| q as &dyn ToSql).chain(args.clone().copied())))?;
             let (mut out, mut seen, mut skip) = (Vec::new(), 0, offset);
             while out.len() < limit && let Some(row) = rows.next()? {
                 seen += 1;

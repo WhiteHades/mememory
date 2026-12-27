@@ -1319,42 +1319,40 @@ impl Store {
         // never push one out; one more in scope only marks that the kind goes on.
         let mut stmt = self.conn.prepare_cached("SELECT id, name, title, seq, tags FROM memories
             WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND name IS NOT NULL ORDER BY seq DESC")?;
-        let mut rows: Vec<(String, String, (i64, String, i64))> = Vec::new();
-        for kind in EXPORT_KINDS {
+        let mut rows: Vec<(&str, String, i64, String, i64)> = Vec::new();
+        for &kind in EXPORT_KINDS {
             let (mut found, mut kept) = (stmt.query([kind])?, 0);
             while let Some(r) = found.next()? {
                 if scopes.is_some_and(|s| !in_scope(r.get_ref(4).ok().and_then(|v| v.as_str().ok()).unwrap_or(""), s)) { continue }
-                if budget > 0 && kept == BRIEF_SCAN { rows.push((kind.to_string(), String::new(), (0, String::new(), 0))); break }
+                if budget > 0 && kept == BRIEF_SCAN { rows.push((kind, String::new(), 0, String::new(), 0)); break }
                 kept += 1;
                 let name: String = r.get(1)?;
                 ensure!(valid_word(&name) && !name.eq_ignore_ascii_case("memory"), "memory name {name:?} is not a safe file name");
-                rows.push((kind.to_string(), name, (r.get(0)?, r.get(2)?, r.get(3)?)));
+                rows.push((kind, name, r.get(0)?, r.get(2)?, r.get(3)?));
             }
         }
         const FOOTER: &str = "Memories named here are files; open one by name. Any other: mememory show NAME, or mememory search WORDS.";
-        let line = |_: &str, name: &str, (_, title, _): (i64, String, i64)| format!("* [{name}]({name}.md): {}", clip(&title, 100));
+        let line = |_: &str, name: &str, title: &str| format!("* [{name}]({name}.md): {}", clip(title, 100));
         let max = budget.saturating_mul(4);
         let footer = budget == 0 || FOOTER.len() < max;
-        let meta: std::collections::HashMap<String, (String, i64, String, i64)> = rows.iter().filter(|r| !r.1.is_empty()).map(|(k, n, (id, t, s))| (n.clone(), (k.clone(), *id, t.clone(), *s))).collect();
-        let (mut lines, named) = if budget == 0 {
-            let names = meta.keys().cloned().collect();
-            (rows.into_iter().filter(|r| !r.1.is_empty()).map(|(k, n, d)| line(&k, &n, d)).collect(), names)
+        let (mut lines, names) = if budget == 0 {
+            rows.iter().map(|(k, n, _, t, _)| (line(k, n, t), n.clone())).unzip()
         } else {
-            fit_named(rows, if footer { max - FOOTER.len() - 1 } else { max }, line)
+            let items = rows.iter().map(|(k, n, _, t, _)| (k.to_string(), n.clone(), t.as_str()));
+            fit_named(items, if footer { max - FOOTER.len() - 1 } else { max }, line)
         };
         if footer { lines.push(FOOTER.into()) }
         // Files first and the index last, so an index never names a file not yet written. A file sync keeps (a
         // refused edit, a note with no header) is never written over.
-        let mut written = std::collections::HashSet::new();
-        for name in &named {
-            let Some((kind, id, title, seq)) = meta.get(name) else { continue };
+        let named: std::collections::HashSet<_> = names.into_iter().collect();
+        for (kind, name, id, title, seq) in &rows {
+            if !named.contains(name) { continue }
             let file = format!("{name}.md");
-            if keep.is_some_and(|k| k.contains(&file)) { written.insert(file); continue }
+            if keep.is_some_and(|k| k.contains(&file)) { continue }
             if since.is_none_or(|w| *seq > w) || rewrite.contains(&file) || tagged.contains(id) || !dir.join(&file).exists() {
                 let body = memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
                 write_if_changed(&dir.join(&file), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(title)))?;
             }
-            written.insert(file);
         }
         write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
         // Files of memories not named in the index go. A current name is one indexed lookup. A name only in history
@@ -1367,7 +1365,7 @@ impl Store {
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
             let Some(stem) = file.strip_suffix(".md") else { continue };
-            if file == "MEMORY.md" || written.contains(&file) || keep.is_some_and(|k| k.contains(&file)) || !e.file_type()?.is_file() { continue }
+            if file == "MEMORY.md" || named.contains(stem) || keep.is_some_and(|k| k.contains(&file)) || !e.file_type()?.is_file() { continue }
             let current = self.conn.prepare_cached("SELECT 1 FROM memories WHERE name=?1 AND valid_to IS NULL LIMIT 1")?.query_row([stem], |_| Ok(())).optional()?.is_some();
             if current || left.as_ref().is_some_and(|l| l.contains(stem)) { fs::remove_file(e.path())? }
             else if left.is_none() { past.insert(stem.to_string(), e.path()); }
@@ -1380,7 +1378,7 @@ impl Store {
                 if past.is_empty() { break }
             }
         }
-        Ok(written.len())
+        Ok(named.len())
     }
 
     pub fn import_md(&mut self, actor: &str, dir: &Path) -> Result<usize> {

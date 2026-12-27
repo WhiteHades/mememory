@@ -1830,22 +1830,36 @@ impl Usage {
     /// Use for all time and for the last 7 days: how often each action ran, how many memories it touched, and
     /// how often a memory that recall or search showed was opened with show within a day; then each month.
     fn lines(&self) -> Vec<String> {
-        let Some(((first, _), _)) = self.days.first_key_value() else { return Vec::new() };
+        use std::{collections::BTreeMap, fmt::Write};
+        let Some((first, _)) = self.days.keys().next() else { return Vec::new() };
         let week = fmt_time(now() - 6 * 86_400)[..10].to_string();
-        let sum = |since: &str| {
-            let mut s: std::collections::BTreeMap<&str, [u64; 4]> = Default::default();
-            for ((day, what), c) in &self.days { if day.as_str() >= since { for (a, b) in s.entry(what.as_str()).or_default().iter_mut().zip(c) { *a += b } } }
-            s
-        };
-        let line = |label: String, s: &std::collections::BTreeMap<&str, [u64; 4]>| {
+        let add = |sum: &mut [u64; 4], c: &[u64; 4]| { for (a, b) in sum.iter_mut().zip(c) { *a += b } };
+        let (mut all, mut recent, mut counts) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        let mut out = vec![String::new(); 2];
+        let mut rows = self.days.iter().peekable();
+        while let Some(((day, _), _)) = rows.peek() {
+            let month = &day[..7];
+            while let Some(((day, what), c)) = rows.next_if(|((d, _), _)| d.starts_with(month)) {
+                add(counts.entry(what.as_str()).or_default(), c);
+                if day.as_str() >= week.as_str() { add(recent.entry(what.as_str()).or_default(), c) }
+            }
+            if rows.peek().is_none() && month == &first[..7] { all = counts; break }
+            let mut line = String::with_capacity(11 + counts.len() * 12);
+            write!(line, "  {month}: ").unwrap();
+            while let Some((w, c)) = counts.pop_first() {
+                add(all.entry(w).or_default(), &c);
+                write!(line, "{w} {}", c[0]).unwrap();
+                if !counts.is_empty() { line += ", " }
+            }
+            out.push(line);
+        }
+        let line = |label: String, s: &BTreeMap<&str, [u64; 4]>| {
             let counts = s.iter().map(|(w, c)| if c[1] > 0 { format!("{w} {} ({} memories)", c[0], c[1]) } else { format!("{w} {}", c[0]) }).collect::<Vec<_>>().join(", ");
             let opened = ["recall", "search"].iter().filter_map(|w| s.get(w).filter(|c| c[2] > 0).map(|c| format!("{w} {} of {} opened ({:.0}%)", c[3], c[2], 100.0 * c[3] as f64 / c[2] as f64))).collect::<Vec<_>>();
             format!("{label}: {counts}{}", if opened.is_empty() { String::new() } else { format!("; {}", opened.join(", ")) })
         };
-        let mut out = vec![line(format!("usage since {first}"), &sum("")), line("last 7 days".into(), &sum(&week))];
-        let mut months: std::collections::BTreeMap<&str, std::collections::BTreeMap<&str, u64>> = Default::default();
-        for ((day, what), c) in &self.days { *months.entry(&day[..7]).or_default().entry(what.as_str()).or_default() += c[0] }
-        if months.len() > 1 { out.extend(months.iter().map(|(m, c)| format!("  {m}: {}", c.iter().map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")))) }
+        out[0] = line(format!("usage since {first}"), &all);
+        out[1] = line("last 7 days".into(), &recent);
         out
     }
 

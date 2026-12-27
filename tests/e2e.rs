@@ -93,6 +93,7 @@ fn end_to_end() {
     assert!(status.success(), "search with a pipe at the usage log failed");
     std::fs::remove_file(&log).unwrap();
     assert!(ok(&dir, &["search", "deploy", "--as-of", "2026-11-15"]).contains(&a));
+    assert!(ok(&dir, &["search", "deploy", "--as-of", "2026-12-01"]).contains("2026-12-01T00:00:00Z onward"));
     let page = ok(&dir, &["search", "deploy", "--since", "2026-11-01", "--until", "2026-12-01", "--tag", "ops", "--json"]);
     let rows: serde_json::Value = serde_json::from_str(&page).unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 1);

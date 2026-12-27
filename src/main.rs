@@ -183,11 +183,18 @@ fn hit_json(h: &Hit) -> Value {
         "valid_from": fmt_time(h.valid_from), "valid_to": h.valid_to.map(fmt_time)})
 }
 
+fn validity(from: &str, to: Option<&str>) -> String {
+    match to {
+        Some(end) => format!("{from} to {end}"),
+        None => format!("{from} onward"),
+    }
+}
+
 fn hits_text(hits: &[Hit], dated: bool) -> String {
     hits.iter().map(|h| {
         let tags = if h.tags.is_empty() { String::new() } else { format!("  [{}]", h.tags.replace(' ', ", ")) };
         let dates = if dated {
-            format!("  ({} to {})", fmt_time(h.valid_from), h.valid_to.map(fmt_time).as_deref().unwrap_or("now"))
+            format!("  ({})", validity(&fmt_time(h.valid_from), h.valid_to.map(fmt_time).as_deref()))
         } else { String::new() };
         let name = h.name.as_deref().map(|n| format!("{n}: ")).unwrap_or_default();
         format!("{}  {:<9} {name}{}{tags}{dates}\n", hex_id(h.id), h.kind, h.title)
@@ -198,7 +205,7 @@ fn show_text(v: &Value) -> String {
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
     let mut out = format!("{}  {}  {}\n", s("id"), s("kind"), s("title"));
     if !s("name").is_empty() { out += &format!("name:    {}\n", s("name")) }
-    out += &format!("valid:   {} to {}\n", s("valid_from"), v["valid_to"].as_str().unwrap_or("now"));
+    out += &format!("valid:   {}\n", validity(&s("valid_from"), v["valid_to"].as_str()));
     if !s("source").is_empty() { out += &format!("source:  {}\n", s("source")) }
     out += &format!("actor:   {} at {}\n", s("actor"), s("created_at"));
     if !s("tags").is_empty() { out += &format!("tags:    {}\n", s("tags").replace(' ', ", ")) }

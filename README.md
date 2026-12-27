@@ -60,7 +60,7 @@ Search and the brief cover the current folder's project and global memories; add
 
 Use UTC dates (midnight) or timestamps such as `2026-11-15T12:00:00Z`. A snapshot with `--as-of` finds versions valid at that instant. A range includes versions starting on or after `--since` and before `--until`, even if they have since expired. Either bound can stand alone. Use `--all` for every version. History searches use keywords and show validity dates. JSON includes `valid_from` and `valid_to`.
 
-Use `--offset` for listings, events and history. Only visible results count. With `-n 1`, an exact current name takes priority within the selected project, kind and tag. The same options work in `mem_search` as `as_of`, `since`, `until`, `all`, `offset` and `limit`.
+Use `--offset` for listings, events and history. Only visible results count. When searching current facts with `-n 1`, an exact name takes priority within the selected project, kind and tag. The same options work in `mem_search` as `as_of`, `since`, `until`, `all`, `offset` and `limit`.
 
 Agents get memory without being asked:
 

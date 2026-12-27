@@ -1853,10 +1853,16 @@ impl Usage {
             }
             out.push(line);
         }
-        let line = |label: String, s: &BTreeMap<&str, [u64; 4]>| {
-            let counts = s.iter().map(|(w, c)| if c[1] > 0 { format!("{w} {} ({} memories)", c[0], c[1]) } else { format!("{w} {}", c[0]) }).collect::<Vec<_>>().join(", ");
+        let line = |mut label: String, s: &BTreeMap<&str, [u64; 4]>| {
+            label += ": ";
+            for (i, (w, &[n, memories, ..])) in s.iter().enumerate() {
+                if i > 0 { label += ", " }
+                write!(label, "{w} {n}").unwrap();
+                if memories > 0 { write!(label, " ({memories} memories)").unwrap() }
+            }
             let opened = ["recall", "search"].iter().filter_map(|w| s.get(w).filter(|c| c[2] > 0).map(|c| format!("{w} {} of {} opened ({:.0}%)", c[3], c[2], 100.0 * c[3] as f64 / c[2] as f64))).collect::<Vec<_>>();
-            format!("{label}: {counts}{}", if opened.is_empty() { String::new() } else { format!("; {}", opened.join(", ")) })
+            if !opened.is_empty() { label += "; "; label += &opened.join(", ") }
+            label
         };
         out[0] = line(format!("usage since {first}"), &all);
         out[1] = line("last 7 days".into(), &recent);

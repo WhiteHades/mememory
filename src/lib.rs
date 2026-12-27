@@ -180,23 +180,28 @@ fn key_path() -> PathBuf { setting("MEM_KEY").map(PathBuf::from).unwrap_or_else(
 /// and every memory is still reachable by name. Items stream through: only the kept lines and a few names per
 /// group are held. A budget too small even for the counts gives one total count line, or nothing. An item with an
 /// empty name marks that its group goes on beyond what was read: its count line then reads `+N+ more`.
-/// A folded group: its name, how many items folded, the first names, and whether more lie beyond what was read.
-type Fold = (String, usize, Vec<String>, bool);
-
 pub fn fit<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> Vec<String> { fit_named(items, max, line).0 }
 
 /// `fit`, also returning the names its lines show, kept or folded.
 pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: usize, line: impl Fn(&str, &str, T) -> String) -> (Vec<String>, Vec<String>) {
     const NAMES: usize = 320;
+    #[derive(Default)]
+    struct Fold { group: String, count: usize, names: Vec<String>, bytes: usize, more: bool }
     let reserve = (max / 4).min(240);
     let (mut kept, mut used): (Vec<(String, String, String)>, usize) = (Vec::new(), 0);
     let mut folded: Vec<Fold> = Vec::new();
     let fold = |folded: &mut Vec<Fold>, g: String, n: String, first: bool| {
-        let i = folded.iter().position(|f| f.0 == g).unwrap_or_else(|| { folded.push((g, 0, Vec::new(), false)); folded.len() - 1 });
+        let i = folded.iter().rposition(|f| f.group == g).unwrap_or_else(|| {
+            folded.push(Fold { group: g, ..Default::default() });
+            folded.len() - 1
+        });
         let f = &mut folded[i];
-        if n.is_empty() { f.3 = true; return }
-        f.1 += 1;
-        if first { f.2.insert(0, n) } else if f.2.iter().map(|x| x.len() + 1).sum::<usize>() < NAMES { f.2.push(n) }
+        if n.is_empty() { f.more = true; return }
+        f.count += 1;
+        if first || f.bytes < NAMES {
+            f.bytes += n.len() + 1;
+            if first { f.names.insert(0, n) } else { f.names.push(n) }
+        }
     };
     for (g, name, data) in items {
         if folded.is_empty() && !name.is_empty() {
@@ -205,7 +210,7 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
         }
         fold(&mut folded, g, name, false);
     }
-    let bare = |f: &Fold| format!("+{}{} more {}:", f.1, if f.3 { "+" } else { "" }, f.0);
+    let bare = |f: &Fold| format!("+{}{} more {}:", f.count, if f.more { "+" } else { "" }, f.group);
     let need = |folded: &[Fold]| folded.iter().map(|f| bare(f).len() + 1).sum::<usize>();
     // Give back kept lines until the count lines fit.
     while used + need(&folded) > max {
@@ -214,27 +219,26 @@ pub fn fit_named<T>(items: impl IntoIterator<Item = (String, String, T)>, max: u
         fold(&mut folded, g, n, true);
     }
     if used + need(&folded) > max {
-        let all = format!("+{}{} more", folded.iter().map(|f| f.1).sum::<usize>(), if folded.iter().any(|f| f.3) { "+" } else { "" });
+        let all = format!("+{}{} more", folded.iter().map(|f| f.count).sum::<usize>(), if folded.iter().any(|f| f.more) { "+" } else { "" });
         return (if all.len() < max { vec![all] } else { Vec::new() }, Vec::new());
     }
     // Share what is left between the count lines for names.
     let mut spare = max - used - need(&folded);
-    let mut names: Vec<String> = kept.iter().map(|k| k.1.clone()).collect();
-    let mut out: Vec<String> = kept.into_iter().map(|k| k.2).collect();
+    let (mut out, mut names): (Vec<_>, Vec<_>) = kept.into_iter().map(|(_, name, line)| (line, name)).unzip();
     let left = folded.len();
-    for (i, f) in folded.iter().enumerate() {
-        let mut l = bare(f);
+    for (i, f) in folded.into_iter().enumerate() {
+        let mut l = bare(&f);
         let start = l.len();
         let room = start + (spare / (left - i)).min(NAMES);
         let mut shown = 0;
-        for n in &f.2 {
-            if l.len() + 1 + n.len() + if shown + 1 < f.1 { 4 } else { 0 } > room { break }
+        for n in f.names {
+            if l.len() + 1 + n.len() + if shown + 1 < f.count { 4 } else { 0 } > room { break }
             l.push(' ');
-            l.push_str(n);
-            names.push(n.clone());
+            l.push_str(&n);
+            names.push(n);
             shown += 1;
         }
-        if (shown < f.1 || f.3) && l.len() + 4 <= room { l.push_str(" …") }
+        if (shown < f.count || f.more) && l.len() + 4 <= room { l.push_str(" …") }
         spare -= l.len() - start;
         out.push(l);
     }

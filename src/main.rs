@@ -499,16 +499,24 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     // once never both show it.
     // On unless turned off: recall costs about 10 ms per prompt with the built in encoder.
     if mememory::setting("MEM_RECALL").is_none_or(|_| mememory::flag("MEM_RECALL")) {
-        let seen = session_file(session).with_extension("seen");
+        let mut seen = session_file(session).with_extension("seen");
         // An earlier build kept the marker as a file of shown ids, one per line; they move into the folder.
-        if let Ok(old) = std::fs::read_to_string(&seen).map(|t| t.lines().map(str::to_string).collect::<Vec<_>>()).inspect(|_| { let _ = std::fs::remove_file(&seen); }) {
+        if let Ok(old) = std::fs::read_to_string(&seen) {
+            let _ = std::fs::remove_file(&seen);
             let _ = std::fs::create_dir_all(&seen);
-            for id in old.iter().filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_hexdigit())) { let _ = std::fs::write(seen.join(id), ""); }
+            for id in old.lines().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+                seen.push(id);
+                let _ = std::fs::write(&seen, "");
+                seen.pop();
+            }
         }
         let _ = std::fs::create_dir_all(&seen);
         store.scopes = Some(scopes);
         let gap = mememory::setting("MEM_RECALL_GAP").and_then(|v| v.parse().ok()).unwrap_or(RECALL_GAP);
-        let fresh: Vec<_> = store.recall_peak(&prompt.chars().take(RECALL_CHARS).collect::<String>(), 6, gap).unwrap_or_default().into_iter()
+        let query = if prompt.len() <= RECALL_CHARS { prompt } else {
+            prompt.char_indices().nth(RECALL_CHARS).map_or(prompt, |(end, _)| &prompt[..end])
+        };
+        let fresh: Vec<_> = store.recall_peak(query, 6, gap).unwrap_or_default().into_iter()
             .filter(|(h, _)| std::fs::OpenOptions::new().write(true).create_new(true).open(seen.join(hex_id(h.id))).is_ok()).take(3).collect();
         if !fresh.is_empty() {
             store.note_use("recall", &fresh.iter().map(|(h, _)| h.id).collect::<Vec<_>>());

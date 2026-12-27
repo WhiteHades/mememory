@@ -1832,7 +1832,7 @@ impl Usage {
     fn lines(&self) -> Vec<String> {
         use std::{collections::BTreeMap, fmt::Write};
         let Some((first, _)) = self.days.keys().next() else { return Vec::new() };
-        let week = fmt_time(now() - 6 * 86_400)[..10].to_string();
+        let week = &fmt_time(now() - 6 * 86_400)[..10];
         let add = |sum: &mut [u64; 4], c: &[u64; 4]| { for (a, b) in sum.iter_mut().zip(c) { *a += b } };
         let (mut all, mut recent, mut counts) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         let mut out = vec![String::new(); 2];
@@ -1841,7 +1841,7 @@ impl Usage {
             let month = &day[..7];
             while let Some(((day, what), c)) = rows.next_if(|((d, _), _)| d.starts_with(month)) {
                 add(counts.entry(what.as_str()).or_default(), c);
-                if day.as_str() >= week.as_str() { add(recent.entry(what.as_str()).or_default(), c) }
+                if day.as_str() >= week { add(recent.entry(what.as_str()).or_default(), c) }
             }
             if rows.peek().is_none() && month == &first[..7] { all = counts; break }
             let mut line = String::with_capacity(11 + counts.len() * 12);

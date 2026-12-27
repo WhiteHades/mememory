@@ -1008,9 +1008,10 @@ impl Store {
         for k in kinds {
             // Count only visible rows. One more marks that the kind goes on.
             let (mut found, mut kept) = (stmt.query(params![k, t])?, 0);
+            let mut names = Vec::new();
             while let Some(r) = found.next()? {
                 if let Some(scopes) = &self.scopes && !in_scope(r.get_ref(3)?.as_str()?, scopes) { continue }
-                if budget.is_some() && kept == BRIEF_SCAN { groups.push((k.clone(), String::new())); remaining = 0; break }
+                if budget.is_some() && kept == BRIEF_SCAN { names.push(String::new()); remaining = 0; break }
                 let name: String = r.get(0)?;
                 let from = r.get(2)?;
                 let title = r.get_ref(1)?.as_str()?;
@@ -1020,13 +1021,14 @@ impl Store {
                     remaining = remaining.saturating_sub(line.len() + 1);
                     lines.push(line);
                 }
-                if budget.is_some() { groups.push((k.clone(), name)) }
+                if budget.is_some() { names.push(name) }
                 kept += 1;
                 if kept == 3 && k == "audit" { break }
             }
+            groups.push((k, names));
         }
         if budget.is_some() {
-            let names = groups.into_iter();
+            let names = groups.into_iter().flat_map(|(k, names)| names.into_iter().map(move |n| (k.clone(), n)));
             let mut rendered = lines.into_iter();
             lines = fit(names.map(|(k, n)| (k, n, rendered.next().unwrap_or_default())), max, |_, _, line| line);
         }

@@ -1323,7 +1323,7 @@ impl Store {
     /// Sync the folder and return the scoped session lines within the given byte budget.
     /// Reuse them while the signed head, settings and export files match.
     pub fn session_lines(&mut self, actor: &str, dir: Option<&Path>, scopes: &[String], tag: &str, bytes: Option<usize>) -> Result<(i64, Vec<String>)> {
-        let view = json!([scopes, tag, bytes, setting("MEM_INDEX_TOKENS")]);
+        let view = serde_json::to_vec(&(scopes, tag, bytes, setting("MEM_INDEX_TOKENS")))?;
         let mut location = Sha256::new();
         location.update(self.path.as_os_str().as_encoded_bytes());
         location.update([0]);
@@ -1375,11 +1375,11 @@ impl Store {
         Ok((seq, lines))
     }
 
-    fn start_snapshot(&self, dir: Option<&Path>, view: &Value) -> Result<(i64, String)> {
+    fn start_snapshot(&self, dir: Option<&Path>, view: &[u8]) -> Result<(i64, String)> {
         let (seq, mac): (i64, String) = self.conn.query_row("SELECT seq, hex(mac) FROM events ORDER BY seq DESC LIMIT 1",
             [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.unwrap_or_default();
         let mut hash = Sha256::new();
-        hash.update(view.to_string());
+        hash.update(view);
         hash.update(mac);
         hash.update(stamp(&fs::metadata(std::env::current_exe()?)?).to_string());
         if let Some(dir) = dir {

@@ -1050,6 +1050,7 @@ impl Store {
             if best.len() < end { best.push(candidate) }
             else if let Some(mut worst) = best.peek_mut() && candidate < *worst { *worst = candidate }
         }
+        if best.len() <= offset { return Ok(hits) }
         let mut by_id = snapshot.prepare_cached(&format!("SELECT {cols} FROM memories m WHERE m.id = ?"))?;
         Ok(best.into_sorted_vec().into_iter().skip(offset).map(|(_, id)| by_id.query_row([id], read_hit)).collect::<rusqlite::Result<_>>()?)
     }

@@ -737,30 +737,27 @@ fn serve(actor: &str, everywhere: bool) -> Result<()> {
             continue;
         };
         let Some(id) = req.get("id") else { continue }; // notifications need no reply
-        let result = match req["method"].as_str().unwrap_or("") {
-            "initialize" => Ok(json!({
+        match req["method"].as_str().unwrap_or("") {
+            "initialize" => writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": {
                 "protocolVersion": req["params"]["protocolVersion"].as_str().filter(|v| ["2025-06-18", "2025-03-26", "2024-11-05"].contains(v)).unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mem", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": "Shared local memory persists across sessions. Call mem_brief once, then mem_show as needed. Check live sources for changes since each entry's date. Save durable facts, decisions and audits. Update instead of duplicating."
-            })),
-            "ping" => Ok(json!({})),
-            "tools/list" => {
-                writeln!(out, r#"{{"id":{id},"jsonrpc":"2.0","result":{{"tools":{}}}}}"#, *catalog)?;
-                out.flush()?;
-                continue;
+            }})),
+            "ping" => writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": {}})),
+            "tools/list" => writeln!(out, r#"{{"id":{id},"jsonrpc":"2.0","result":{{"tools":{}}}}}"#, *catalog),
+            "tools/call" => {
+                let result = call(&mut store, actor, &req["params"]);
+                write!(out, r#"{{"id":{id},"jsonrpc":"2.0","result":{{"content":[{{"text":"#)?;
+                match &result {
+                    Ok(text) => serde_json::to_writer(&mut out, text)?,
+                    Err(e) => serde_json::to_writer(&mut out, &format_args!("error: {e:#}"))?,
+                }
+                let error = if result.is_err() { r#","isError":true"# } else { "" };
+                writeln!(out, r#","type":"text"}}]{error}}}}}"#)
             }
-            "tools/call" => Ok(match call(&mut store, actor, &req["params"]) {
-                Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
-                Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),
-            }),
-            m => Err(json!({"code": -32601, "message": format!("unknown method {m}")})),
-        };
-        let reply = match result {
-            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-            Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e}),
-        };
-        writeln!(out, "{reply}")?;
+            m => writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("unknown method {m}")}})),
+        }?;
         out.flush()?;
     }
     Ok(())

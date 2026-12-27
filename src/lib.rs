@@ -42,10 +42,9 @@ const EXPORT_KINDS: &[&str] = &["feedback", "user", "project", "reference"];
 const COMPRESS_OVER: usize = 192;
 
 fn secret_key(key: &str) -> bool {
-    ["password", "passwd", "passphrase", "secret", "token", "apikey", "api_key", "api-key",
-        "bearer", "authorization", "private_key", "private-key"].iter().any(|word| {
-        key.len() >= word.len() && key.as_bytes()[key.len() - word.len()..].eq_ignore_ascii_case(word.as_bytes())
-    })
+    let suffix = key.bytes().rev().filter(|b| !matches!(b, b'_' | b'-')).map(|b| b.to_ascii_lowercase());
+    ["password", "passwd", "passphrase", "secret", "token", "apikey", "bearer", "authorization",
+        "privatekey", "secretkey", "secretaccesskey"].iter().any(|word| suffix.clone().take(word.len()).eq(word.bytes().rev()))
 }
 
 /// Refuse likely credentials, including short values in explicit assignments and flags.
@@ -62,10 +61,24 @@ pub fn looks_secret(text: &str) -> bool {
         }
     }
     let mut words = text.split_whitespace();
+    let mut previous = "";
     while let Some(word) = words.next() {
         let word = word.trim_matches(['"', '\'', '`']);
-        if (word.eq_ignore_ascii_case("bearer") || word.starts_with("--") && secret_key(word))
-            && words.next().is_some() { return true }
+        if word.eq_ignore_ascii_case("bearer") {
+            let mut rest = words.clone();
+            if let Some(value) = rest.next()
+                && !(value == "of" && rest.next().is_some_and(|w| w.starts_with(char::is_alphabetic))) { return true }
+        } else if word.starts_with('-') {
+            let next = words.clone().next();
+            if word.starts_with("--") && secret_key(word) && let Some(value) = next
+                && !(previous.eq_ignore_ascii_case("the") && matches!(value, "flag" | "option")) { return true }
+            let login = match word {
+                "-u" | "--user" => next,
+                _ => word.strip_prefix("-u").or_else(|| word.strip_prefix("--user=")),
+            };
+            if login.is_some_and(|s| s.split_once(':').is_some_and(|(_, pass)| !pass.starts_with("//"))) { return true }
+        }
+        previous = word;
         if word.len() >= 32 && word.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
             t.len() >= 32 && t.bytes().any(|b| b.is_ascii_uppercase()) && t.bytes().any(|b| b.is_ascii_lowercase()) && t.bytes().any(|b| b.is_ascii_digit())
         }) { return true }

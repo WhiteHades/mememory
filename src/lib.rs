@@ -1669,16 +1669,15 @@ impl Store {
         }
     }
 
-    /// Sealed logs, oldest first: `<db>.usage.<nanoseconds>-<pid>`, each name used once, regular files only.
+    /// Regular sealed logs, oldest first. Each `<db>.usage.<nanoseconds>-<pid>` is unique. Earlier builds used `<db>.usage.old`.
     fn usage_segments(&self) -> Result<Vec<(String, PathBuf)>> {
         let base = format!("{}.usage.", self.path.file_name().unwrap_or_default().to_string_lossy());
-        let dir = folder(&self.path);
-        let mut out: Vec<(String, PathBuf)> = fs::read_dir(dir)?.flatten().filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
+        let mut out: Vec<_> = fs::read_dir(folder(&self.path))?.flatten().filter_map(|e| {
+            let file = e.file_name();
+            let name = file.to_string_lossy();
             let seg = name.strip_prefix(&base)?;
-            // `old` is the one sealed name an earlier build used; a fold it left unfinished still counts.
-            ((seg == "old" || seg.starts_with(|c: char| c.is_ascii_digit()) && seg.chars().all(|c| c.is_ascii_digit() || c == '-')) && e.file_type().ok()?.is_file())
-                .then(|| (seg.to_string(), e.path()))
+            let numbered = seg.as_bytes().first()?.is_ascii_digit() && seg.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+            ((numbered || seg == "old") && e.file_type().ok()?.is_file()).then(|| (seg.to_string(), e.path()))
         }).collect();
         out.sort();
         Ok(out)

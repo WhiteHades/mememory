@@ -354,8 +354,10 @@ fn project_path(key: &str) -> Option<PathBuf> {
         if parts.is_empty() { return Some(base) }
         for take in 1..=parts.len() {
             let joined = parts[..take].join("-");
-            for name in [joined.clone(), format!(".{joined}"), joined.replace('-', "_"), joined.replace('-', ".")] {
-                let next = base.join(&name);
+            let dotted = format!(".{joined}");
+            let variants = (take > 1).then(|| [joined.replace('-', "_"), joined.replace('-', ".")]);
+            for name in [joined, dotted].into_iter().chain(variants.into_iter().flatten()) {
+                let next = base.join(name);
                 if next.is_dir() && let Some(p) = walk(next, &parts[take..]) { return Some(p) }
             }
         }

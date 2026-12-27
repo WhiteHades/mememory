@@ -458,7 +458,10 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
         let _ = std::fs::create_dir_all(&seen);
         store.scopes = Some(scopes);
         let gap = mememory::setting("MEM_RECALL_GAP").and_then(|v| v.parse().ok()).unwrap_or(RECALL_GAP);
-        let fresh: Vec<_> = store.recall_peak(&prompt.chars().take(RECALL_CHARS).collect::<String>(), 6, gap).unwrap_or_default().into_iter()
+        let query = if prompt.len() <= RECALL_CHARS { prompt } else {
+            prompt.char_indices().nth(RECALL_CHARS).map_or(prompt, |(end, _)| &prompt[..end])
+        };
+        let fresh: Vec<_> = store.recall_peak(query, 6, gap).unwrap_or_default().into_iter()
             .filter(|(h, _)| std::fs::OpenOptions::new().write(true).create_new(true).open(seen.join(hex_id(h.id))).is_ok()).take(3).collect();
         if !fresh.is_empty() {
             store.note_use("recall", &fresh.iter().map(|(h, _)| h.id).collect::<Vec<_>>());

@@ -179,17 +179,25 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn hit_json(h: &Hit) -> Value {
-    json!({"id": hex_id(h.id), "name": h.name, "kind": h.kind, "title": h.title, "tags": h.tags, "current": h.valid_to.is_none(),
-        "valid_from": fmt_time(h.valid_from), "valid_to": h.valid_to.map(fmt_time)})
-}
 fn print_hits_json(hits: &[Hit]) {
     let mut row = Vec::new();
     print!("[");
     for (i, h) in hits.iter().enumerate() {
         row.clear();
         if i != 0 { row.push(b',') }
-        serde_json::to_writer(&mut row, &hit_json(h)).unwrap();
+        write!(row, r#"{{"current":{}"#, h.valid_to.is_none()).unwrap();
+        let mut field = |key: &str, value: Option<&str>| {
+            write!(row, r#","{key}":"#).unwrap();
+            serde_json::to_writer(&mut row, &value).unwrap();
+        };
+        field("id", Some(&hex_id(h.id)));
+        field("kind", Some(&h.kind));
+        field("name", h.name.as_deref());
+        field("tags", Some(&h.tags));
+        field("title", Some(&h.title));
+        field("valid_from", Some(&fmt_time(h.valid_from)));
+        field("valid_to", h.valid_to.map(fmt_time).as_deref());
+        row.push(b'}');
         print!("{}", std::str::from_utf8(&row).unwrap());
     }
     println!("]");

@@ -2213,11 +2213,11 @@ pub fn parse_time(s: &str) -> Result<i64> {
         2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
         2 => 28,
         4 | 6 | 9 | 11 => 30,
-        _ => 31,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
     };
-    ensure!((1..=12).contains(&m) && (1..=last_day).contains(&d) && hh < 24 && mm < 60 && ss < 60, "{s} is not a real date");
-    let days = days_from_civil(y, m, d);
-    Ok(days * 86_400 + hh * 3600 + mm * 60 + ss)
+    ensure!((1..=last_day).contains(&d) && hh < 24 && mm < 60 && ss < 60, "{s} is not a real date");
+    Ok(days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
 fn split_frontmatter(text: &str) -> Option<(&str, &str)> {

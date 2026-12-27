@@ -1395,11 +1395,10 @@ impl Store {
         for path in &entries {
             let text = fs::read_to_string(path)?;
             let Some((front, body)) = split_frontmatter(&text) else { continue };
-            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(yaml_unstr));
-            let name = get("name").unwrap_or_else(|| path.file_stem().unwrap().to_string_lossy().into_owned());
+            let name = front_value(front, "name").unwrap_or_else(|| path.file_stem().unwrap().to_string_lossy().into_owned());
             if self.resolve(&name).is_ok() { continue }
-            let kind = get("type").unwrap_or_else(|| "reference".into());
-            let (_, created) = self.add(actor, Fields { kind: Some(kind.clone()), title: get("description").or(Some(name.clone())), body: Some(body.trim().to_string()),
+            let kind = front_value(front, "type").unwrap_or_else(|| "reference".into());
+            let (_, created) = self.add(actor, Fields { kind: Some(kind.clone()), title: Some(front_value(front, "description").unwrap_or_else(|| name.clone())), body: Some(body.trim().to_string()),
                 name: Some(name.clone()), source: Some(format!("~/{}", path.strip_prefix(home()).unwrap_or(path).display())), tags: vec![kind], ..Default::default() })?;
             n += usize::from(created);
             pending.extend(wiki_links(body).into_iter().map(|t| (name.clone(), t)));

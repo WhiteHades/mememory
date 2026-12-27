@@ -445,7 +445,7 @@ impl Store {
             None if last == 0 => write_private(&anchor, format!("0 {GENESIS}\n").as_bytes(), true)?,
             None => {}
         }
-        let drained = Self::drain_into(&tx, &key, &queues)?;
+        let drained = Self::drain_into(&tx, &key, last, &queues)?;
         let signed = if let Some((op, body)) = plan(&tx)? {
             let at = now();
             let (s, head) = append(&tx, &key, actor, op, &body, at)?;
@@ -491,7 +491,7 @@ impl Store {
 
     /// Append the queued events in time order. Skip a signed event left in the queue after a crash.
     /// Return the files to remove after commit.
-    fn drain_into(tx: &Connection, key: &[u8], queues: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    fn drain_into(tx: &Connection, key: &[u8], before: i64, queues: &[PathBuf]) -> Result<Vec<PathBuf>> {
         let mut dirs = Vec::new();
         let mut files = Vec::new();
         for dir in queues {
@@ -509,7 +509,6 @@ impl Store {
             dirs.push(dir);
         }
         files.sort_unstable();
-        let before: i64 = tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))?;
         let mut out = Vec::new();
         for (_, name, file) in files {
             // A file that cannot be read now waits in place for a later drain.

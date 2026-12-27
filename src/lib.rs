@@ -38,25 +38,48 @@ CREATE VIRTUAL TABLE fts_events USING fts5(title, body, tags, name, content='', 
 const SECRET_MARKERS: &[&str] = &[
     "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "sk-ant-", "sk-proj-", "xoxb-", "xoxp-", "hf_", "AKIA", "-----BEGIN",
 ];
-const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "bearer"];
 const EXPORT_KINDS: &[&str] = &["feedback", "user", "project", "reference"];
 const COMPRESS_OVER: usize = 192;
 
-/// Text that looks like a credential: a known token prefix, `password=x`-style
-/// assignments, or a long mixed case alphanumeric run.
+fn secret_key(key: &str) -> bool {
+    ["password", "passwd", "passphrase", "secret", "token", "apikey", "api_key", "api-key",
+        "bearer", "authorization", "private_key", "private-key"].iter().any(|word| {
+        key.len() >= word.len() && key.as_bytes()[key.len() - word.len()..].eq_ignore_ascii_case(word.as_bytes())
+    })
+}
+
+/// Refuse likely credentials, including short values in explicit assignments and flags.
 pub fn looks_secret(text: &str) -> bool {
+    if text.len() < 3 { return false }
     if SECRET_MARKERS.iter().any(|m| text.contains(m)) { return true }
-    let lower = text.to_lowercase();
-    for w in SECRET_WORDS {
-        for (i, _) in lower.match_indices(w) {
-            let rest = lower[i + w.len()..].trim_start_matches(['"', '\'', ' ']);
-            if let Some(v) = rest.strip_prefix(['=', ':'])
-                && v.trim_start().chars().take_while(|c| !c.is_whitespace()).count() >= 6 { return true }
+    for (i, sep) in text.match_indices(['=', ':']) {
+        let key = text[..i].trim_end().trim_end_matches(['"', '\'']);
+        let value = &text[i + 1..];
+        if secret_key(key) && !value.trim_start().is_empty() { return true }
+        if sep == ":" && let Some(url) = value.strip_prefix("//") {
+            let authority = url.split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#')).next().unwrap();
+            if authority.rsplit_once('@').is_some_and(|(login, _)| login.contains(':')) { return true }
         }
     }
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
-        t.len() >= 32 && t.chars().any(|c| c.is_ascii_uppercase()) && t.chars().any(|c| c.is_ascii_lowercase()) && t.chars().any(|c| c.is_ascii_digit())
-    })
+    let mut words = text.split_whitespace();
+    while let Some(word) = words.next() {
+        let word = word.trim_matches(['"', '\'', '`']);
+        if (word.eq_ignore_ascii_case("bearer") || word.starts_with("--") && secret_key(word))
+            && words.next().is_some() { return true }
+        if word.len() >= 32 && word.split(|c: char| !(c.is_ascii_alphanumeric() || "+_".contains(c))).any(|t| {
+            t.len() >= 32 && t.bytes().any(|b| b.is_ascii_uppercase()) && t.bytes().any(|b| b.is_ascii_lowercase()) && t.bytes().any(|b| b.is_ascii_digit())
+        }) { return true }
+    }
+    false
+}
+
+fn queued_secret(value: &Value) -> bool {
+    match value {
+        Value::String(s) => looks_secret(s),
+        Value::Array(items) => items.iter().any(queued_secret),
+        Value::Object(fields) => fields.iter().any(|(key, v)| secret_key(key) || looks_secret(key) || queued_secret(v)),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Default, Debug)]
@@ -450,7 +473,7 @@ impl Store {
     /// A file lock spans commit and anchor publication, so anchors are written in order, and
     /// a database older than the anchor (restored from a copy) refuses further writes.
     fn commit(&mut self, actor: &str, plan: impl FnOnce(&Connection) -> Result<Option<(&'static str, Value)>>) -> Result<Option<i64>> {
-        ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
+        ensure!(valid_word(actor), "actor names use letters, digits, dot, dash or underscore");
         let key = self.key()?;
         let anchor = self.anchor_path();
         let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(anchor.with_extension("lock"))?;
@@ -494,7 +517,7 @@ impl Store {
     /// with its time kept, in the same transaction as the next write or session start. A file is
     /// written under a dot name and renamed, so a reader never sees half of it.
     pub fn spool(&self, actor: &str, f: Fields) -> Result<()> {
-        ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
+        ensure!(valid_word(actor), "actor names use letters, digits, dot, dash or underscore");
         let rec = record(&self.conn, f)?;
         let dir = self.queue_dir(&self.canonical_path);
         // A queue reached through a link could be another store's; the caller writes directly instead.
@@ -547,9 +570,10 @@ impl Store {
                 out.push(file);
                 continue;
             }
-            // A queued event that does not parse is set aside under a hidden name, never over another file.
+            // Quarantine malformed events and credentials missed by older writers.
             let parsed = serde_json::from_slice::<Value>(&bytes).ok()
-                .filter(|v| v["rec"]["kind"] == "event" && v["actor"].as_str().is_some_and(valid_word) && v["rec"]["id"].is_i64() && v["at"].is_i64());
+                .filter(|v| v["rec"]["kind"] == "event" && v["actor"].as_str().is_some_and(valid_word)
+                    && v["rec"]["id"].is_i64() && v["at"].is_i64() && !queued_secret(&v["rec"]));
             let Some(mut v) = parsed else {
                 if fs::hard_link(&file, file.with_file_name(format!(".bad-{}", name.to_string_lossy()))).is_ok() { let _ = fs::remove_file(&file); }
                 continue;
@@ -1932,7 +1956,7 @@ fn record(conn: &Connection, f: Fields) -> Result<Value> {
     tags.retain(|t| !t.is_empty());
     ensure!(tags.iter().all(|t| valid_word(t)), "tags use letters, digits, dot, dash or underscore");
     if let Some(n) = &f.name { ensure!(valid_word(n) && !n.eq_ignore_ascii_case("memory"), "names use letters, digits, dot, dash or underscore, and MEMORY is reserved") }
-    for text in [Some(&title), Some(&body), f.source.as_ref(), f.name.as_ref()].into_iter().flatten() {
+    for text in [Some(&title), Some(&body), f.source.as_ref()].into_iter().flatten() {
         ensure!(!looks_secret(text), "refusing to store text that looks like a secret");
     }
     let mut seed = format!("{kind}\0{title}\0{body}");

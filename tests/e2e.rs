@@ -105,8 +105,11 @@ fn end_to_end() {
     assert!(!ok(&dir, &["search", "deploy"]).contains(&a), "superseded version hidden by default");
     assert!(ok(&dir, &["search", "--everywhere", "deploy", "-n", "2305843009213693952"]).contains("deploy"), "a huge limit still searches");
 
-    let (good, text) = mem(&dir, &["add", "--kind", "reference", "--title", "token", "--body", "ghp_abcdefabcdefabcdef"]);
-    assert!(!good && text.contains("secret"), "secrets refused");
+    assert!(!mememory::looks_secret("token is invalid"));
+    for body in ["ghp_abcdefabcdefabcdef", r#"{"API_KEY":"x"}"#, "login --access-token x", "Bearer 7", "https://u:p@example.org"] {
+        let (good, text) = mem(&dir, &["add", "--kind", "reference", "--title", "token", "--body", body]);
+        assert!(!good && text.contains("secret"), "secrets refused");
+    }
 
     ok(&dir, &["tag", "status-update", "team"]);
     // Concurrent writers queue on the write lock: one current version survives and the log verifies.
@@ -360,6 +363,9 @@ fn isolated_start() {
             std::fs::write(spool.join(queued(file)), event.to_string()).unwrap();
             if round == 0 && file == 3 {
                 let mut invalid = event;
+                invalid["rec"]["source"] = "password=x".into();
+                std::fs::write(spool.join(queued(0)), invalid.to_string()).unwrap();
+                invalid["rec"].as_object_mut().unwrap().remove("source");
                 invalid["at"] = serde_json::Value::Null;
                 std::fs::write(spool.join(queued(4)), invalid.to_string()).unwrap();
             }
@@ -367,7 +373,8 @@ fn isolated_start() {
         assert_eq!(ok(&dir, &later).trim(), if round == 0 { "ae4f929e6eac" } else { "ae4f929e6eac (exists)" });
         assert_eq!(ok(&dir, &["search", "--kind", "event", "repeat"]).lines().count(), 2);
         assert!(spool.join(format!(".bad-{}", queued(4))).is_file());
-        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 1);
+        assert!(spool.join(format!(".bad-{}", queued(0))).is_file());
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 2);
         assert!(ok(&dir, &["verify"]).starts_with("ok: 5 events"));
     }
     assert_eq!(ok(&dir, &later).trim(), "ae4f929e6eac (exists)");

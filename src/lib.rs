@@ -1249,10 +1249,9 @@ impl Store {
                 if seen.is_some() && text.trim().is_empty() { rewrite.insert(file); } else { keep.insert(file); }
                 continue
             };
-            let get = |k: &str| front.lines().find_map(|l| l.trim().strip_prefix(&format!("{k}:")).map(yaml_unstr));
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-            let name = get("name").filter(|n| valid_word(n)).unwrap_or(stem);
-            let (title, body) = (get("description").unwrap_or_else(|| name.clone()), body.trim().to_string());
+            let name = front_value(front, "name").filter(|n| valid_word(n)).unwrap_or(stem);
+            let (title, body) = (front_value(front, "description").unwrap_or_else(|| name.clone()), body.trim().to_string());
             if looks_secret(&title) || looks_secret(&body) { keep.insert(file); continue }
             let current = self.conn.prepare_cached("SELECT id, title, seq, tags FROM memories WHERE name=?1 AND valid_to IS NULL")?
                 .query_row([&name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))).optional()?;
@@ -1274,12 +1273,12 @@ impl Store {
                         let Some(tag) = scope_tag else { keep.insert(file); continue };
                         let renamed = format!("{tag}-{name}");
                         if self.resolve(&renamed).is_ok() { keep.insert(file); continue }
-                        let kind = get("type").unwrap_or_else(|| "reference".into());
+                        let kind = front_value(front, "type").unwrap_or_else(|| "reference".into());
                         self.add(actor, Fields { kind: Some(kind.clone()), title: Some(title), body: Some(body), name: Some(renamed), tags: vec![kind, format!("in-{tag}")], ..Default::default() })?;
                     }
                 }
                 None => {
-                    let kind = get("type").filter(|k| valid_word(k)).unwrap_or_else(|| "reference".into());
+                    let kind = front_value(front, "type").filter(|k| valid_word(k)).unwrap_or_else(|| "reference".into());
                     let mut tags = vec![kind.clone()];
                     if let Some(t) = scope_tag { tags.push(format!("in-{t}")) }
                     self.add(actor, Fields { kind: Some(kind), title: Some(title), body: Some(body), name: Some(name), tags, ..Default::default() })?;
@@ -1981,6 +1980,10 @@ fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
     let rest = text.strip_prefix("---\n")?;
     let end = rest.find("\n---")?;
     Some((&rest[..end], rest[end + 4..].trim_start_matches('\n')))
+}
+
+fn front_value(front: &str, key: &str) -> Option<String> {
+    front.lines().find_map(|line| line.trim_start().strip_prefix(key)?.strip_prefix(':').map(yaml_unstr))
 }
 
 fn wiki_links(body: &str) -> Vec<String> {

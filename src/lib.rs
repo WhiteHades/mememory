@@ -1012,13 +1012,22 @@ impl Store {
         };
         // Stemming already joins forms of a word, so only the last word, the one still being typed, matches as a
         // prefix: a short earlier word such as "read" would otherwise expand to most of the store's terms.
-        let mut words: Vec<String> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| format!("\"{w}\"")).collect();
-        if let Some(last) = words.last_mut() { last.push('*') }
-        if words.is_empty() {
+        let mut words = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+        let first = words.next();
+        if first.is_none() {
             // Facts: read the small partial index, then sort; events: walk the seq index newest first.
             let order = if ranged { "m.valid_from DESC, m.seq" } else if kind == Some("event") || history.dated() { "m.seq" } else { "+m.seq" };
             return run(&format!("SELECT {cols} FROM memories m WHERE {filter} ORDER BY {order} DESC"), None).map(|page| page.0);
+        };
+        let first = first.unwrap_or_default();
+        let mut matched = String::with_capacity(first.len() + 3);
+        matched.push('"');
+        matched.push_str(first);
+        for word in words {
+            matched.push_str("\" \"");
+            matched.push_str(word);
         }
+        matched.push_str("\"*");
         // Auto-logged events have their own index, so a growing log never slows fact search.
         let t = if kind == Some("event") { "fts_events" } else { "fts" };
         // Rank inside the index first and look up only the best `pool`: a common word matches most memories, and
@@ -1028,7 +1037,6 @@ impl Store {
         let rank = format!("bm25({t}, 4.0, 1.0, 2.0, 3.0)");
         // A memory the filter turns away comes back as a row of nulls, so one pass both fills the hits and counts the
         // pool: a pool that was not full held every match.
-        let matched = words.join(" ");
         let (mut hits, seen, mut skipped) = run(&format!("WITH f AS MATERIALIZED (SELECT rowid AS id, {rank} AS r FROM {t} WHERE {t} MATCH ? ORDER BY r, id LIMIT {pool})
              SELECT {cols} FROM f LEFT JOIN memories m ON m.id = f.id AND {filter} ORDER BY f.r, f.id"), Some(&matched))?;
         if hits.len() < limit && seen == pool {

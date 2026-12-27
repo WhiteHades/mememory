@@ -882,14 +882,19 @@ impl Store {
             tx.commit()?;
         }
         // `+kind` keeps SQLite on the seq index, so only the new part of the log is read.
-        let rows: Vec<(i64, String, i64)> = self.conn.prepare_cached(
+        // Snapshot the work once. Validate titles before writing, but read them with each body from the
+        // immutable event so only one batch of text stays in memory.
+        let rows: Vec<(i64, i64)> = self.conn.prepare_cached(
             "SELECT id, title, seq FROM memories WHERE seq > ?1 AND valid_to IS NULL AND +kind != 'event' AND id NOT IN (SELECT id FROM vectors) ORDER BY seq LIMIT ?2")?
-            .query_map(params![done, i64::try_from(limit).unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-        // Batches of 256 keep a cold cache from holding every text and vector at once. Embedding runs outside the
-        // vector lock; storing a batch holds it.
+            .query_map(params![done, i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+                r.get_ref(1)?.as_str()?;
+                Ok((r.get(0)?, r.get(2)?))
+            })?.collect::<rusqlite::Result<_>>()?;
         for batch in rows.chunks(256) {
-            let texts = batch.iter().map(|(id, title, seq)| Ok(format!("{title}\n{}", memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or(""))))
-                .collect::<Result<Vec<String>>>()?;
+            let texts = batch.iter().map(|&(id, seq)| {
+                let rec = memory_record(&self.conn, id, seq)?;
+                Ok(format!("{}\n{}", rec["title"].as_str().unwrap_or(""), rec["body"].as_str().unwrap_or("")))
+            }).collect::<Result<Vec<String>>>()?;
             let vecs = self.embedder().context("the meaning search model is not installed; run mememory doctor --fix")?.documents(&texts)?;
             let _lock = self.vec_lock()?;
             // Only a dense file that matches the table is extended; any other stays stale until a full sync.
@@ -899,7 +904,7 @@ impl Store {
             // A sync running at the same time may have embedded some already, so only rows inserted here count. Any
             // other error stops the sync before its checkpoint moves past the memory.
             let mut buf = Vec::new();
-            for ((id, _, _), v) in batch.iter().zip(vecs) {
+            for ((id, _), v) in batch.iter().zip(vecs) {
                 let v = semantic::to_blob(&v);
                 if tx.execute("INSERT OR IGNORE INTO vectors(id, v) VALUES (?1, ?2)", params![id, v])? == 1 { buf.extend(id.to_le_bytes()); buf.extend(v) }
             }
@@ -916,7 +921,7 @@ impl Store {
         if full { let _lock = self.vec_lock()?; self.vec_rebuild()? }
         // The checkpoint only moves forward, so a slow sync that ends late cannot undo a newer one. A sync cut
         // short by `limit` stops it at the last memory embedded, so the next one continues from there.
-        let reached = if rows.len() == limit { rows.last().map_or(head, |r| r.2) } else { head };
+        let reached = if rows.len() == limit { rows.last().map_or(head, |r| r.1) } else { head };
         self.conn.execute("INSERT INTO vector_state(k, v) VALUES ('seq', ?1) ON CONFLICT(k) DO UPDATE SET v = max(v, excluded.v)", [reached])?;
         Ok(rows.len())
     }

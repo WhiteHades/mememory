@@ -110,10 +110,17 @@ impl Embedder {
         let this = &*self;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(texts.len().max(1));
         let chunk = texts.len().div_ceil(threads).max(1);
+        let mut vectors = vec![Vec::new(); texts.len()];
         std::thread::scope(|s| {
-            let parts: Vec<_> = texts.chunks(chunk).map(|c| s.spawn(move || c.iter().map(|t| this.embed(t, 1)).collect::<Result<Vec<_>>>())).collect();
-            parts.into_iter().map(|p| p.join().map_err(|_| anyhow::anyhow!("an embedding thread failed"))?).collect::<Result<Vec<_>>>().map(|v| v.concat())
-        })
+            let workers: Vec<_> = texts.chunks(chunk).zip(vectors.chunks_mut(chunk)).map(|(batch, out)| {
+                s.spawn(move || -> Result<()> {
+                    for (text, slot) in batch.iter().zip(out) { *slot = this.embed(text, 1)? }
+                    Ok(())
+                })
+            }).collect();
+            workers.into_iter().map(|worker| worker.join().map_err(|_| anyhow::anyhow!("an embedding thread failed"))?).collect::<Result<Vec<_>>>()
+        })?;
+        Ok(vectors)
     }
 
     /// Widen every weight to 16 bits once (about 22 MB), so a long running process skips that step per text.

@@ -1062,7 +1062,11 @@ impl Store {
         let (mut history, mut cur) = (Vec::new(), id);
         while let Some((p, pvf, pvt)) = self.conn.prepare_cached("SELECT id, valid_from, valid_to FROM memories WHERE superseded_by=?1")?
             .query_row([cur], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))).optional()? {
-            history.push(json!({"id": hex_id(p), "valid_from": fmt_time(pvf), "valid_to": pvt.map(fmt_time)}));
+            let mut previous = json!({});
+            previous["id"] = hex_id(p).into();
+            previous["valid_from"] = fmt_time(pvf).into();
+            previous["valid_to"] = pvt.map(fmt_time).into();
+            history.push(previous);
             cur = p;
         }
         let mut out = json!({});

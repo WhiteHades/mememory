@@ -1638,18 +1638,23 @@ impl Usage {
     /// Use per day up to today, oldest first, at least the last 30 days, idle days as zero: (day, times any
     /// action ran). Empty before the first use.
     fn per_day(&self) -> Result<DayCounts> {
-        let mut per: std::collections::BTreeMap<&str, u64> = Default::default();
-        // A damaged totals line with an impossible date is left out, never the rest.
-        for ((day, _), c) in self.days.iter().filter(|((day, _), _)| parse_time(day).is_ok()) { *per.entry(day.as_str()).or_default() += c[0] }
-        let Some((&first, _)) = per.first_key_value() else { return Ok(Vec::new()) };
+        let Some(first) = self.days.keys().find_map(|(day, _)| parse_time(day).ok()) else { return Ok(Vec::new()) };
         let end = parse_time(&fmt_time(now())[..10])?;
-        let mut at = parse_time(first)?.min(end - 29 * 86_400);
+        let mut at = first.min(end - 29 * 86_400);
         let mut out = Vec::new();
-        while at <= end {
-            let day = fmt_time(at)[..10].to_string();
-            out.push((day.clone(), per.get(day.as_str()).copied().unwrap_or(0)));
-            at += 86_400;
+        let idle = |from, to| (from..to).step_by(86_400).map(|t| (fmt_time(t)[..10].to_string(), 0)).collect::<Vec<_>>();
+        let mut rows = self.days.iter().peekable();
+        while let Some(((day, _), c)) = rows.next() {
+            let Ok(date) = parse_time(day) else { continue };
+            let mut count = c[0];
+            while let Some((_, c)) = rows.next_if(|((d, _), _)| d == day) { count += c[0] }
+            if date <= end {
+                out.extend(idle(at, date));
+                out.push((day.clone(), count));
+                at = date + 86_400;
+            }
         }
+        out.extend(idle(at, end + 86_400));
         Ok(out)
     }
     /// Rows that do not parse are skipped, so a damaged file loses those counts, never the rest.

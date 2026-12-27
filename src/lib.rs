@@ -1753,8 +1753,10 @@ fn memory_record(conn: &Connection, id: i64, seq: i64) -> Result<Value> {
     let mut stmt = conn.prepare_cached("SELECT op, body FROM events WHERE seq=?1")?;
     let mut rows = stmt.query([seq])?;
     let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    let op = row.get_ref(0)?.as_str()?;
-    let mut v: Value = serde_json::from_slice(&unpack(row.get_ref(1)?.as_blob()?)?)?;
+    let op: String = row.get(0)?;
+    let data = row.get_ref(1)?;
+    let bytes = data.as_blob().map_err(|_| rusqlite::Error::InvalidColumnType(1, "body".into(), data.data_type()))?;
+    let mut v: Value = serde_json::from_slice(&unpack(bytes)?)?;
     let rec = if op == "supersede" { v.get_mut("new").map(Value::take).unwrap_or_default() } else { v };
     ensure!(rec["id"].as_i64() == Some(id), "event {seq} does not hold memory {}", hex_id(id));
     Ok(rec)

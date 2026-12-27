@@ -2106,7 +2106,8 @@ pub fn clip(s: &str, max: usize) -> String {
     if s.len() <= max || (s.len() <= 400 && s.chars().count() <= max) { return s.to_string() }
     let Some((end, _)) = s.char_indices().nth(max) else { return s.to_string() };
     let cut = &s[..end];
-    format!("{}…", cut.rsplit_once(' ').map_or(cut, |(a, _)| a).trim_end_matches([',', ';', ':']))
+    let word = cut.rsplit_once(' ').map_or(cut, |(a, _)| a);
+    [word.trim_end_matches([',', ';', ':']), "…"].concat()
 }
 
 impl Store {

@@ -915,9 +915,20 @@ impl Store {
         let mut hits = Vec::new();
         for (s, id) in best {
             if hits.len() == k { break }
-            let Some(h) = stmt.query_row([id], read_hit).optional()? else { continue };
-            let wanted = kind.is_none_or(|k| h.kind == k) && tag.is_none_or(|t| h.tags.split(' ').any(|x| x == t));
-            if wanted && self.scopes.as_deref().is_none_or(|sc| in_scope(&h.tags, sc)) { hits.push((h, s)) }
+            let mut rows = stmt.query([id])?;
+            let Some(r) = rows.next()? else { continue };
+            // Validate even rejected rows. Let read_hit report the original column error on bad text.
+            let id = r.get(0)?;
+            let hit = match (r.get_ref(1)?.as_str_or_null(), r.get_ref(2)?.as_str(), r.get_ref(3)?.as_str(), r.get_ref(4)?.as_str()) {
+                (Ok(name), Ok(actual), Ok(title), Ok(tags)) => {
+                    let valid_from = r.get(6)?;
+                    if kind.is_some_and(|k| actual != k) || tag.is_some_and(|t| !tags.split(' ').any(|x| x == t))
+                        || self.scopes.as_deref().is_some_and(|sc| !in_scope(tags, sc)) { continue }
+                    Hit { id, name: name.map(str::to_owned), kind: actual.into(), title: title.into(), tags: tags.into(), valid_to: None, valid_from }
+                }
+                _ => read_hit(r)?,
+            };
+            hits.push((hit, s));
         }
         Ok(hits)
     }

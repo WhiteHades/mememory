@@ -1013,13 +1013,11 @@ impl Store {
         // Stemming already joins forms of a word, so only the last word, the one still being typed, matches as a
         // prefix: a short earlier word such as "read" would otherwise expand to most of the store's terms.
         let mut words = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
-        let first = words.next();
-        if first.is_none() {
+        let Some(first) = words.next() else {
             // Facts: read the small partial index, then sort; events: walk the seq index newest first.
             let order = if ranged { "m.valid_from DESC, m.seq" } else if kind == Some("event") || history.dated() { "m.seq" } else { "+m.seq" };
             return run(&format!("SELECT {cols} FROM memories m WHERE {filter} ORDER BY {order} DESC"), None).map(|page| page.0);
         };
-        let first = first.unwrap_or_default();
         let mut matched = String::with_capacity(first.len() + 3);
         matched.push('"');
         matched.push_str(first);

@@ -1860,8 +1860,13 @@ impl Usage {
                 write!(label, "{w} {n}").unwrap();
                 if memories > 0 { write!(label, " ({memories} memories)").unwrap() }
             }
-            let opened = ["recall", "search"].iter().filter_map(|w| s.get(w).filter(|c| c[2] > 0).map(|c| format!("{w} {} of {} opened ({:.0}%)", c[3], c[2], 100.0 * c[3] as f64 / c[2] as f64))).collect::<Vec<_>>();
-            if !opened.is_empty() { label += "; "; label += &opened.join(", ") }
+            let mut sep = "; ";
+            for w in ["recall", "search"] {
+                if let Some(&[_, _, shown, opened]) = s.get(w) && shown > 0 {
+                    write!(label, "{sep}{w} {opened} of {shown} opened ({:.0}%)", 100.0 * opened as f64 / shown as f64).unwrap();
+                    sep = ", ";
+                }
+            }
             label
         };
         out[0] = line(format!("usage since {first}"), &all);

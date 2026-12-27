@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use mememory::{Fields, History, Hit, Store, fmt_time, esc, hex_id, label, looks_secret};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -191,32 +192,37 @@ fn validity(from: &str, to: Option<&str>) -> String {
 }
 
 fn hits_text(hits: &[Hit], dated: bool) -> String {
-    hits.iter().map(|h| {
-        let tags = if h.tags.is_empty() { String::new() } else { format!("  [{}]", h.tags.replace(' ', ", ")) };
-        let dates = if dated {
-            format!("  ({})", validity(&fmt_time(h.valid_from), h.valid_to.map(fmt_time).as_deref()))
-        } else { String::new() };
-        let name = h.name.as_deref().map(|n| format!("{n}: ")).unwrap_or_default();
-        format!("{}  {:<9} {name}{}{tags}{dates}\n", hex_id(h.id), h.kind, h.title)
-    }).collect()
+    let mut out = String::new();
+    for h in hits {
+        write!(out, "{}  {:<9} ", hex_id(h.id), h.kind).unwrap();
+        if let Some(name) = &h.name { write!(out, "{name}: ").unwrap() }
+        out += &h.title;
+        if !h.tags.is_empty() { write!(out, "  [{}]", h.tags.replace(' ', ", ")).unwrap() }
+        if dated { write!(out, "  ({})", validity(&fmt_time(h.valid_from), h.valid_to.map(fmt_time).as_deref())).unwrap() }
+        out.push('\n');
+    }
+    out
 }
 
 fn show_text(v: &Value) -> String {
-    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-    let mut out = format!("{}  {}  {}\n", s("id"), s("kind"), s("title"));
-    if !s("name").is_empty() { out += &format!("name:    {}\n", s("name")) }
-    out += &format!("valid:   {}\n", validity(&s("valid_from"), v["valid_to"].as_str()));
-    if !s("source").is_empty() { out += &format!("source:  {}\n", s("source")) }
-    out += &format!("actor:   {} at {}\n", s("actor"), s("created_at"));
-    if !s("tags").is_empty() { out += &format!("tags:    {}\n", s("tags").replace(' ', ", ")) }
+    fn text(v: &Value) -> &str { v.as_str().unwrap_or("") }
+    let mut out = format!("{}  {}  {}\n", text(&v["id"]), text(&v["kind"]), text(&v["title"]));
+    let name = text(&v["name"]);
+    if !name.is_empty() { writeln!(out, "name:    {name}").unwrap() }
+    writeln!(out, "valid:   {}", validity(text(&v["valid_from"]), v["valid_to"].as_str())).unwrap();
+    let source = text(&v["source"]);
+    if !source.is_empty() { writeln!(out, "source:  {source}").unwrap() }
+    writeln!(out, "actor:   {} at {}", text(&v["actor"]), text(&v["created_at"])).unwrap();
+    let tags = text(&v["tags"]);
+    if !tags.is_empty() { writeln!(out, "tags:    {}", tags.replace(' ', ", ")).unwrap() }
     for l in v["links"].as_array().into_iter().flatten() {
         let dir = if l["dir"] == "out" { "to" } else { "from" };
-        out += &format!("link:    {} {dir} {}  {}\n", l["rel"].as_str().unwrap_or(""), l["id"].as_str().unwrap_or(""), l["title"].as_str().unwrap_or(""));
+        writeln!(out, "link:    {} {dir} {}  {}", text(&l["rel"]), text(&l["id"]), text(&l["title"])).unwrap();
     }
     for h in v["history"].as_array().into_iter().flatten() {
-        out += &format!("earlier: {} ({} to {})\n", h["id"].as_str().unwrap_or(""), h["valid_from"].as_str().unwrap_or(""), h["valid_to"].as_str().unwrap_or(""));
+        writeln!(out, "earlier: {} ({} to {})", text(&h["id"]), text(&h["valid_from"]), text(&h["valid_to"])).unwrap();
     }
-    out + "\n" + &s("body") + "\n"
+    out + "\n" + text(&v["body"]) + "\n"
 }
 
 /// Tags for a working directory: its folder name, plus each MEM_PATH_TAGS entry

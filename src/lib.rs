@@ -1870,13 +1870,20 @@ impl Usage {
     /// Rows that do not parse are skipped, so a damaged file loses those counts, never the rest.
     fn read(text: &str) -> Self {
         let mut u = Usage::default();
-        for l in text.lines() {
-            let f: Vec<&str> = l.split(' ').collect();
-            match f.as_slice() {
-                ["raw", ..] => u.raw.extend(l.strip_prefix("raw ").and_then(use_line)),
-                ["folded", names @ ..] => u.folded = names.iter().filter(|n| !n.is_empty()).map(|n| n.to_string()).collect(),
-                ["day", day, what, n @ ..] if n.len() == 4 && day.len() == 10 && day.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }) => {
-                    let Ok(n) = n.iter().map(|x| x.parse::<u64>()).collect::<Result<Vec<_>, _>>() else { continue };
+        'rows: for l in text.lines() {
+            let mut f = l.split(' ');
+            match f.next() {
+                Some("raw") => u.raw.extend(l.strip_prefix("raw ").and_then(use_line)),
+                Some("folded") => u.folded = f.filter(|n| !n.is_empty()).map(|n| n.to_string()).collect(),
+                Some("day") => {
+                    let (Some(day), Some(what)) = (f.next(), f.next()) else { continue };
+                    if day.len() != 10 || !day.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }) { continue }
+                    let mut n = vec![0; 4];
+                    for count in &mut n {
+                        let Some(value) = f.next().and_then(|s| s.parse::<u64>().ok()) else { continue 'rows };
+                        *count = value;
+                    }
+                    if f.next().is_some() { continue }
                     let c = u.days.entry((day.to_string(), what.to_string())).or_default();
                     for (a, b) in c.iter_mut().zip(n) { *a = a.saturating_add(b) }
                 }

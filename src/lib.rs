@@ -989,37 +989,33 @@ impl Store {
     /// What an agent needs first, one line each: tasks, decisions, rules, other facts by kind, then the three
     /// newest audits; newest first within each kind. With a tag, only memories carrying it. With a budget, about
     /// that many tokens: whatever does not fit is named in one line per kind (see `fit`), so the size stays fixed
-    /// as memories grow. Each kind streams from the facts index in order, so nothing is sorted or held.
+    /// as memories grow. Each kind reads the facts index in order.
     pub fn brief(&self, tag: Option<&str>, budget: Option<usize>) -> Result<String> {
         let t = format!(" {} ", tag.unwrap_or_default());
-        let scopes = self.scopes.clone();
-        let visible = |tags: &str| scopes.as_deref().is_none_or(|s| in_scope(tags, s));
         // The distinct kinds, one index seek each.
         let mut kinds: Vec<String> = self.conn.prepare_cached(
             "WITH RECURSIVE k(x) AS (SELECT min(kind) FROM memories WHERE valid_to IS NULL AND kind != 'event'
                UNION ALL SELECT (SELECT min(kind) FROM memories WHERE valid_to IS NULL AND kind != 'event' AND kind > x) FROM k WHERE x IS NOT NULL)
              SELECT x FROM k WHERE x IS NOT NULL")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         kinds.sort_by_key(|k| ["task", "decision", "feedback"].iter().position(|x| x == k).unwrap_or(if k == "audit" { 4 } else { 3 }));
-        let mut stmts = kinds.iter().map(|_| self.conn.prepare(
-            "SELECT kind, coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories
-             WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND (?2 = '  ' OR instr(' ' || tags || ' ', ?2) > 0) ORDER BY seq DESC"))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut rows: Vec<(String, String, (i64, String))> = Vec::new();
-        for (s, k) in stmts.iter_mut().zip(&kinds) {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT coalesce(name, printf('%012x', id)), title, valid_from, tags FROM memories
+             WHERE valid_to IS NULL AND kind = ?1 AND kind != 'event' AND (?2 = '  ' OR instr(' ' || tags || ' ', ?2) > 0) ORDER BY seq DESC")?;
+        let mut items = Vec::new();
+        for k in kinds {
             // With a budget, each kind keeps at most BRIEF_SCAN rows in scope, counted after the scope check so other
             // projects' newer memories never push one out; one more in scope only marks that the kind goes on.
-            let (mut found, mut kept) = (s.query(params![k, t])?, 0);
+            let (mut found, mut kept) = (stmt.query(params![k, t])?, 0);
             while let Some(r) = found.next()? {
-                if !visible(r.get_ref(4)?.as_str()?) { continue }
-                if budget.is_some() && kept == BRIEF_SCAN { rows.push((k.clone(), String::new(), (0, String::new()))); break }
+                if let Some(scopes) = &self.scopes && !in_scope(r.get_ref(3)?.as_str()?, scopes) { continue }
+                if budget.is_some() && kept == BRIEF_SCAN { items.push((k, String::new(), (0, String::new()))); break }
+                items.push((k.clone(), r.get(0)?, (r.get(2)?, r.get(1)?)));
                 kept += 1;
-                rows.push((r.get(0)?, r.get(1)?, (r.get(3)?, r.get(2)?)));
+                if kept == 3 && k == "audit" { break }
             }
         }
-        let mut audits = 0;
-        let items = rows.into_iter().filter(|(k, _, _)| k != "audit" || { audits += 1; audits <= 3 });
         let line = |kind: &str, name: &str, (from, title): (i64, String)| format!("{kind} {name} ({}): {}", &fmt_time(from)[..10], clip(&title, 100));
-        let lines = match budget { Some(b) => fit(items, b.saturating_mul(4), line), None => items.map(|(k, n, d)| line(&k, &n, d)).collect() };
+        let lines = match budget { Some(b) => fit(items, b.saturating_mul(4), line), None => items.into_iter().map(|(k, n, d)| line(&k, &n, d)).collect() };
         Ok(lines.join("\n"))
     }
 

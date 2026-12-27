@@ -306,14 +306,22 @@ impl Embedder {
     }
 
     fn pieces(&self, word: &str, ids: &mut Vec<u32>) {
+        const MAX_CHARS: usize = 100;
         if word.is_empty() { return }
-        if word.chars().count() > 100 { return ids.push(UNK) }
+        if word.len() > MAX_CHARS && word.chars().nth(MAX_CHARS).is_some() { return ids.push(UNK) }
         let mark = ids.len();
+        // Reserve two bytes for ## and up to four per character.
+        let mut continuation = [b'#'; 2 + 4 * MAX_CHARS];
         let mut start = 0;
         while start < word.len() {
-            let found = word[start..].char_indices().map(|(i, c)| start + i + c.len_utf8()).rev().find_map(|end| {
-                let piece = if start == 0 { word[..end].to_string() } else { format!("##{}", &word[start..end]) };
-                self.id(piece.as_bytes()).map(|id| (id, end))
+            let rest = &word[start..];
+            let (bytes, prefix) = if start == 0 { (rest.as_bytes(), 0) } else {
+                continuation[2..2 + rest.len()].copy_from_slice(rest.as_bytes());
+                (&continuation[..], 2)
+            };
+            let found = rest.char_indices().rev().find_map(|(i, c)| {
+                let len = i + c.len_utf8();
+                self.id(&bytes[..prefix + len]).map(|id| (id, start + len))
             });
             let Some((id, end)) = found else { ids.truncate(mark); return ids.push(UNK) };
             ids.push(id);

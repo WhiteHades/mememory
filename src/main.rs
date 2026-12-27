@@ -745,11 +745,7 @@ fn serve(actor: &str, everywhere: bool) -> Result<()> {
                 "instructions": "Shared local memory persists across sessions. Call mem_brief once, then mem_show as needed. Check live sources for changes since each entry's date. Save durable facts, decisions and audits. Update instead of duplicating."
             }})),
             "ping" => writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": {}})),
-            "tools/list" => {
-                writeln!(out, r#"{{"id":{id},"jsonrpc":"2.0","result":{{"tools":{}}}}}"#, *catalog)?;
-                out.flush()?;
-                continue;
-            }
+            "tools/list" => writeln!(out, r#"{{"id":{id},"jsonrpc":"2.0","result":{{"tools":{}}}}}"#, *catalog),
             "tools/call" => {
                 let result = call(&mut store, actor, &req["params"]);
                 write!(out, r#"{{"id":{id},"jsonrpc":"2.0","result":{{"content":[{{"text":"#)?;

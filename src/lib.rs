@@ -40,6 +40,7 @@ const SECRET_MARKERS: &[&str] = &[
 ];
 const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "bearer"];
 const EXPORT_KINDS: &[&str] = &["feedback", "user", "project", "reference"];
+const SESSION_KINDS: [&str; 3] = ["task", "decision", "audit"];
 const COMPRESS_OVER: usize = 192;
 
 /// Text that looks like a credential: a known token prefix, `password=x`-style
@@ -655,7 +656,7 @@ impl Store {
     /// as newer ones from other projects, never push out one it wants.
     pub fn facts(&self, kinds: &[&str], since: i64, limit: usize, keep: impl Fn(&Fact) -> bool) -> Result<Vec<Fact>> {
         let mut stmt;
-        let rows = if since == 0 && kinds == ["task", "decision", "audit"] {
+        let rows = if since == 0 && kinds == SESSION_KINDS {
             // Merge ordered ranges of the facts index. The last three keep the padded string
             // match for any older records whose kind contains spaces.
             stmt = self.conn.prepare_cached("WITH facts AS NOT MATERIALIZED (
@@ -667,7 +668,7 @@ impl Store {
                 UNION ALL SELECT * FROM facts WHERE kind = ?2 || ' ' || ?3
                 UNION ALL SELECT * FROM facts WHERE kind = ?1 || ' ' || ?2 || ' ' || ?3
                 ORDER BY seq DESC")?;
-            stmt.query(["task", "decision", "audit"])?
+            stmt.query(SESSION_KINDS)?
         } else {
             let kinds = format!(" {} ", kinds.join(" "));
             // Use the smaller facts index for a full read and the sequence index for a delta.
@@ -1171,7 +1172,7 @@ impl Store {
         let synced = ready && dir.is_none_or(|d| self.sync_locked(actor, d, Some(scopes), Some(tag)).is_ok());
         let seq = self.max_seq()?;
         let limit = if bytes.is_some() { BRIEF_SCAN } else { usize::MAX };
-        let facts = self.facts(&["task", "decision", "audit"], 0, limit, |f| in_scope(&f.tags, scopes))?;
+        let facts = self.facts(&SESSION_KINDS, 0, limit, |f| in_scope(&f.tags, scopes))?;
         let more = if facts.len() == limit { vec![("task".to_string(), String::new(), String::new()), ("decision".to_string(), String::new(), String::new())] } else { Vec::new() };
         let mut audits = 0;
         let items = facts.into_iter()

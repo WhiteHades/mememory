@@ -1225,7 +1225,7 @@ impl Store {
         if !hits.is_empty() || skipped || kind == Some("event") { return Ok(hits) }
         // Rank borrowed text and read only the requested page of hits from the same snapshot.
         let snapshot = self.conn.unchecked_transaction()?;
-        let mut stmt = snapshot.prepare_cached(&format!("SELECT {cols}, coalesce(m.name,'') || ' ' || m.title || ' ' || m.tags FROM memories m WHERE {filter} ORDER BY m.seq DESC"))?;
+        let mut stmt = snapshot.prepare_cached(&format!("SELECT {cols}, coalesce(m.name,'') || ' ' || m.title || ' ' || m.tags FROM memories m WHERE {filter} ORDER BY {}", if history.dated() { "m.seq DESC" } else { "m.kind, m.seq" }))?;
         let mut stream = stmt.query(args.as_slice())?;
         let config = neo_frizbee::Config { max_typos: Some((query.chars().count() / 4).min(3) as u16), ..Default::default() };
         let mut matcher = neo_frizbee::Matcher::from_query(query, &config);

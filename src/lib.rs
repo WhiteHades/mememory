@@ -1767,7 +1767,13 @@ fn append(conn: &Connection, key: &[u8], actor: &str, op: &str, body: &Value, at
     let head: Vec<u8> = conn.query_row("SELECT v FROM meta WHERE k='head'", [], |r| r.get(0)).optional()?.unwrap_or_else(|| vec![0u8; 32]);
     let seq: i64 = conn.query_row("SELECT coalesce(max(seq), 0) + 1 FROM events", [], |r| r.get(0))?;
     let (next, mac) = chain(key, &head, seq, at, actor, op, raw);
-    if raw.len() > COMPRESS_OVER { stored = pack(raw)? }
+    if raw.len() > COMPRESS_OVER {
+        let mut compressed = std::io::Cursor::new(Vec::new());
+        compressed.get_mut().try_reserve_exact(1 + zstd::compress_bound(raw.len()))?;
+        compressed.write_all(&[1])?;
+        zstd::bulk::Compressor::new(9)?.compress_to_buffer(raw, &mut compressed)?;
+        stored = compressed.into_inner();
+    }
     conn.prepare_cached("INSERT INTO events(seq, at, actor, op, body, mac) VALUES (?1,?2,?3,?4,?5,?6)")?.execute(params![seq, at, actor, op, stored, &mac[..]])?;
     conn.prepare_cached("INSERT INTO meta(k, v) VALUES ('head', ?1) ON CONFLICT(k) DO UPDATE SET v=excluded.v")?.execute([&next[..]])?;
     Ok((seq, next))
@@ -1920,14 +1926,6 @@ fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
     outer.update(k.map(|b| b ^ 0x5c));
     outer.update(inner.finalize());
     outer.finalize().into()
-}
-
-fn pack(raw: &[u8]) -> Result<Vec<u8>> {
-    let mut compressed = std::io::Cursor::new(Vec::new());
-    compressed.get_mut().try_reserve_exact(1 + zstd::compress_bound(raw.len()))?;
-    compressed.write_all(&[1])?;
-    zstd::bulk::Compressor::new(9)?.compress_to_buffer(raw, &mut compressed)?;
-    Ok(compressed.into_inner())
 }
 
 fn unpack(stored: &[u8]) -> Result<Cow<'_, [u8]>> {

@@ -837,21 +837,48 @@ impl Store {
         Ok(hits)
     }
 
+    fn change_ids(&self, sql: &str, seq: i64, mut visit: impl FnMut(i64) -> Result<()>) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let mut rows = stmt.query([seq])?;
+        let mut result = Ok(());
+        while let Some(row) = rows.next()? {
+            let value = row.get_ref(0)?;
+            let rusqlite::types::ValueRef::Blob(body) = value else {
+                let name = row.as_ref().column_name(0)?;
+                return Err(rusqlite::Error::InvalidColumnType(0, name.into(), value.data_type()).into())
+            };
+            // A row error takes precedence over an earlier decode or lookup error.
+            result = result.and_then(|()| {
+                let event: Value = serde_json::from_slice(&unpack(body)?)?;
+                visit(event["id"].as_i64().unwrap_or(0))
+            });
+        }
+        result
+    }
+
     /// Ids of memories tagged after event `seq`.
     fn tagged_since(&self, seq: i64) -> Result<std::collections::HashSet<i64>> {
-        let bodies: Vec<Vec<u8>> = self.conn.prepare_cached("SELECT body FROM events WHERE seq > ?1 AND op = 'tag'")?
-            .query_map([seq], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        bodies.iter().map(|b| Ok(serde_json::from_slice::<Value>(&unpack(b)?)?["id"].as_i64().unwrap_or(0))).collect()
+        let mut ids = std::collections::HashSet::new();
+        self.change_ids("SELECT body FROM events WHERE seq > ?1 AND op = 'tag'", seq, |id| {
+            ids.insert(id);
+            Ok(())
+        })?;
+        Ok(ids)
     }
 
     /// Names (or titles) of memories retired after event `seq`.
     pub fn retired_since(&self, seq: i64) -> Result<Vec<String>> {
-        let bodies: Vec<Vec<u8>> = self.conn.prepare_cached("SELECT body FROM events WHERE seq > ?1 AND op = 'retire' ORDER BY seq")?
-            .query_map([seq], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        bodies.iter().map(|b| {
-            let id = serde_json::from_slice::<Value>(&unpack(b)?)?["id"].as_i64().unwrap_or(0);
-            Ok(self.conn.query_row("SELECT coalesce(name, title) FROM memories WHERE id=?1", [id], |r| r.get(0)).optional()?.unwrap_or_else(|| hex_id(id)))
-        }).collect()
+        let mut names = Vec::new();
+        let mut lookup = None;
+        self.change_ids("SELECT body FROM events WHERE seq > ?1 AND op = 'retire' ORDER BY seq", seq, |id| {
+            let stmt = match &mut lookup {
+                Some(stmt) => stmt,
+                None => lookup.insert(self.conn.prepare_cached("SELECT coalesce(name, title) FROM memories WHERE id=?1")?),
+            };
+            names.push(label(stmt.query_row([id], |r| r.get(0)).optional()?, id));
+            Ok(())
+        })?;
+        Ok(names)
     }
 
     /// Names that stopped being current after event `seq`: the old names of memories renamed or retired since.

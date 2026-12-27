@@ -463,13 +463,23 @@ pub fn to_blob(v: &[f32]) -> Vec<u8> {
 
 /// Cosine against a stored vector, read in place: the int8 form, or four byte floats written by earlier versions.
 pub fn cosine_bytes(a: &[f32], b: &[u8]) -> f32 {
+    cosine(a, b, None)
+}
+
+pub(super) fn cosine_scorer(a: &[f32]) -> impl Fn(&[u8]) -> f32 + Copy {
+    let na = a.iter().fold(0f32, |sum, x| sum + x * x).sqrt();
+    move |b| cosine(a, b, Some(na))
+}
+
+#[inline]
+fn cosine(a: &[f32], b: &[u8], norm: Option<f32>) -> f32 {
     let (mut d, mut na, mut nb) = (0f32, 0f32, 0f32);
     if b.len() == 4 * a.len() {
-        for (x, y) in a.iter().zip(f32s(b)) { d += x * y; na += x * x; nb += y * y; }
+        for (x, y) in a.iter().zip(f32s(b)) { d += x * y; if norm.is_none() { na += x * x } nb += y * y; }
     } else if b.len() == 4 + a.len() {
-        for (x, &y) in a.iter().zip(&b[4..]) { let y = f32::from(y as i8); d += x * y; na += x * x; nb += y * y; }
-    }
-    d / (na.sqrt() * nb.sqrt() + 1e-9)
+        for (x, &y) in a.iter().zip(&b[4..]) { let y = f32::from(y as i8); d += x * y; if norm.is_none() { na += x * x } nb += y * y; }
+    } else { return 0.0 }
+    d / (norm.unwrap_or_else(|| na.sqrt()) * nb.sqrt() + 1e-9)
 }
 
 /// A stored vector in either form as floats.

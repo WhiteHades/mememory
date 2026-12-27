@@ -671,6 +671,7 @@ impl Store {
         // least `k` of them pass the checks, they are exactly the best `k` that pass: anything outside the pool
         // scores lower. Otherwise the pool grows once, then the scan joins every memory as before.
         let file = self.vec_open()?;
+        let score = semantic::cosine_scorer(q);
         let mut pool = (4 * k + 64).max(512);
         for _ in 0..2 {
             // The dense file, scored on every core: each thread streams its own part through one small buffer (no
@@ -690,7 +691,7 @@ impl Store {
                             f.read_exact_at(&mut buf[..len * VEC_REC], (VEC_HEAD + at * VEC_REC) as u64)?;
                             at += len;
                             for (id, v) in buf[..len * VEC_REC].as_chunks::<VEC_REC>().0.iter().filter_map(|rec| rec.split_first_chunk::<8>()) {
-                                let sc = semantic::cosine_bytes(q, v);
+                                let sc = score(v);
                                 if sc >= min { seen += 1; best.push((sc, i64::from_le_bytes(*id))); if best.len() >= 2 * pool { top(&mut best, pool) } }
                             }
                         }
@@ -707,7 +708,7 @@ impl Store {
                     let mut stmt = self.conn.prepare_cached("SELECT id, v FROM vectors")?;
                     let mut rows = stmt.query([])?;
                     while let Some(r) = rows.next()? {
-                        let sc = semantic::cosine_bytes(q, r.get_ref(1)?.as_blob()?);
+                        let sc = score(r.get_ref(1)?.as_blob()?);
                         if sc >= min { seen += 1; best.push((sc, r.get(0)?)); if best.len() >= 2 * pool { top(&mut best, pool) } }
                     }
                     (best, seen)
@@ -728,7 +729,7 @@ impl Store {
             while let Some(r) = rows.next()? {
                 let tags = r.get_ref(2)?.as_str()?;
                 if self.scopes.as_deref().is_some_and(|s| !in_scope(tags, s)) { continue }
-                let s = semantic::cosine_bytes(q, r.get_ref(1)?.as_blob()?);
+                let s = score(r.get_ref(1)?.as_blob()?);
                 if s >= min { best.push((s, r.get(0)?)); if best.len() >= 4 * k + 64 { top(&mut best, k) } }
             }
         }

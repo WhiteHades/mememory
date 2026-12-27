@@ -1270,15 +1270,26 @@ impl Store {
     }
 
     pub fn log(&self, limit: usize) -> Result<Vec<String>> {
+        use rusqlite::{Error, types::ValueRef};
+        use std::fmt::Write as _;
         let mut stmt = self.conn.prepare_cached("SELECT seq, at, actor, op, body FROM events ORDER BY seq DESC LIMIT ?1")?;
-        let rows = stmt.query_map([limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Vec<u8>>(4)?)))?;
-        rows.map(|r| {
-            let (seq, at, actor, op, body) = r?;
-            let v: Value = serde_json::from_slice(&unpack(&body)?)?;
-            let what = v.get("title").or_else(|| v.get("new").and_then(|n| n.get("title"))).and_then(Value::as_str).map(str::to_string)
-                .unwrap_or_else(|| v.to_string().chars().take(80).collect());
-            Ok(format!("{seq:>6}  {}  {actor:<7} {op:<9} {what}", fmt_time(at)))
-        }).collect()
+        stmt.query_and_then([limit as i64], |r| {
+            let (seq, at) = (r.get::<_, i64>(0)?, r.get(1)?);
+            let text = |i| match r.get_ref(i)? {
+                ValueRef::Text(s) => std::str::from_utf8(s).map_err(|e| Error::Utf8Error(i, e)),
+                v => Err(Error::InvalidColumnType(i, r.as_ref().column_name(i)?.into(), v.data_type())),
+            };
+            let (actor, op) = (text(2)?, text(3)?);
+            let body = r.get_ref(4)?;
+            let stored = body.as_blob().map_err(|_| Error::InvalidColumnType(4, "body".into(), body.data_type()))?;
+            let v: Value = serde_json::from_slice(&unpack(stored)?)?;
+            let title = v.get("title").or_else(|| v.get("new")?.get("title")).and_then(Value::as_str);
+            // The prefix takes 48 bytes with a standard timestamp and fields that fit their widths in ASCII.
+            let mut line = String::with_capacity(48 + title.map_or(80, str::len));
+            write!(line, "{seq:>6}  {}  {actor:<7} {op:<9} ", fmt_time(at))?;
+            if let Some(s) = title { line.push_str(s) } else { line.extend(v.to_string().chars().take(80)) }
+            Ok(line)
+        })?.collect()
     }
 
     /// Check every signature and the chain, the outside anchor, and that the derived

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use mememory::{Fields, Hit, Store, esc, hex_id, label, looks_secret};
+use mememory::{Fields, History, Hit, Store, fmt_time, esc, hex_id, label, looks_secret};
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -40,8 +40,14 @@ enum Cmd {
         query: Vec<String>,
         #[arg(long)] kind: Option<String>,
         #[arg(long)] tag: Option<String>,
-        /// What was true at this date (YYYY-MM-DD)
+        /// Snapshot at a UTC date or timestamp
         #[arg(long)] as_of: Option<String>,
+        /// Include versions starting at or after this UTC date or timestamp
+        #[arg(long)] since: Option<String>,
+        /// Exclude versions starting at or after this UTC date or timestamp
+        #[arg(long)] until: Option<String>,
+        /// Skip visible results in a listing, history or event search
+        #[arg(long, default_value_t = 0)] offset: usize,
         /// Include retired and superseded versions
         #[arg(long)] all: bool,
         #[arg(short = 'n', long, default_value_t = 10)] limit: usize,
@@ -142,10 +148,11 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Link { src, rel, dst } => store.link(&actor, &src, &rel, &dst, false)?,
         Cmd::Unlink { src, rel, dst } => store.link(&actor, &src, &rel, &dst, true)?,
         Cmd::Tag { target, tag } => store.tag(&actor, &target, &tag)?,
-        Cmd::Search { query, kind, tag, as_of, all, limit, json } => {
-            let hits = store.search(&query.join(" "), kind.as_deref(), tag.as_deref(), as_of.as_deref(), all, limit)?;
+        Cmd::Search { query, kind, tag, as_of, since, until, offset, all, limit, json } => {
+            let history = History { as_of: as_of.as_deref(), since: since.as_deref(), until: until.as_deref(), all, offset };
+            let hits = store.search_history(&query.join(" "), kind.as_deref(), tag.as_deref(), history, limit)?;
             store.note_use("search", &hits.iter().map(|h| h.id).collect::<Vec<_>>());
-            if json { println!("{}", Value::Array(hits.iter().map(hit_json).collect())) } else { print!("{}", hits_text(&hits)) }
+            if json { println!("{}", Value::Array(hits.iter().map(hit_json).collect())) } else { print!("{}", hits_text(&hits, history.dated())) }
         }
         Cmd::Show { target, json } => {
             let v = store.show(&target)?;
@@ -172,15 +179,18 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn hit_json(h: &Hit) -> Value {
-    json!({"id": hex_id(h.id), "name": h.name, "kind": h.kind, "title": h.title, "tags": h.tags, "current": h.valid_to.is_none()})
+    json!({"id": hex_id(h.id), "name": h.name, "kind": h.kind, "title": h.title, "tags": h.tags, "current": h.valid_to.is_none(),
+        "valid_from": fmt_time(h.valid_from), "valid_to": h.valid_to.map(fmt_time)})
 }
 
-fn hits_text(hits: &[Hit]) -> String {
+fn hits_text(hits: &[Hit], dated: bool) -> String {
     hits.iter().map(|h| {
         let tags = if h.tags.is_empty() { String::new() } else { format!("  [{}]", h.tags.replace(' ', ", ")) };
-        let past = if h.valid_to.is_some() { "  (past)" } else { "" };
+        let dates = if dated {
+            format!("  ({} to {})", fmt_time(h.valid_from), h.valid_to.map(fmt_time).as_deref().unwrap_or("now"))
+        } else { String::new() };
         let name = h.name.as_deref().map(|n| format!("{n}: ")).unwrap_or_default();
-        format!("{}  {:<9} {name}{}{tags}{past}\n", hex_id(h.id), h.kind, h.title)
+        format!("{}  {:<9} {name}{}{tags}{dates}\n", hex_id(h.id), h.kind, h.title)
     }).collect()
 }
 
@@ -769,9 +779,11 @@ fn tools() -> Value {
     let all = json!([
         {"name": "mem_brief", "description": "Start here: one line per current task, decision, rule and fact, with its date, plus the latest audits. Pass a tag (e.g. my-project) to narrow it.",
          "inputSchema": {"type": "object", "properties": {"tag": s("only memories with this tag"), "budget": {"type": "integer", "minimum": 0, "description": "about this many tokens; 0 means everything"}}}},
-        {"name": "mem_search", "description": "Search memories by keywords (typo tolerant). Returns id, kind, name and title.",
+        {"name": "mem_search", "description": "Search current memories or history. Use UTC dates or timestamps. Choose a snapshot or a range.",
          "inputSchema": {"type": "object", "properties": {"query": s("words to find; empty lists newest"), "kind": s("user|feedback|project|reference|decision|audit|task|event"),
-            "tag": s("only this tag, e.g. my-project"), "as_of": s("YYYY-MM-DD: what was true then"), "limit": {"type": "integer"}}, "required": ["query"]}},
+            "tag": s("only this tag"), "as_of": s("valid at this instant"), "since": s("starts on or after"), "until": s("starts before"),
+            "all": {"type":"boolean","description":"include past versions"}, "limit": {"type":"integer","minimum":0},
+            "offset": {"type":"integer","minimum":0,"description":"skip results in listings, history or events"}}, "required": ["query"]}},
         {"name": "mem_show", "description": "Full memory: body, source, valid dates, tags, links and earlier versions.",
          "inputSchema": {"type": "object", "properties": {"target": s("name or id")}, "required": ["target"]}},
         {"name": "mem_add", "description": "Add a durable memory. Same content twice does nothing. Never store secrets.",
@@ -799,9 +811,17 @@ fn call(store: &mut Store, actor: &str, p: &Value) -> Result<String> {
     Ok(match p["name"].as_str().unwrap_or("") {
         "mem_brief" => { store.note_use("brief", &[]); store.brief(s("tag").as_deref(), budget_or(a["budget"].as_u64().map(|b| b as usize), "MEM_BRIEF_TOKENS", 400))? },
         "mem_search" => {
-            let hits = store.search(&s("query").unwrap_or_default(), s("kind").as_deref(), s("tag").as_deref(), s("as_of").as_deref(), false, a["limit"].as_u64().unwrap_or(10) as usize)?;
+            let field = |k: &str| a.get(k).map(|v| v.as_str().with_context(|| format!("{k} must be text"))).transpose();
+            let count = |k: &str, default| a.get(k).map_or(Ok(default), |v| {
+                v.as_u64().and_then(|n| usize::try_from(n).ok()).with_context(|| format!("{k} must be a nonnegative integer"))
+            });
+            let history = History {
+                as_of: field("as_of")?, since: field("since")?, until: field("until")?, offset: count("offset", 0)?,
+                all: a.get("all").map_or(Ok(false), |v| v.as_bool().context("all must be a boolean"))?,
+            };
+            let hits = store.search_history(field("query")?.context("query is required")?, field("kind")?, field("tag")?, history, count("limit", 10)?)?;
             store.note_use("search", &hits.iter().map(|h| h.id).collect::<Vec<_>>());
-            if hits.is_empty() { "no matches".into() } else { hits_text(&hits) }
+            if hits.is_empty() { "no matches".into() } else { hits_text(&hits, history.dated()) }
         }
         "mem_show" => { let t = s("target").context("target")?; let v = store.show(&t)?; store.note_use("show", &[store.resolve(&t)?]); show_text(&v) }
         "mem_add" => { let (id, created) = store.add(actor, fields())?; if created { sync_all(store, actor); } format!("{}{}", hex_id(id), if created { "" } else { " (exists)" }) }

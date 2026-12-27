@@ -7,6 +7,7 @@ use std::fs::File;
 
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::slice::from_ref;
 
 /// The published weights, pinned to one revision and checked by hash before use.
 const REPO: &str = "https://huggingface.co/Snowflake/snowflake-arctic-embed-xs/resolve/d8c86521100d3556476a063fc2342036d45c106f";
@@ -49,7 +50,7 @@ pub fn installed() -> bool {
 /// A linear layer stores each weight once, as a signed byte or a widened 16 bit integer.
 struct Linear { w: Vec<u8>, wide: Vec<i16>, cols: usize, scale: Vec<f32>, bias: Vec<f32>, gelu: bool }
 
-struct Layer { q: Linear, k: Linear, v: Linear, out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
+struct Layer { qkv: [Linear; 3], out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
 
 /// `voc` holds the vocabulary sorted by bytes: `count + 1` offsets, `count` ids, then the text, searched in place.
 pub struct Embedder { voc: Vec<u8>, count: usize, file: File, words: u64, pos: Linear, kind: Vec<f32>, ln: [Vec<f32>; 2], layers: Vec<Layer> }
@@ -98,7 +99,7 @@ impl Embedder {
         let pos = next()?;
         let (kind, ln) = (nf()?, [nf()?, nf()?]);
         let layers = (0..LAYERS).map(|_| Ok(Layer {
-            q: next()?, k: next()?, v: next()?, out: next()?, ln1: [nf()?, nf()?],
+            qkv: [next()?, next()?, next()?], out: next()?, ln1: [nf()?, nf()?],
             up: Linear { gelu: true, ..next()? }, down: next()?, ln2: [nf()?, nf()?],
         })).collect::<Result<Vec<_>>>()?;
         Ok(Some(Embedder { voc, count, file, words, pos, kind, ln, layers }))
@@ -117,7 +118,7 @@ impl Embedder {
 
     /// Replace each layer matrix with its widened weights for repeated inference.
     pub fn widen(&mut self) {
-        for l in self.layers.iter_mut().flat_map(|l| [&mut l.q, &mut l.k, &mut l.v, &mut l.out, &mut l.up, &mut l.down]) {
+        for l in self.layers.iter_mut().flat_map(|l| l.qkv.iter_mut().chain([&mut l.out, &mut l.up, &mut l.down])) {
             if l.w.is_empty() { continue }
             l.wide = std::mem::take(&mut l.w).into_iter().map(|b| i16::from(b as i8)).collect();
         }
@@ -133,17 +134,18 @@ impl Embedder {
         let share = |rows: usize, p: usize| { let part = rows.div_ceil(threads); (p * part).min(rows)..((p + 1) * part).min(rows) };
         std::thread::scope(|s| {
             let (done_tx, done) = mpsc::channel::<(usize, Vec<Vec<f32>>)>();
-            let workers: Vec<mpsc::Sender<(Vec<&Linear>, Arc<Quant>)>> = (0..threads).map(|p| {
-                let (tx, rx) = mpsc::channel::<(Vec<&Linear>, Arc<Quant>)>();
+            let workers: Vec<mpsc::Sender<Arc<(&[Linear], Quant)>>> = (0..threads).map(|p| {
+                let (tx, rx) = mpsc::channel::<Arc<(&[Linear], Quant)>>();
                 let done = done_tx.clone();
-                s.spawn(move || for (ls, x) in rx {
-                    if done.send((p, ls.iter().map(|l| self.rows(l, &x, share(l.bias.len(), p))).collect())).is_err() { break }
+                s.spawn(move || for job in rx {
+                    let (ls, x) = &*job;
+                    if done.send((p, ls.iter().map(|l| self.rows(l, x, share(l.bias.len(), p))).collect())).is_err() { break }
                 });
                 tx
             }).collect();
             let out = self.encode(text, &|ls, x, t| {
-                let x = Arc::new(quantize(x, t));
-                for w in &workers { let _ = w.send((ls.to_vec(), x.clone())); }
+                let job = Arc::new((ls, quantize(x, t)));
+                for w in &workers { let _ = w.send(job.clone()); }
                 let mut parts = vec![Vec::new(); threads];
                 for _ in 0..threads { if let Ok((p, out)) = done.recv() { parts[p] = out } }
                 ls.iter().enumerate().map(|(i, l)| {
@@ -163,7 +165,7 @@ impl Embedder {
 
     /// The encoder itself; `run` multiplies one input by several layers and returns their outputs.
     #[allow(clippy::type_complexity)]
-    fn encode<'a>(&'a self, text: &str, run: &dyn Fn(&[&'a Linear], &[f32], usize) -> Vec<Vec<f32>>) -> Result<Vec<f32>> {
+    fn encode<'a>(&'a self, text: &str, run: &dyn Fn(&'a [Linear], &[f32], usize) -> Vec<Vec<f32>>) -> Result<Vec<f32>> {
         let ids = self.tokens(text);
         let t = ids.len();
         let mut x = vec![0f32; t * D];
@@ -182,11 +184,11 @@ impl Embedder {
             // query, attention, residual and feed forward: exact, and 13% fewer multiply adds at 20 tokens.
             let rows = if li + 1 == LAYERS { 1 } else { t };
             let (q, k, v) = if rows == t {
-                let mut qkv = run(&[&l.q, &l.k, &l.v], &x, t).into_iter();
+                let mut qkv = run(&l.qkv, &x, t).into_iter();
                 (qkv.next().unwrap_or_default(), qkv.next().unwrap_or_default(), qkv.next().unwrap_or_default())
             } else {
-                let mut kv = run(&[&l.k, &l.v], &x, t).into_iter();
-                (run(&[&l.q], &x[..D], 1).swap_remove(0), kv.next().unwrap_or_default(), kv.next().unwrap_or_default())
+                let mut kv = run(&l.qkv[1..], &x, t).into_iter();
+                (run(&l.qkv[..1], &x[..D], 1).swap_remove(0), kv.next().unwrap_or_default(), kv.next().unwrap_or_default())
             };
             x.truncate(rows * D);
             let mut ctx = vec![0f32; rows * D];
@@ -201,10 +203,10 @@ impl Embedder {
                     for (j, s) in scores.iter().enumerate() { let a = s / z; for (c, v) in c.iter_mut().zip(&v[j * D..][r.clone()]) { *c += a * v } }
                 }
             }
-            add(&mut x, &run(&[&l.out], &ctx, rows)[0]);
+            add(&mut x, &run(from_ref(&l.out), &ctx, rows)[0]);
             norm(&mut x, &l.ln1);
-            let up = run(&[&l.up], &x, rows).swap_remove(0);
-            add(&mut x, &run(&[&l.down], &up, rows)[0]);
+            let up = run(from_ref(&l.up), &x, rows).swap_remove(0);
+            add(&mut x, &run(from_ref(&l.down), &up, rows)[0]);
             norm(&mut x, &l.ln2);
         }
         let n = x[..D].iter().map(|z| z * z).sum::<f32>().sqrt().max(1e-12);

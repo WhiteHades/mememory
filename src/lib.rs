@@ -1738,13 +1738,11 @@ fn resolve(conn: &Connection, s: &str) -> Result<i64> {
     ensure!((4..=12).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()), "no memory named {s}");
     let span = 1_i64 << (4 * (12 - s.len()));
     let lo = i64::from_str_radix(s, 16)? * span;
-    let hi = lo + span - 1;
-    let ids: Vec<i64> = conn.prepare_cached("SELECT id FROM memories WHERE id BETWEEN ?1 AND ?2 LIMIT 2")?.query_map([lo, hi], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    match ids.as_slice() {
-        [one] => Ok(*one),
-        [] => bail!("no memory matches {s}"),
-        _ => bail!("{s} matches more than one memory"),
-    }
+    let mut stmt = conn.prepare_cached("SELECT id FROM memories WHERE id BETWEEN ?1 AND ?2 LIMIT 2")?;
+    let mut ids = stmt.query_map([lo, lo + span - 1], |r| r.get::<_, i64>(0))?;
+    let Some(id) = ids.next().transpose()? else { bail!("no memory matches {s}") };
+    ensure!(ids.next().transpose()?.is_none(), "{s} matches more than one memory");
+    Ok(id)
 }
 
 /// The stored record of a memory, read from the event that created it.

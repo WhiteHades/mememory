@@ -1876,7 +1876,7 @@ fn record(conn: &Connection, f: Fields) -> Result<Value> {
     }
     let mut seed = Sha256::new();
     for part in [kind.as_bytes(), &[0], title.as_bytes(), &[0], body.as_bytes()] { seed.update(part) }
-    if kind == "event" { seed.update(format!("\0{}\0{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(), std::process::id())) }
+    if kind == "event" { write!(seed, "\0{}\0{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(), std::process::id())? }
     let d = seed.finalize();
     tags.sort();
     tags.dedup();

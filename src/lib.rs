@@ -1874,9 +1874,10 @@ fn record(conn: &Connection, f: Fields) -> Result<Value> {
     for text in [Some(&title), Some(&body), f.source.as_ref(), f.name.as_ref()].into_iter().flatten() {
         ensure!(!looks_secret(text), "refusing to store text that looks like a secret");
     }
-    let mut seed = format!("{kind}\0{title}\0{body}");
-    if kind == "event" { seed += &format!("\0{}\0{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(), std::process::id()) }
-    let d = Sha256::digest(seed.as_bytes());
+    let mut seed = Sha256::new();
+    for part in [kind.as_bytes(), &[0], title.as_bytes(), &[0], body.as_bytes()] { seed.update(part) }
+    if kind == "event" { seed.update(format!("\0{}\0{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(), std::process::id())) }
+    let d = seed.finalize();
     tags.sort();
     tags.dedup();
     let mut v = json!({"id": i64::from_be_bytes([0, 0, d[0], d[1], d[2], d[3], d[4], d[5]]), "kind": kind, "title": title, "body": body, "tags": tags});

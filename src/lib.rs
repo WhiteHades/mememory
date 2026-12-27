@@ -1896,8 +1896,8 @@ impl Usage {
             s.push_str(name);
         }
         s.push('\n');
-        for ((day, what), c) in &self.days {
-            writeln!(s, "day {day} {what} {} {} {} {}", c[0], c[1], c[2], c[3]).unwrap();
+        for ((day, what), [runs, touched, shown, opened]) in &self.days {
+            writeln!(s, "day {day} {what} {runs} {touched} {shown} {opened}").unwrap();
         }
         for (at, what, ids) in &self.raw {
             let mut ids = use_ids(ids);

@@ -1350,16 +1350,14 @@ impl Store {
         // Files first and the index last, so an index never names a file not yet written. A file sync keeps (a
         // refused edit, a note with no header) is never written over.
         let named: std::collections::HashSet<_> = names.into_iter().collect();
-        let mut written = std::collections::HashSet::new();
         for (kind, name, id, title, seq) in &rows {
             if !named.contains(name) { continue }
             let file = format!("{name}.md");
-            if keep.is_some_and(|k| k.contains(&file)) { written.insert(file); continue }
+            if keep.is_some_and(|k| k.contains(&file)) { continue }
             if since.is_none_or(|w| *seq > w) || rewrite.contains(&file) || tagged.contains(id) || !dir.join(&file).exists() {
                 let body = memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
                 write_if_changed(&dir.join(&file), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(title)))?;
             }
-            written.insert(file);
         }
         write_if_changed(&dir.join("MEMORY.md"), &(lines.join("\n") + "\n"))?;
         // Files of memories not named in the index go. A current name is one indexed lookup. A name only in history
@@ -1372,7 +1370,7 @@ impl Store {
         for e in fs::read_dir(dir)?.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
             let Some(stem) = file.strip_suffix(".md") else { continue };
-            if file == "MEMORY.md" || written.contains(&file) || keep.is_some_and(|k| k.contains(&file)) || !e.file_type()?.is_file() { continue }
+            if file == "MEMORY.md" || named.contains(stem) || keep.is_some_and(|k| k.contains(&file)) || !e.file_type()?.is_file() { continue }
             let current = self.conn.prepare_cached("SELECT 1 FROM memories WHERE name=?1 AND valid_to IS NULL LIMIT 1")?.query_row([stem], |_| Ok(())).optional()?.is_some();
             if current || left.as_ref().is_some_and(|l| l.contains(stem)) { fs::remove_file(e.path())? }
             else if left.is_none() { past.insert(stem.to_string(), e.path()); }
@@ -1385,7 +1383,7 @@ impl Store {
                 if past.is_empty() { break }
             }
         }
-        Ok(written.len())
+        Ok(named.len())
     }
 
     pub fn import_md(&mut self, actor: &str, dir: &Path) -> Result<usize> {

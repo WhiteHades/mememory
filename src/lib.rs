@@ -432,7 +432,6 @@ impl Store {
         let anchor = self.anchor_path();
         let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(anchor.with_extension("lock"))?;
         lock.lock()?;
-        let queues = [self.queue_dir(&self.path), self.queue_dir(&self.canonical_path)];
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (last, cur): (i64, Option<Vec<u8>>) = tx.query_row("SELECT (SELECT coalesce(max(seq), 0) FROM events), (SELECT v FROM meta WHERE k='head')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let found = read_anchor(&anchor)?;
@@ -445,7 +444,7 @@ impl Store {
             None if last == 0 => write_private(&anchor, format!("0 {GENESIS}\n").as_bytes(), true)?,
             None => {}
         }
-        let drained = Self::drain_into(&tx, &key, &queues)?;
+        let drained = Self::drain_into(&tx, &key, last, &self.path, &self.canonical_path)?;
         let signed = if let Some((op, body)) = plan(&tx)? {
             let at = now();
             let (s, head) = append(&tx, &key, actor, op, &body, at)?;
@@ -465,7 +464,7 @@ impl Store {
 
     /// Where auto logged events wait to be signed: one small file each, in a folder named after the whole
     /// database file name, so `notes.db` and `notes.sqlite` never share a queue.
-    fn queue_dir(&self, db: &Path) -> PathBuf { let mut p = db.as_os_str().to_owned(); p.push(".spool"); PathBuf::from(p) }
+    fn queue_dir(db: &Path) -> PathBuf { let mut p = db.as_os_str().to_owned(); p.push(".spool"); PathBuf::from(p) }
 
     /// Queue an auto logged event without signing or syncing it, so a hook returns at once. It is signed,
     /// with its time kept, in the same transaction as the next write or session start. A file is
@@ -473,7 +472,7 @@ impl Store {
     pub fn spool(&self, actor: &str, f: Fields) -> Result<()> {
         ensure!(valid_word(actor) && !looks_secret(actor), "actor names use letters, digits, dot, dash or underscore");
         let rec = record(&self.conn, f)?;
-        let dir = self.queue_dir(&self.canonical_path);
+        let dir = Self::queue_dir(&self.canonical_path);
         // A queue reached through a link could be another store's; the caller writes directly instead.
         ensure!(fs::symlink_metadata(&dir).map_or(true, |m| m.is_dir()), "{} is not a queue folder", dir.display());
         private_dir(&dir)?;
@@ -491,25 +490,25 @@ impl Store {
 
     /// Append the queued events in time order. Skip a signed event left in the queue after a crash.
     /// Return the files to remove after commit.
-    fn drain_into(tx: &Connection, key: &[u8], queues: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        let mut dirs = Vec::new();
+    fn drain_into(tx: &Connection, key: &[u8], before: i64, path: &Path, canonical: &Path) -> Result<Vec<PathBuf>> {
+        let mut seen = None;
         let mut files = Vec::new();
-        for dir in queues {
+        for db in std::iter::once(path).chain((path != canonical).then_some(canonical)) {
+            let dir = Self::queue_dir(db);
             // Only a real folder is a queue: not a link, which could lead to another store's queue, nor a file.
             // One that cannot be read waits for a later write rather than blocking this one.
-            if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) { continue }
+            if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) { continue }
             let Ok(dir) = fs::canonicalize(dir) else { continue };
-            if dirs.contains(&dir) { continue }
+            if seen.as_ref() == Some(&dir) { continue }
             let Ok(entries) = fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 // Other files someone keeps in the folder are left alone.
                 if let Some(digits) = queued_name(name.as_bytes()) { files.push((digits, name, entry.path())); }
             }
-            dirs.push(dir);
+            seen = Some(dir);
         }
         files.sort_unstable();
-        let before: i64 = tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))?;
         let mut out = Vec::new();
         for (_, name, file) in files {
             // A file that cannot be read now waits in place for a later drain.

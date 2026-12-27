@@ -474,10 +474,15 @@ pub(super) fn cosine_scorer(a: &[f32]) -> impl Fn(&[u8]) -> f32 + Copy {
 #[inline]
 fn cosine(a: &[f32], b: &[u8], norm: Option<f32>) -> f32 {
     let (mut d, mut na, mut nb) = (0f32, 0f32, 0f32);
+    let mut add = |x: &f32, y: f32| {
+        d += x * y;
+        if norm.is_none() { na += x * x }
+        nb += y * y;
+    };
     if b.len() == 4 * a.len() {
-        for (x, y) in a.iter().zip(f32s(b)) { d += x * y; if norm.is_none() { na += x * x } nb += y * y; }
+        for (x, y) in a.iter().zip(f32s(b)) { add(x, y) }
     } else if b.len() == 4 + a.len() {
-        for (x, &y) in a.iter().zip(&b[4..]) { let y = f32::from(y as i8); d += x * y; if norm.is_none() { na += x * x } nb += y * y; }
+        for (x, &y) in a.iter().zip(&b[4..]) { add(x, f32::from(y as i8)) }
     } else { return 0.0 }
     d / (norm.unwrap_or_else(|| na.sqrt()) * nb.sqrt() + 1e-9)
 }

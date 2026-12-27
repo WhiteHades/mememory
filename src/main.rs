@@ -724,6 +724,7 @@ fn codex_notify(payload: &str) -> Result<()> {
 fn serve(actor: &str, everywhere: bool) -> Result<()> {
     let mut store = Store::open()?;
     store.warm = true;
+    let catalog = std::cell::LazyCell::new(|| tools().to_string());
     if !everywhere { store.scopes = cwd_scopes() }
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
@@ -735,7 +736,7 @@ fn serve(actor: &str, everywhere: bool) -> Result<()> {
             out.flush()?;
             continue;
         };
-        let Some(id) = req.get("id").cloned() else { continue }; // notifications need no reply
+        let Some(id) = req.get("id") else { continue }; // notifications need no reply
         let result = match req["method"].as_str().unwrap_or("") {
             "initialize" => Ok(json!({
                 "protocolVersion": req["params"]["protocolVersion"].as_str().filter(|v| ["2025-06-18", "2025-03-26", "2024-11-05"].contains(v)).unwrap_or("2025-06-18"),
@@ -744,7 +745,11 @@ fn serve(actor: &str, everywhere: bool) -> Result<()> {
                 "instructions": "Local lasting memory shared by all agents. Start with mem_brief (one call, one line per item), then mem_show only what you need. Memories carry valid dates; check the live source for anything that may have changed since. Add durable facts, decisions and audits; update instead of duplicating."
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/list" => {
+                writeln!(out, r#"{{"id":{id},"jsonrpc":"2.0","result":{{"tools":{}}}}}"#, *catalog)?;
+                out.flush()?;
+                continue;
+            }
             "tools/call" => Ok(match call(&mut store, actor, &req["params"]) {
                 Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
                 Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),

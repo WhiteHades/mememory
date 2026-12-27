@@ -128,7 +128,7 @@ impl Embedder {
 
     pub fn query(&mut self, q: &str) -> Result<Vec<f32>> {
         // A widened model keeps only the last query digest and vector. Search still reads the current store.
-        let key = (!self.layers[0].q.wide.is_empty()).then(|| Sha256::digest(q).into());
+        let key = (!self.layers[0].out.wide.is_empty()).then(|| Sha256::digest(q).into());
         if key.is_some() && key == self.query_key { return Ok(self.query_vector.clone()) }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
         let vector = self.embed(&format!("{QUERY_PREFIX}{q}"), threads)?;

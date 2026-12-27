@@ -424,7 +424,7 @@ fn session_start(actor: &str, session: &str, cwd: &str) -> Result<()> {
     let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude"));
     let dir = claude_dirs().contains(&config).then(|| config.join("projects").join(project_key(cwd)).join("memory"));
     let budget = budget_or(None, "MEM_START_TOKENS", 250);
-    let bytes = budget.map(|b| b.saturating_mul(4).saturating_sub(fence(&[]).len()));
+    let bytes = budget.map(|b| b.saturating_mul(4).saturating_sub(FENCE_LEN));
     let (seq, lines) = store.session_lines(actor, dir.as_deref(), &scopes, &tag, bytes)?;
     if !mememory::flag("MEM_NO_VECTORS") && (!mememory::semantic::installed() || store.vectors_pending().unwrap_or(false)) { spawn_model_install() }
     remember_seq(session, seq);

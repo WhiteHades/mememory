@@ -2041,11 +2041,21 @@ impl Usage {
     }
 
     fn write(&self) -> String {
-        let mut s = format!("mememory usage 2\nfolded {}\n", self.folded.join(" "));
-        for ((day, what), c) in &self.days { s += &format!("day {day} {what} {} {} {} {}\n", c[0], c[1], c[2], c[3]) }
+        use std::fmt::Write as _;
+        // A typical day row or folded name takes about 32 bytes.
+        let mut s = String::with_capacity(32 * (1 + self.folded.len() + self.days.len() + self.raw.len()));
+        s.push_str("mememory usage 2\nfolded ");
+        for (i, name) in self.folded.iter().enumerate() {
+            if i != 0 { s.push(' ') }
+            s.push_str(name);
+        }
+        s.push('\n');
+        for ((day, what), [runs, touched, shown, opened]) in &self.days {
+            writeln!(s, "day {day} {what} {runs} {touched} {shown} {opened}").unwrap();
+        }
         for (at, what, ids) in &self.raw {
             let mut ids = use_ids(ids);
-            s += &format!("raw {at} {what} {}", ids.next().unwrap_or(""));
+            write!(s, "raw {at} {what} {}", ids.next().unwrap_or("")).unwrap();
             for id in ids { s.push(','); s.push_str(id) }
             s.push('\n')
         }

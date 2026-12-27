@@ -1522,7 +1522,7 @@ impl Store {
         let fold: Vec<bool> = (0..segs.len()).map(|i| lines.iter().filter(|(j, _)| *j == i).all(|(_, l)| l.0 < cutoff)).collect();
         // Rows an earlier format kept inside the totals count once old enough, like any sealed line.
         let raw = std::mem::take(&mut t.raw);
-        if !fold.contains(&true) && raw.iter().all(|l| l.0 >= cutoff) && still.len() == t.folded.len() { t.raw = raw; return Ok(()) }
+        if !fold.contains(&true) && raw.iter().all(|l| l.0 >= cutoff) && still.len() == t.folded.len() { return Ok(()) }
         let (old, young): (Vec<_>, Vec<_>) = raw.into_iter().partition(|l| l.0 < cutoff);
         let shows = Shows::new(lines.iter().map(|(_, l)| l).chain(&old).chain(&young));
         for (_, l) in lines.iter().filter(|(i, _)| fold[*i]) { t.count(l, &shows) }

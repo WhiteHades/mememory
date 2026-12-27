@@ -724,6 +724,7 @@ fn codex_notify(payload: &str) -> Result<()> {
 fn serve(actor: &str, everywhere: bool) -> Result<()> {
     let mut store = Store::open()?;
     store.warm = true;
+    let catalog = std::cell::LazyCell::new(|| tools().to_string());
     if !everywhere { store.scopes = cwd_scopes() }
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
@@ -735,7 +736,7 @@ fn serve(actor: &str, everywhere: bool) -> Result<()> {
             out.flush()?;
             continue;
         };
-        let Some(id) = req.get("id").cloned() else { continue }; // notifications need no reply
+        let Some(id) = req.get("id") else { continue }; // notifications need no reply
         let result = match req["method"].as_str().unwrap_or("") {
             "initialize" => Ok(json!({
                 "protocolVersion": req["params"]["protocolVersion"].as_str().filter(|v| ["2025-06-18", "2025-03-26", "2024-11-05"].contains(v)).unwrap_or("2025-06-18"),
@@ -744,7 +745,11 @@ fn serve(actor: &str, everywhere: bool) -> Result<()> {
                 "instructions": "Local lasting memory shared by all agents. Start with mem_brief (one call, one line per item), then mem_show only what you need. Memories carry valid dates; check the live source for anything that may have changed since. Add durable facts, decisions and audits; update instead of duplicating."
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/list" => {
+                writeln!(out, r#"{{"id":{id},"jsonrpc":"2.0","result":{{"tools":{}}}}}"#, *catalog)?;
+                out.flush()?;
+                continue;
+            }
             "tools/call" => Ok(match call(&mut store, actor, &req["params"]) {
                 Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
                 Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),
@@ -762,11 +767,8 @@ fn serve(actor: &str, everywhere: bool) -> Result<()> {
 }
 
 fn tools() -> Value {
-    // MEM_TOOLS=read lists only the read tools, which keeps a read only agent's prompt small.
-    let read_only = mememory::setting("MEM_TOOLS").is_some_and(|v| v == "read");
     let s = |d: &str| json!({"type": "string", "description": d});
-    let tags = json!({"type": "array", "items": {"type": "string"}});
-    let all = json!([
+    let mut tools = json!([
         {"name": "mem_brief", "description": "Start here: one line per current task, decision, rule and fact, with its date, plus the latest audits. Pass a tag (e.g. my-project) to narrow it.",
          "inputSchema": {"type": "object", "properties": {"tag": s("only memories with this tag"), "budget": {"type": "integer", "minimum": 0, "description": "about this many tokens; 0 means everything"}}}},
         {"name": "mem_search", "description": "Search memories by keywords (typo tolerant). Returns id, kind, name and title.",
@@ -774,6 +776,10 @@ fn tools() -> Value {
             "tag": s("only this tag, e.g. my-project"), "as_of": s("YYYY-MM-DD: what was true then"), "limit": {"type": "integer"}}, "required": ["query"]}},
         {"name": "mem_show", "description": "Full memory: body, source, valid dates, tags, links and earlier versions.",
          "inputSchema": {"type": "object", "properties": {"target": s("name or id")}, "required": ["target"]}},
+    ]);
+    if mememory::setting("MEM_TOOLS").as_deref() == Some("read") { return tools }
+    let tags = json!({"type": "array", "items": {"type": "string"}});
+    let mut more = json!([
         {"name": "mem_add", "description": "Add a durable memory. Same content twice does nothing. Never store secrets.",
          "inputSchema": {"type": "object", "properties": {"kind": s("user|feedback|project|reference|decision|audit|task"), "title": s("one line"),
             "body": s("details"), "name": s("stable slug"), "source": s("path, URL, commit or message id"), "tags": tags,
@@ -787,8 +793,8 @@ fn tools() -> Value {
         {"name": "mem_log", "description": "Latest events in the history.",
          "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}}}}
     ]);
-    if !read_only { return all }
-    Value::Array(all.as_array().unwrap().iter().filter(|t| ["mem_brief", "mem_search", "mem_show"].contains(&t["name"].as_str().unwrap_or(""))).cloned().collect())
+    tools.as_array_mut().unwrap().append(more.as_array_mut().unwrap());
+    tools
 }
 
 fn call(store: &mut Store, actor: &str, p: &Value) -> Result<String> {

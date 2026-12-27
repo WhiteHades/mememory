@@ -1992,8 +1992,8 @@ fn front_value(front: &str, key: &str) -> Option<String> {
     front.lines().find_map(|line| line.trim_start().strip_prefix(key)?.strip_prefix(':').map(yaml_unstr))
 }
 
-fn wiki_links(body: &str) -> Vec<String> {
-    body.split("[[").skip(1).filter_map(|s| s.split_once("]]").map(|(t, _)| t.trim().to_string())).collect()
+fn wiki_links(body: &str) -> impl Iterator<Item = Box<str>> {
+    body.split("[[").skip(1).filter_map(|s| s.split_once("]]").map(|(t, _)| t.trim().into()))
 }
 
 fn yaml_str(s: &str) -> String {

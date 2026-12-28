@@ -2281,9 +2281,15 @@ fn insert_memory(conn: &Connection, seq: i64, at: i64, r: &Value, text: bool) ->
 
 #[allow(clippy::too_many_arguments)]
 fn index(conn: &Connection, id: i64, kind: &str, title: &str, body: &str, tags: &str, name: Option<&str>, replace: bool) -> Result<()> {
-    let table = if kind == "event" { "fts_events" } else { "fts" };
-    if replace { conn.prepare_cached(&format!("DELETE FROM {table} WHERE rowid=?1"))?.execute([id])?; }
-    conn.prepare_cached(&format!("INSERT INTO {table}(rowid, title, body, tags, name) VALUES (?1,?2,?3,?4,?5)"))?.execute(params![id, title, body, tags, name.unwrap_or("")])?;
+    macro_rules! statements {
+        ($table:literal) => { (
+            concat!("DELETE FROM ", $table, " WHERE rowid=?1"),
+            concat!("INSERT INTO ", $table, "(rowid, title, body, tags, name) VALUES (?1,?2,?3,?4,?5)"),
+        ) };
+    }
+    let (delete, insert) = if kind == "event" { statements!("fts_events") } else { statements!("fts") };
+    if replace { conn.prepare_cached(delete)?.execute([id])?; }
+    conn.prepare_cached(insert)?.execute(params![id, title, body, tags, name.unwrap_or("")])?;
     Ok(())
 }
 

@@ -108,13 +108,15 @@ struct Args {
     #[arg(long)] valid_from: Option<String>,
 }
 
-impl From<Args> for Fields {
-    fn from(a: Args) -> Self {
+impl TryFrom<Args> for Fields {
+    type Error = anyhow::Error;
+
+    fn try_from(a: Args) -> Result<Self> {
         let body = match a.body.as_deref() {
-            Some("-") => { let mut s = String::new(); std::io::stdin().read_to_string(&mut s).ok(); Some(s) }
+            Some("-") => Some(std::io::read_to_string(std::io::stdin()).context("reading --body from stdin")?),
             _ => a.body,
         };
-        Fields { kind: a.kind, title: a.title, body, name: a.name, source: a.source, tags: a.tags, links: a.links, valid_from: a.valid_from }
+        Ok(Fields { kind: a.kind, title: a.title, body, name: a.name, source: a.source, tags: a.tags, links: a.links, valid_from: a.valid_from })
     }
 }
 
@@ -141,10 +143,10 @@ fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Init => println!("{}", store.path.display()),
         Cmd::Add(a) => {
-            let (id, created) = store.add(&actor, a.into())?;
+            let (id, created) = store.add(&actor, a.try_into()?)?;
             println!("{}{}", hex_id(id), if created { "" } else { " (exists)" });
         }
-        Cmd::Update { target, fields } => println!("{}", hex_id(store.update(&actor, &target, fields.into())?)),
+        Cmd::Update { target, fields } => println!("{}", hex_id(store.update(&actor, &target, fields.try_into()?)?)),
         Cmd::Retire { target, reason } => println!("{} retired", hex_id(store.retire(&actor, &target, &reason)?)),
         Cmd::Link { src, rel, dst } => store.link(&actor, &src, &rel, &dst, false)?,
         Cmd::Unlink { src, rel, dst } => store.link(&actor, &src, &rel, &dst, true)?,

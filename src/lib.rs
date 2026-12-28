@@ -211,6 +211,8 @@ pub struct Store {
     key_path: PathBuf,
     /// Loaded on first meaning search; None inside when the model is not installed.
     embedder: Option<Option<semantic::Embedder>>,
+    /// Last search known to have exhausted both dense pools and succeeded on the table.
+    exhausted: Option<[u8; 32]>,
     /// When set, search and brief show only global memories and those tagged `in-<scope>` for one of these.
     pub scopes: Option<Vec<String>>,
     /// Set by a long running process (the MCP server): the model widens its weights once on load.
@@ -476,7 +478,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS vector_state(k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS queue_receipts(hash BLOB PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS queue_receipts_seq ON queue_receipts(seq);")?;
-        Ok(Store { conn, canonical_path, path, key_path: key_path(), embedder: None, scopes: None, warm: false })
+        Ok(Store { conn, canonical_path, path, key_path: key_path(), embedder: None, exhausted: None, scopes: None, warm: false })
     }
 
     /// Open an existing store for reading only: nothing is created, migrated or written, and a store at another
@@ -489,7 +491,7 @@ impl Store {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(version == VERSION, "{}: schema version {version}, this build reads {VERSION}; {}", path.display(),
             if version < VERSION { "run any mememory command once to upgrade it" } else { "use a build as new as the store" });
-        Ok(Store { conn, canonical_path, path, key_path: key_path(), embedder: None, scopes: None, warm: false })
+        Ok(Store { conn, canonical_path, path, key_path: key_path(), embedder: None, exhausted: None, scopes: None, warm: false })
     }
 
     /// The signing key. Created atomically on first use of an empty log; never regenerated for an existing one.
@@ -839,11 +841,23 @@ impl Store {
     /// The current memories closest in meaning to the query vector `q`, best first: at most `k`, each scoring at
     /// least `min`, within the store's scope. Vectors stream through a bounded buffer, so memory stays flat.
     fn nearest(&mut self, q: &[f32], kind: Option<&str>, tag: Option<&str>, k: usize, min: f32) -> Result<Vec<(Hit, f32)>> {
+        let score = semantic::cosine_scorer(q);
+        let mut probe = None;
+        let file = if self.warm && let Some(kind) = kind {
+            let _snapshot = self.conn.unchecked_transaction()?;
+            let file = self.vec_open()?;
+            if let Some((f, n)) = &file && *n > 4096
+                && let Ok(Some(key)) = self.kind_probe(f, q, kind, tag, k, min) {
+                probe = Some(key);
+                if self.exhausted == probe && let Ok(Some(hits)) = self.nearest_kind(kind, tag, k, min, score) {
+                    return Ok(hits)
+                }
+            }
+            file
+        } else { self.vec_open()? };
         // First the vectors alone, read in file order with no lookups, keeping the best `pool` by meaning. When at
         // least `k` of them pass the checks, they are exactly the best `k` that pass: anything outside the pool
         // scores lower. Otherwise the pool grows once, then the scan joins every memory as before.
-        let file = self.vec_open()?;
-        let score = semantic::cosine_scorer(q);
         let mut pool = (4 * k + 64).max(512);
         for _ in 0..2 {
             // Each worker keeps its best pool and counts all qualifying rows to detect truncation.
@@ -876,6 +890,7 @@ impl Store {
             let (mut best, seen) = match dense {
                 Some(parts) => parts.into_iter().fold((Vec::new(), 0), |(mut b, s), (part, n)| { b.extend(part); (b, s + n) }),
                 None => {
+                    probe = None;
                     let (mut best, mut seen) = (Vec::new(), 0);
                     let mut stmt = self.conn.prepare_cached("SELECT id, v FROM vectors")?;
                     let mut rows = stmt.query([])?;
@@ -905,7 +920,40 @@ impl Store {
                 if s >= min { best.push((s, r.get(0)?)); if best.len() >= 4 * k + 64 { top(&mut best, k) } }
             }
         }
-        self.passing(best, kind, tag, k)
+        let hits = self.passing(best, kind, tag, k)?;
+        self.exhausted = probe;
+        Ok(hits)
+    }
+
+    // Even unrelated rows can fail to decode in passing. Skip the scans only after
+    // the same search exhausted them successfully on unchanged inputs.
+    fn kind_probe(&self, file: &fs::File, q: &[f32], kind: &str, tag: Option<&str>, k: usize, min: f32) -> Result<Option<[u8; 32]>> {
+        // Probe before filtering so even a missing tag costs at most 21 index entries.
+        if self.conn.prepare_cached("SELECT 1 FROM memories WHERE valid_to IS NULL AND kind != 'event' AND kind = ?1 LIMIT 1 OFFSET 20")?.exists([kind])? {
+            return Ok(None)
+        }
+        // data_version tracks other connections, total_changes tracks our own.
+        let version: i64 = self.conn.prepare_cached("PRAGMA data_version")?.query_row([], |r| r.get(0))?;
+        let mut hash = Sha256::new();
+        for x in q { hash.update(x.to_le_bytes()) }
+        serde_json::to_writer(&mut hash, &(kind, tag, &self.scopes, k, min.to_bits(), version, self.conn.total_changes(), stamp(&file.metadata()?)))?;
+        Ok(Some(hash.finalize().into()))
+    }
+
+    // At most 20 current memories. Score them all and use the same ordering and filters.
+    fn nearest_kind(&self, kind: &str, tag: Option<&str>, k: usize, min: f32, score: impl Fn(&[u8]) -> f32) -> Result<Option<Vec<(Hit, f32)>>> {
+        let mut stmt = self.conn.prepare_cached("SELECT v.id, v.v FROM memories m CROSS JOIN vectors v ON v.id = m.id
+            WHERE m.valid_to IS NULL AND m.kind != 'event' AND m.kind = ?1")?;
+        let mut rows = stmt.query([kind])?;
+        let mut best = Vec::new();
+        while let Some(r) = rows.next()? {
+            // Leave mixed formats to the original search because the dense file omits them.
+            let Ok(v) = r.get_ref(1)?.as_blob() else { return Ok(None) };
+            if v.len() != VEC_REC - 8 { return Ok(None) }
+            let s = score(v);
+            if s >= min { best.push((s, r.get(0)?)) }
+        }
+        self.passing(best, Some(kind), tag, k).map(Some)
     }
 
     /// The candidates, best first, that are current, of `kind`, carry `tag` and are in scope; at most `k`.

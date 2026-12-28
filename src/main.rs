@@ -417,8 +417,6 @@ fn sync_all(store: &mut Store, actor: &str) -> Vec<(bool, String)> {
     }).collect()
 }
 
-use mememory::in_scope;
-
 /// The scopes of the folder this process runs in (agents start mem and its MCP server in the project folder).
 fn cwd_scopes() -> Option<Vec<String>> { std::env::current_dir().ok().map(|d| scopes_for(&d).0) }
 
@@ -441,8 +439,8 @@ fn fence(lines: &[String]) -> String {
 }
 
 fn hook_context(event: &str, text: String) -> Result<()> {
-    println!(r#"{{"hookSpecificOutput":{{"additionalContext":{},"hookEventName":{}}}}}"#,
-        Value::String(text), Value::String(event.into()));
+    writeln!(std::io::stdout().lock(), r#"{{"hookSpecificOutput":{{"additionalContext":{},"hookEventName":{}}}}}"#,
+        Value::String(text), Value::String(event.into()))?;
     Ok(())
 }
 
@@ -451,10 +449,42 @@ fn session_file(session: &str) -> PathBuf {
     state_dir().join("sessions").join(if safe.is_empty() { "unknown".into() } else { safe })
 }
 
-fn remember_seq(session: &str, seq: i64) {
-    let f = session_file(session);
-    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
-    let _ = std::fs::write(f, seq.to_string());
+// Lock the same file from before choosing a snapshot through publishing its sequence.
+// Only a newly created marker can skip history. Retry an interrupted empty one.
+fn lock_session(session: &str) -> Result<(std::fs::File, bool)> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::os::unix::fs::MetadataExt;
+    let path = session_file(session);
+    let dir = path.parent().unwrap();
+    if !dir.exists() { std::fs::create_dir_all(dir)? }
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let dir = open(dir, flags | OFlags::DIRECTORY, Mode::empty())?;
+    let name = path.file_name().unwrap();
+    let flags = flags | OFlags::RDWR;
+    for _ in 0..3 {
+        let (fd, created) = match openat(&dir, name, flags, Mode::empty()) {
+            Ok(fd) => (fd, false),
+            Err(rustix::io::Errno::NOENT) => match openat(&dir, name, flags | OFlags::CREATE | OFlags::EXCL, Mode::RUSR | Mode::WUSR) {
+                Err(rustix::io::Errno::EXIST) => continue,
+                fd => (fd?, true),
+            },
+            Err(e) => return Err(e.into()),
+        };
+        let file = std::fs::File::from(fd);
+        file.lock()?;
+        let meta = file.metadata()?;
+        if meta.nlink() == 0 { continue } // Cleanup won before the lock.
+        anyhow::ensure!(meta.is_file() && meta.nlink() == 1, "invalid session file");
+        return Ok((file, created))
+    }
+    anyhow::bail!("session file removed during open")
+}
+
+fn remember_seq(file: &std::fs::File, seq: i64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let text = seq.to_string();
+    file.write_all_at(text.as_bytes(), 0)?;
+    file.set_len(text.len() as u64)
 }
 
 /// Session start: repair what an update may have broken, sync this project's memory folder, then give the
@@ -475,11 +505,14 @@ fn session_start(actor: &str, session: &str, cwd: &str) -> Result<()> {
     let dir = claude_dirs().contains(&config).then(|| config.join("projects").join(project_key(cwd)).join("memory"));
     let budget = budget_or(None, "MEM_START_TOKENS", 250);
     let bytes = budget.map(|b| b.saturating_mul(4).saturating_sub(FENCE_LEN));
+    let marker = lock_session(session).ok().map(|(file, _)| file);
+    // A failed first delivery must leave a cursor the next prompt can retry.
+    if let Some(file) = &marker && file.metadata()?.len() == 0 { remember_seq(file, 0)? }
     let (seq, lines) = store.session_lines(actor, dir.as_deref(), &scopes, &tag, bytes)?;
+    if !lines.is_empty() { hook_context("SessionStart", fence(&lines))? }
+    if let Some(file) = marker { let _ = remember_seq(&file, seq); }
     if !mememory::flag("MEM_NO_VECTORS") && (!mememory::semantic::installed() || store.vectors_pending().unwrap_or(false)) { spawn_model_install() }
-    remember_seq(session, seq);
-    if lines.is_empty() { return Ok(()) }
-    hook_context("SessionStart", fence(&lines))
+    Ok(())
 }
 
 /// Each prompt: only what changed in memory since this session last looked, so a long session stays current.
@@ -492,19 +525,20 @@ const RECALL_CHARS: usize = 600;
 
 fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     let mut store = Store::open()?;
-    let Ok(last) = std::fs::read_to_string(session_file(session)).map(|t| t.trim().parse::<i64>().unwrap_or(0)) else {
-        return { remember_seq(session, store.max_seq()?); Ok(()) };
-    };
-    let (scopes, _) = scopes_for(Path::new(cwd));
+    let (marker, created) = lock_session(session)?;
+    let mut buf = [0; 32];
+    let n = marker.metadata()?.len().min(buf.len() as u64) as usize;
+    let text = &mut buf[..n];
+    (&marker).read_exact(text)?;
+    if created && text.is_empty() { return Ok(remember_seq(&marker, store.max_seq()?)?) }
+    let last = std::str::from_utf8(text).unwrap_or("").trim().parse::<i64>().unwrap_or(0);
+    store.scopes = Some(scopes_for(Path::new(cwd)).0);
+    let (seq, changed, retired) = store.prompt_changes(last)?;
     // Ten changes at most; past that, a pointer, so the session knows it has not seen them all.
-    let changed = store.facts(&[], last, 11, |f| in_scope(&f.tags, &scopes))?;
     let more = changed.len() > 10;
     let mut lines: Vec<String> = changed.into_iter().take(10)
         .map(|f| format!("{} {}: {}", f.kind, label(f.name, f.id), esc(&f.title))).collect();
     if more { lines.push("more changed than shown here: mememory brief".into()) }
-    store.scopes = Some(scopes);
-    let retired = store.retired_since(last)?;
-    remember_seq(session, store.max_seq()?);
     if !retired.is_empty() { lines.push(format!("no longer current: {}", esc(&retired.join(", ")))) }
     if !lines.is_empty() { lines.insert(0, "Changed since your last turn:".into()) }
     // Recall: up to three memories clearly about this prompt, each shown once per session, so the agent
@@ -539,8 +573,13 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     // The process ends right after this: leave closing the database and freeing the model to the OS, so a
     // read only hook skips the checkpoint SQLite runs when its last connection closes.
     std::mem::forget(store);
-    if lines.is_empty() { return Ok(()) }
-    hook_context("UserPromptSubmit", fence(&lines))
+    if !lines.is_empty() { hook_context("UserPromptSubmit", fence(&lines))? }
+    if seq == last {
+        let _ = marker.set_modified(std::time::SystemTime::now());
+    } else {
+        remember_seq(&marker, seq)?;
+    }
+    Ok(())
 }
 
 /// Start a background `mememory doctor --fix` to fetch the model or embed waiting memories, at most once an hour.
@@ -769,12 +808,20 @@ fn doctor(fix: bool, quick: bool, check_store: bool) -> Result<bool> {
         let sessions = state_dir().join("sessions");
         let real_dir = std::fs::symlink_metadata(&sessions).is_ok_and(|m| m.is_dir());
         if let Some(rd) = real_dir.then(|| std::fs::read_dir(&sessions).ok()).flatten() {
+            use std::os::unix::fs::MetadataExt;
             for e in rd.flatten() {
                 let (Ok(t), name) = (e.file_type(), e.file_name().to_string_lossy().into_owned()) else { continue };
                 let stem = name.strip_suffix(".seen").unwrap_or(&name);
                 let marker = !stem.is_empty() && stem.len() <= 80 && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && (t.is_file() || (t.is_dir() && stem != name));
-                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 14 * 86_400);
-                if marker && old { let _ = if t.is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) }; }
+                let old = |m: std::io::Result<std::fs::Metadata>| m.and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 14 * 86_400);
+                if !marker || !old(e.metadata()) { continue }
+                if t.is_dir() { let _ = std::fs::remove_dir_all(e.path()); }
+                else if let Ok(file) = rustix::fs::open(e.path(), rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK, rustix::fs::Mode::empty()).map(std::fs::File::from)
+                    && file.try_lock().is_ok() && let Ok(locked) = file.metadata()
+                    && locked.nlink() == 1 && e.metadata().is_ok_and(|m| m.ino() == locked.ino() && m.dev() == locked.dev())
+                    && old(Ok(locked)) {
+                    let _ = std::fs::remove_file(e.path());
+                }
             }
         }
     }

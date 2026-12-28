@@ -1763,7 +1763,8 @@ impl Store {
             let file = format!("{name}.md");
             if keep.is_some_and(|k| k.contains(&file)) { continue }
             if since.is_none_or(|w| *seq > w) || rewrite.contains(&file) || tagged.contains(id) || !dir.join(&file).exists() {
-                let body = memory_record(&self.conn, *id, *seq)?["body"].as_str().unwrap_or("").trim_end().to_string();
+                let body = memory_record(&self.conn, *id, *seq)?.get_mut("body").map(Value::take).unwrap_or_default();
+                let body = body.as_str().unwrap_or("").trim_end();
                 write_if_changed(&dir.join(&file), &format!("---\nname: {name}\ndescription: {}\nmetadata:\n  type: {kind}\n---\n\n{body}\n", yaml_str(title)))?;
             }
         }

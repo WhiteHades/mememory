@@ -1857,15 +1857,19 @@ impl Store {
         }
         // Each sealed log is read under an exclusive lock, which waits for any writer that opened it before the rename.
         let mut lines = Vec::new();
+        let mut latest = vec![None; segs.len()];
         for (i, (_, path)) in segs.iter().enumerate() {
             let Some(f) = open_plain(path)? else { continue };
             if wait { f.lock()? } else if f.try_lock().is_err() { return Ok(()) }
             let mut s = String::new();
             (&f).read_to_string(&mut s)?;
-            lines.extend(s.lines().filter_map(use_line).map(|l| (i, l)));
+            for line in s.lines().filter_map(use_line) {
+                latest[i] = latest[i].max(Some(line.0));
+                lines.push((i, line));
+            }
         }
         let cutoff = now() - 2 * 86_400;
-        let fold: Vec<bool> = (0..segs.len()).map(|i| lines.iter().filter(|(j, _)| *j == i).all(|(_, l)| l.0 < cutoff)).collect();
+        let fold: Vec<bool> = latest.into_iter().map(|at| at.is_none_or(|t| t < cutoff)).collect();
         // Rows an earlier format kept inside the totals count once old enough, like any sealed line.
         let raw = std::mem::take(&mut t.raw);
         if !fold.contains(&true) && raw.iter().all(|l| l.0 >= cutoff) && still.len() == t.folded.len() { return Ok(()) }

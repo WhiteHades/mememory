@@ -358,7 +358,9 @@ fn project_path(key: &str) -> Option<PathBuf> {
             let variants = (take > 1).then(|| [joined.replace('-', "_"), joined.replace('-', ".")]);
             for name in [joined, dotted].into_iter().chain(variants.into_iter().flatten()) {
                 let next = base.join(name);
-                if next.is_dir() && let Some(p) = walk(next, &parts[take..]) { return Some(p) }
+                // Retry a failed lookup before choosing another scope, without repeating the subtree.
+                let metadata = next.metadata().or_else(|_| next.metadata());
+                if metadata.is_ok_and(|m| m.is_dir()) && let Some(p) = walk(next, &parts[take..]) { return Some(p) }
             }
         }
         None

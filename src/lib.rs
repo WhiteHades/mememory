@@ -2292,8 +2292,9 @@ fn apply(conn: &Connection, seq: i64, at: i64, op: &str, b: &Value, text: bool) 
         "unlink" => { conn.prepare_cached("DELETE FROM links WHERE src=?1 AND rel=?2 AND dst=?3")?.execute(params![i(b, "src"), b["rel"].as_str(), i(b, "dst")])?; }
         "tag" => {
             let id = i(b, "id").context("tag without id")?;
-            let (kind, title, name, tags, mseq): (String, String, Option<String>, String, i64) = conn.query_row(
-                "SELECT kind, title, name, tags, seq FROM memories WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+            let (kind, title, name, tags, mseq): (String, String, Option<String>, String, i64) = conn
+                .prepare_cached("SELECT kind, title, name, tags, seq FROM memories WHERE id=?1")?
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
             let mut all: Vec<&str> = tags.split(' ').filter(|t| !t.is_empty()).chain(b["tag"].as_str()).collect();
             all.sort();
             all.dedup();

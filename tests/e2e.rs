@@ -33,6 +33,11 @@ fn end_to_end() {
 
     let a = ok(&dir, &["add", "--kind", "reference", "--name", "deploy-notes", "--title", "Deploy checklist", "--body", "run migrations, then restart the api", "--tag", "ops", "--valid-from", "2026-11-01"]);
     let a = a.trim().to_string();
+    let invalid = dir.join("invalid-body");
+    std::fs::write(&invalid, b"partial\xff").unwrap();
+    let failed = command(&dir).args(["update", "deploy-notes", "--body", "-"])
+        .stdin(std::fs::File::open(invalid).unwrap()).output().unwrap();
+    assert!(!failed.status.success() && ok(&dir, &["verify"]).starts_with("ok: 1 events"));
     assert!(ok(&dir, &["add", "--kind", "reference", "--name", "deploy-notes", "--title", "Deploy checklist", "--body", "run migrations, then restart the api"]).contains("(exists)"));
     let status = ok(&dir, &["add", "--kind", "feedback", "--name", "status-update", "--title", "Status update as a dashboard", "--body", "keep the layout compact and consistent", "--tag", "health", "--link", &format!("relates:{a}")]);
 

@@ -558,7 +558,7 @@ fn dot_i16(a: &[i16], b: &[i16]) -> i32 {
     let (a, _) = a.as_chunks::<32>();
     let (b, _) = b.as_chunks::<32>();
     for (x, y) in a.iter().zip(b) { for i in 0..32 { acc[i] += i32::from(x[i]) * i32::from(y[i]) } }
-    acc.iter().sum()
+    acc.into_iter().fold(0, i32::wrapping_add)
 }
 
 /// A layer input as 12 bit integers, one scale per token, so a product of two sums fits 32 bits over

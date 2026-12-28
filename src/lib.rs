@@ -812,7 +812,22 @@ impl Store {
         self.embedder.as_mut().and_then(Option::as_mut)
     }
 
-    pub fn max_seq(&self) -> Result<i64> { Ok(self.conn.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))?) }
+    // Keep the head statement on its row until the related reads finish. SQLite holds the same
+    // read snapshot for that whole interval, even if another connection commits in WAL mode.
+    fn with_head<T>(&self, read: impl FnOnce(i64) -> Result<T>) -> Result<T> {
+        self.conn.query_row_and_then("SELECT coalesce(max(seq), 0) FROM events", [], |r| read(r.get(0)?))
+    }
+
+    pub fn max_seq(&self) -> Result<i64> { self.with_head(Ok) }
+
+    /// Return the checkpoint and the changes it covers, with one extra fact to signal overflow.
+    pub fn prompt_changes(&self, last: i64) -> Result<(i64, Vec<Fact>, Vec<String>)> {
+        self.with_head(|seq| {
+            if seq == last { return Ok((seq, Vec::new(), Vec::new())) }
+            let changed = self.facts(&[], last, 11, |f| self.scopes.as_deref().is_none_or(|s| in_scope(&f.tags, s)))?;
+            Ok((seq, changed, self.retired_since(last)?))
+        })
+    }
 
     /// Current memories other than events written after event `since`, newest first: only `kinds` when given,
     /// and at most `limit` of those `keep` accepts. Rows stream until then, so memories `keep` turns away, such
@@ -1562,9 +1577,10 @@ impl Store {
             return Ok((*seq, lines))
         }
         let synced = ready && dir.is_none_or(|d| self.sync_locked(actor, d, Some(scopes), Some(tag)).is_ok());
-        let seq = self.max_seq()?;
         let limit = if bytes.is_some() { BRIEF_SCAN } else { usize::MAX };
-        let facts = self.facts(&SESSION_KINDS, 0, limit, |f| in_scope(&f.tags, scopes))?;
+        let (seq, facts) = self.with_head(|seq| {
+            Ok((seq, self.facts(&SESSION_KINDS, 0, limit, |f| in_scope(&f.tags, scopes))?))
+        })?;
         let more = if facts.len() == limit { vec![("task".to_string(), String::new(), String::new()), ("decision".to_string(), String::new(), String::new())] } else { Vec::new() };
         let mut audits = 0;
         let items = facts.into_iter()

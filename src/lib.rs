@@ -218,7 +218,7 @@ pub struct Store {
     embedder: Option<Option<semantic::Embedder>>,
     /// Last search known to have exhausted both dense pools and succeeded on the table.
     exhausted: Option<ExhaustedSearch>,
-    /// When set, search and brief show only global memories and those tagged `in-<scope>` for one of these.
+    /// When set, search, brief and retirement notices show only global memories and those tagged `in-<scope>` for one of these.
     pub scopes: Option<Vec<String>>,
     /// Set by a long running process (the MCP server): the model widens its weights once on load.
     pub warm: bool,
@@ -1007,16 +1007,21 @@ impl Store {
         Ok(ids)
     }
 
-    /// Names (or titles) of memories retired after event `seq`.
+    /// Names (or titles) of memories in scope retired after event `seq`.
     pub fn retired_since(&self, seq: i64) -> Result<Vec<String>> {
         let mut names = Vec::new();
         let mut lookup = None;
         self.change_ids("SELECT body FROM events WHERE seq > ?1 AND op = 'retire' ORDER BY seq", seq, |id| {
             let stmt = match &mut lookup {
                 Some(stmt) => stmt,
-                None => lookup.insert(self.conn.prepare_cached("SELECT coalesce(name, title) FROM memories WHERE id=?1")?),
+                None => lookup.insert(self.conn.prepare_cached("SELECT coalesce(name, title), tags FROM memories WHERE id=?1")?),
             };
-            names.push(label(stmt.query_row([id], |r| r.get(0)).optional()?, id));
+            if let Some(row) = stmt.query([id])?.next()? {
+                if let Some(scopes) = &self.scopes && !in_scope(row.get_ref(1)?.as_str()?, scopes) { return Ok(()) }
+                names.push(row.get(0)?);
+            } else {
+                names.push(hex_id(id));
+            }
             Ok(())
         })?;
         Ok(names)

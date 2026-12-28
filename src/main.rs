@@ -502,6 +502,7 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     let mut lines: Vec<String> = changed.into_iter().take(10)
         .map(|f| format!("{} {}: {}", f.kind, label(f.name, f.id), esc(&f.title))).collect();
     if more { lines.push("more changed than shown here: mememory brief".into()) }
+    store.scopes = Some(scopes);
     let retired = store.retired_since(last)?;
     remember_seq(session, store.max_seq()?);
     if !retired.is_empty() { lines.push(format!("no longer current: {}", esc(&retired.join(", ")))) }
@@ -523,7 +524,6 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
             }
         }
         let _ = std::fs::create_dir_all(&seen);
-        store.scopes = Some(scopes);
         let gap = mememory::setting("MEM_RECALL_GAP").and_then(|v| v.parse().ok()).unwrap_or(RECALL_GAP);
         let query = if prompt.len() <= RECALL_CHARS { prompt } else {
             prompt.char_indices().nth(RECALL_CHARS).map_or(prompt, |(end, _)| &prompt[..end])

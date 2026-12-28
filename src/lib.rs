@@ -1328,9 +1328,20 @@ impl Store {
             self.conn.prepare_cached("SELECT name, kind, title, tags, valid_from, valid_to, superseded_by, seq FROM memories WHERE id=?1")?
                 .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
                 .optional()?.with_context(|| format!("no memory {}", hex_id(id)))?;
-        let mut rec = memory_record(&self.conn, id, seq)?;
-        let (actor, at): (String, i64) = self.conn.prepare_cached("SELECT actor, at FROM events WHERE seq=?1")?
-            .query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (mut rec, actor, at): (_, String, i64) = {
+            use rusqlite::Error;
+            let mut stmt = self.conn.prepare_cached("SELECT op, body, actor, at FROM events WHERE seq=?1")?;
+            let mut rows = stmt.query([seq])?;
+            let row = rows.next()?.ok_or(Error::QueryReturnedNoRows)?;
+            let rec = decode_memory_record(row, id, seq)?;
+            // Keep the column numbers reported by the original actor and time query.
+            let metadata_error = |e| match e {
+                Error::InvalidColumnType(i, name, ty) => Error::InvalidColumnType(i - 2, name, ty),
+                Error::Utf8Error(i, err) => Error::Utf8Error(i - 2, err),
+                e => e,
+            };
+            (rec, row.get(2).map_err(metadata_error)?, row.get(3).map_err(metadata_error)?)
+        };
         let mut stmt = self.conn.prepare_cached(
             "SELECT 'out', l.rel, l.dst, m.title FROM links l LEFT JOIN memories m ON m.id=l.dst WHERE l.src=?1
              UNION ALL SELECT 'in', l.rel, l.src, m.title FROM links l LEFT JOIN memories m ON m.id=l.src WHERE l.dst=?1")?;
@@ -2150,6 +2161,10 @@ fn memory_record(conn: &Connection, id: i64, seq: i64) -> Result<Value> {
     let mut stmt = conn.prepare_cached("SELECT op, body FROM events WHERE seq=?1")?;
     let mut rows = stmt.query([seq])?;
     let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    decode_memory_record(row, id, seq)
+}
+
+fn decode_memory_record(row: &rusqlite::Row<'_>, id: i64, seq: i64) -> Result<Value> {
     let op: String = row.get(0)?;
     let data = row.get_ref(1)?;
     let bytes = data.as_blob().map_err(|_| rusqlite::Error::InvalidColumnType(1, "body".into(), data.data_type()))?;

@@ -454,8 +454,14 @@ fn remember_seq(session: &str, seq: i64) {
 /// Session start: repair what an update may have broken, sync this project's memory folder, then give the
 /// agent the open tasks, decisions and newest audit for this project, fenced as data.
 fn session_start(actor: &str, session: &str, cwd: &str) -> Result<()> {
-    let _ = doctor(true, true, false);
-    let mut store = Store::open()?;
+    // Creating a store can also create a config directory that doctor needs to see.
+    let initialize = !mememory::db_path().is_file();
+    let _ = doctor(true, true, initialize);
+    // Resolve the store after repairs. Retry only if doctor did not already try to open it.
+    let mut store = match Store::open() {
+        Err(_) if !initialize => Store::open()?,
+        opened => opened?,
+    };
     let _ = store.drain(actor);
     let (scopes, tag) = scopes_for(Path::new(cwd));
     // Only a config folder doctor wires: an isolated store (MEM_DB) never writes into a real agent folder.
@@ -588,11 +594,11 @@ fn has_hook(groups: &Value, want: &str) -> bool {
 
 /// Run the checks; with `fix`, repair what failed. `quick` skips the slow model and vector steps.
 /// Returns true when everything is fine afterwards.
-fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
+fn doctor(fix: bool, quick: bool, check_store: bool) -> Result<bool> {
     let mut ok = true;
     let mut say = |good: bool, fixed: bool, what: &str, detail: String| {
         ok &= good || fixed;
-        if print { println!("{:<6} {what}: {detail}", if fixed { "fixed" } else if good { "ok" } else { "fail" }) }
+        if !quick { println!("{:<6} {what}: {detail}", if fixed { "fixed" } else if good { "ok" } else { "fail" }) }
     };
     // The command every agent calls. A store chosen through MEM_DB (tests) leaves the real one alone.
     let isolated = std::env::var_os("MEM_DB").is_some();
@@ -623,11 +629,12 @@ fn doctor(fix: bool, quick: bool, print: bool) -> Result<bool> {
         if fix && old.is_symlink() && !old.exists() { let _ = std::fs::remove_file(&old); }
     }
     let bin = link.display().to_string();
-    // The store itself.
     // The structural check reads the whole file, so it runs only in a full doctor, not at every session start.
-    match Store::open().and_then(|s| if quick { Ok(()) } else { s.quick_check() }) {
-        Ok(()) => say(true, false, "store", mememory::db_path().display().to_string()),
-        Err(e) => say(false, false, "store", format!("{e:#}")),
+    if check_store {
+        match Store::open().and_then(|s| if quick { Ok(()) } else { s.quick_check() }) {
+            Ok(()) => say(true, false, "store", mememory::db_path().display().to_string()),
+            Err(e) => say(false, false, "store", format!("{e:#}")),
+        }
     }
     // Hooks and MCP in every Claude config folder.
     for dir in claude_dirs() {

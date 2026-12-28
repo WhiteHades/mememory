@@ -204,6 +204,11 @@ pub const BRIEF_SCAN: usize = 1000;
 /// the background. The prompt hook embeds none, so a large unembedded store never blocks a prompt.
 const QUICK_EMBED: usize = 8;
 
+struct ExhaustedSearch {
+    key: [u8; 32],
+    scores: Vec<(f32, i64)>,
+}
+
 pub struct Store {
     conn: Connection,
     pub path: PathBuf,
@@ -212,7 +217,7 @@ pub struct Store {
     /// Loaded on first meaning search; None inside when the model is not installed.
     embedder: Option<Option<semantic::Embedder>>,
     /// Last search known to have exhausted both dense pools and succeeded on the table.
-    exhausted: Option<[u8; 32]>,
+    exhausted: Option<ExhaustedSearch>,
     /// When set, search and brief show only global memories and those tagged `in-<scope>` for one of these.
     pub scopes: Option<Vec<String>>,
     /// Set by a long running process (the MCP server): the model widens its weights once on load.
@@ -846,11 +851,15 @@ impl Store {
         let file = if self.warm && let Some(kind) = kind {
             let _snapshot = self.conn.unchecked_transaction()?;
             let file = self.vec_open()?;
-            if let Some((f, n)) = &file && *n > 4096
+            if let Some((f, n)) = &file && *n > 4096 && k <= 20
                 && let Ok(Some(key)) = self.kind_probe(f, q, kind, tag, k, min) {
                 probe = Some(key);
-                if self.exhausted == probe && let Ok(Some(hits)) = self.nearest_kind(kind, tag, k, min, score) {
-                    return Ok(hits)
+                // The kind index can miss entries. Reuse only scores and ids from the
+                // full search and read the current memories again by primary key.
+                if let Some(cached) = &self.exhausted && cached.key == key {
+                    if let Ok(hits) = self.passing(cached.scores.clone(), Some(kind), tag, k)
+                        && hits.len() == cached.scores.len() { return Ok(hits) }
+                    self.exhausted = None;
                 }
             }
             file
@@ -921,7 +930,10 @@ impl Store {
             }
         }
         let hits = self.passing(best, kind, tag, k)?;
-        self.exhausted = probe;
+        self.exhausted = probe.map(|key| ExhaustedSearch {
+            key,
+            scores: hits.iter().map(|(h, s)| (*s, h.id)).collect(),
+        });
         Ok(hits)
     }
 
@@ -938,22 +950,6 @@ impl Store {
         for x in q { hash.update(x.to_le_bytes()) }
         serde_json::to_writer(&mut hash, &(kind, tag, &self.scopes, k, min.to_bits(), version, self.conn.total_changes(), stamp(&file.metadata()?)))?;
         Ok(Some(hash.finalize().into()))
-    }
-
-    // At most 20 current memories. Score them all and use the same ordering and filters.
-    fn nearest_kind(&self, kind: &str, tag: Option<&str>, k: usize, min: f32, score: impl Fn(&[u8]) -> f32) -> Result<Option<Vec<(Hit, f32)>>> {
-        let mut stmt = self.conn.prepare_cached("SELECT v.id, v.v FROM memories m CROSS JOIN vectors v ON v.id = m.id
-            WHERE m.valid_to IS NULL AND m.kind != 'event' AND m.kind = ?1")?;
-        let mut rows = stmt.query([kind])?;
-        let mut best = Vec::new();
-        while let Some(r) = rows.next()? {
-            // Leave mixed formats to the original search because the dense file omits them.
-            let Ok(v) = r.get_ref(1)?.as_blob() else { return Ok(None) };
-            if v.len() != VEC_REC - 8 { return Ok(None) }
-            let s = score(v);
-            if s >= min { best.push((s, r.get(0)?)) }
-        }
-        self.passing(best, Some(kind), tag, k).map(Some)
     }
 
     /// The candidates, best first, that are current, of `kind`, carry `tag` and are in scope; at most `k`.

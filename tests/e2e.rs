@@ -6,14 +6,16 @@ fn bin() -> String {
     std::env::var("MEM_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_mememory").to_string())
 }
 
-fn mem(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(bin())
-        .args(args)
-        .env("MEM_DB", dir.join("m.db"))
+fn command(dir: &std::path::Path) -> Command {
+    let mut cmd = Command::new(bin());
+    cmd.env("MEM_DB", dir.join("m.db"))
         .env("MEM_KEY", dir.join("key"))
-        .env("MEM_ACTOR", "e2e")
-        .output()
-        .expect("mem runs");
+        .env("MEM_ACTOR", "e2e");
+    cmd
+}
+
+fn mem(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let out = command(dir).args(args).output().expect("mem runs");
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     (out.status.success(), text)
 }
@@ -32,11 +34,16 @@ fn end_to_end() {
     let a = ok(&dir, &["add", "--kind", "reference", "--name", "deploy-notes", "--title", "Deploy checklist", "--body", "run migrations, then restart the api", "--tag", "ops", "--valid-from", "2026-11-01"]);
     let a = a.trim().to_string();
     assert!(ok(&dir, &["add", "--kind", "reference", "--name", "deploy-notes", "--title", "Deploy checklist", "--body", "run migrations, then restart the api"]).contains("(exists)"));
-    ok(&dir, &["add", "--kind", "feedback", "--name", "status-update", "--title", "Status update as a dashboard", "--body", "compact and consistent", "--link", &format!("relates:{a}")]);
+    let status = ok(&dir, &["add", "--kind", "feedback", "--name", "status-update", "--title", "Status update as a dashboard", "--body", "keep the layout compact and consistent", "--tag", "health", "--link", &format!("relates:{a}")]);
 
     let new = ok(&dir, &["update", "deploy-notes", "--body", "run migrations, then restart the api, then check the health page", "--valid-from", "2026-12-01"]);
-    assert!(ok(&dir, &["search", "health"]).contains(new.trim()));
-    assert!(ok(&dir, &["search", "dashbord"]).contains("status-update"), "typo search");
+    // Both memories match health even without a model. Only the best typo match is offered.
+    let health = ok(&dir, &["search", "health"]);
+    let ids: Vec<_> = health.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
+    assert_eq!(ids, [new.trim(), status.trim()], "health ranking: {health}");
+    let typo = ok(&dir, &["search", "dashbord", "-n", "1"]);
+    assert_eq!(typo.split_whitespace().next(), Some(status.trim()), "typo ranking: {typo}");
+    assert!(typo.contains("status-update"), "typo search: {typo}");
     // Opened after both searches, so each open follows the search that offered it at any timing.
     let shown = ok(&dir, &["show", "deploy-notes"]);
     assert!(shown.contains(&format!("earlier: {a}")), "history kept: {shown}");
@@ -165,7 +172,6 @@ fn end_to_end() {
     println!("mem e2e ok");
 }
 
-// The brief keeps its size however many memories there are, and still names every memory it folds away.
 /// Agents starting together on a new store: every first write lands, under one key and one schema.
 fn fresh_store_race() {
     let dir = std::env::temp_dir().join(format!("mem-e2e-fresh-{}", std::process::id()));
@@ -179,13 +185,30 @@ fn fresh_store_race() {
 }
 
 fn budget_holds() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
     let dir = std::env::temp_dir().join(format!("mem-e2e-budget-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for i in 0..300 { ok(&dir, &["add", "--kind", "feedback", "--name", &format!("rule-{i}"), "--title", &format!("rule number {i} about deploys and reviews")]); }
+    // Write the fixture through one server, then reopen the store for each brief.
+    let mut server = command(&dir).arg("serve").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut replies = BufReader::new(server.stdout.take().unwrap()).lines();
+    for i in 0..300 {
+        let request = serde_json::json!({"jsonrpc":"2.0", "id":i, "method":"tools/call", "params":{
+            "name":"mem_add", "arguments":{"kind":"feedback", "name":format!("rule-{i}"),
+                "title":format!("rule number {i} about deploys and reviews")}
+        }});
+        writeln!(server.stdin.as_mut().unwrap(), "{request}").unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], i);
+        let result = &reply["result"];
+        assert!(result["isError"] != true && result["content"][0]["text"].is_string(), "add rule-{i}: {reply}");
+    }
+    assert!(server.wait().unwrap().success());
     let brief = ok(&dir, &["brief", "--budget", "150"]);
     assert!(brief.trim_end().len() <= 150 * 4, "brief stays within its budget: {} bytes", brief.len());
     assert_eq!(ok(&dir, &["brief", "--budget", "3"]).trim_end(), "+300 more", "a tiny budget keeps only the count");
-    assert!(brief.contains("more feedback"), "folded memories are named: {brief}");
+    assert!(brief.contains("more feedback: rule-"), "folded memories are named: {brief}");
     assert!(ok(&dir, &["brief", "--budget", "0"]).lines().count() == 300, "budget 0 prints everything");
     std::fs::remove_dir_all(&dir).unwrap();
 }

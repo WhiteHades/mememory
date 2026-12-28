@@ -597,7 +597,7 @@ impl Store {
         let drained = Self::drain_into(&tx, &key, last, &self.path, &self.canonical_path)?;
         let signed = if let Some((op, body)) = plan(&tx)? {
             let at = now();
-            let (s, head) = append(&tx, &key, actor, op, &body, at)?;
+            let (s, head) = append(&tx, &key, actor, op, &body, at, &mut None)?;
             apply(&tx, s, at, op, &body, true)?;
             Some((s, head))
         } else { None };
@@ -660,6 +660,7 @@ impl Store {
         }
         files.sort_unstable();
         let mut out = Vec::new();
+        let mut compressor = None;
         for (_, name, file) in files {
             // A file that cannot be read now waits in place for a later drain.
             let Ok(bytes) = fs::read(&file) else { continue };
@@ -689,7 +690,7 @@ impl Store {
                 Some(seq) => seq,
                 None => {
                     assign_id(tx, &mut rec, false)?;
-                    let (seq, _) = append(tx, key, actor, "add", &rec, at)?;
+                    let (seq, _) = append(tx, key, actor, "add", &rec, at, &mut compressor)?;
                     apply(tx, seq, at, "add", &rec, true)?;
                     seq
                 }
@@ -2252,7 +2253,8 @@ fn decode_memory_record(row: &rusqlite::Row<'_>, id: i64, seq: i64) -> Result<Va
 }
 
 /// Sign and insert one event; returns its sequence number and the new head.
-fn append(conn: &Connection, key: &[u8], actor: &str, op: &str, body: &Value, at: i64) -> Result<(i64, [u8; 32])> {
+fn append(conn: &Connection, key: &[u8], actor: &str, op: &str, body: &Value, at: i64,
+    compressor: &mut Option<zstd::bulk::Compressor<'static>>) -> Result<(i64, [u8; 32])> {
     let mut stored = Vec::with_capacity(64);
     stored.push(0);
     serde_json::to_writer(&mut stored, body)?;
@@ -2265,7 +2267,10 @@ fn append(conn: &Connection, key: &[u8], actor: &str, op: &str, body: &Value, at
         let mut compressed = std::io::Cursor::new(Vec::new());
         compressed.get_mut().try_reserve_exact(1 + zstd::compress_bound(raw.len()))?;
         compressed.write_all(&[1])?;
-        zstd::bulk::Compressor::new(9)?.compress_to_buffer(raw, &mut compressed)?;
+        let encoder = match compressor { Some(c) => c, None => compressor.insert(zstd::bulk::Compressor::new(9)?) };
+        encoder.compress_to_buffer(raw, &mut compressed)?;
+        // Release the workspace of an unusually large event before indexing it.
+        if raw.len() > 64 << 10 { *compressor = None }
         stored = compressed.into_inner();
     }
     conn.prepare_cached("INSERT INTO events(seq, at, actor, op, body, mac) VALUES (?1,?2,?3,?4,?5,?6)")?.execute(params![seq, at, actor, op, stored, &mac[..]])?;
@@ -2648,7 +2653,7 @@ fn migrate_v1_into(path: &Path, tmp: &Path) -> Result<()> {
                 other => bail!("unknown v1 op {other}"),
             };
             let at = parse_time(&at)?;
-            let (s, _) = append(&tx, &key, &actor, &op, &nb, at)?;
+            let (s, _) = append(&tx, &key, &actor, &op, &nb, at, &mut None)?;
             apply(&tx, s, at, &op, &nb, true)?;
         }
         tx.commit()?;

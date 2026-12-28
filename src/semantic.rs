@@ -52,10 +52,13 @@ struct Linear { w: Vec<u8>, wide: Vec<i16>, cols: usize, scale: Vec<f32>, bias: 
 
 struct Layer { qkv: [Linear; 3], out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
 
+#[derive(Default)]
+struct Query { key: Option<[u8; 32]>, vector: Vec<f32> }
+
 /// `voc` holds the vocabulary sorted by bytes: `count + 1` offsets, `count` ids, then the text, searched in place.
 pub struct Embedder {
     voc: Vec<u8>, count: usize, file: File, words: u64, pos: Linear, kind: Vec<f32>, ln: [Vec<f32>; 2], layers: Vec<Layer>,
-    query_key: Option<[u8; 32]>, query_vector: Vec<f32>,
+    queries: [Query; 2],
 }
 
 impl Embedder {
@@ -105,7 +108,7 @@ impl Embedder {
             qkv: [next()?, next()?, next()?], out: next()?, ln1: [nf()?, nf()?],
             up: Linear { gelu: true, ..next()? }, down: next()?, ln2: [nf()?, nf()?],
         })).collect::<Result<Vec<_>>>()?;
-        Ok(Some(Embedder { voc, count, file, words, pos, kind, ln, layers, query_key: None, query_vector: Vec::new() }))
+        Ok(Some(Embedder { voc, count, file, words, pos, kind, ln, layers, queries: Default::default() }))
     }
 
     /// Embed documents, one thread per core.
@@ -135,12 +138,19 @@ impl Embedder {
     }
 
     pub fn query(&mut self, q: &str) -> Result<Vec<f32>> {
-        // A widened model keeps only the last query digest and vector. Search still reads the current store.
+        // Widened models keep two query digests and vectors, most recent first. Search still reads the current store.
         let key = (!self.layers[0].out.wide.is_empty()).then(|| Sha256::digest(q).into());
-        if key.is_some() && key == self.query_key { return Ok(self.query_vector.clone()) }
+        if key.is_some() && let Some(i) = self.queries.iter().position(|entry| entry.key == key) {
+            self.queries.swap(0, i);
+            return Ok(self.queries[0].vector.clone())
+        }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
         let vector = self.embed(&format!("{QUERY_PREFIX}{q}"), threads)?;
-        if key.is_some() { self.query_key = key; self.query_vector.clone_from(&vector); }
+        if key.is_some() {
+            self.queries.swap(0, 1);
+            self.queries[0].key = key;
+            self.queries[0].vector.clone_from(&vector);
+        }
         Ok(vector)
     }
 

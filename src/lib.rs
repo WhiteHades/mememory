@@ -1447,6 +1447,7 @@ impl Store {
         {
             let mut stmt = tx.prepare("SELECT seq, at, actor, op, body, mac FROM events ORDER BY seq")?;
             let mut rows = stmt.query([])?;
+            let mut scratch = Vec::new();
             while let Some(r) = rows.next()? {
                 let (seq, at) = (r.get(0)?, r.get(1)?);
                 let actor = r.get_ref(2)?.as_str()?;
@@ -1454,7 +1455,7 @@ impl Store {
                 let stored = r.get_ref(4)?.as_blob()?;
                 let mac = r.get_ref(5)?.as_blob()?;
                 ensure!(seq == seen + 1, "event {} is missing", seen + 1);
-                let raw = unpack(stored)?;
+                let raw = unpack_into(stored, Some(&mut scratch))?;
                 let (next, sig) = chain(&key, &head, seq, at, actor, op, &raw);
                 ensure!(sig == mac, "event {seq}: content, order or signature changed after it was written");
                 (head, seen) = (next, seq);
@@ -2379,6 +2380,10 @@ fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
 }
 
 fn unpack(stored: &[u8]) -> Result<Cow<'_, [u8]>> {
+    unpack_into(stored, None)
+}
+
+fn unpack_into<'a>(stored: &'a [u8], scratch: Option<&'a mut Vec<u8>>) -> Result<Cow<'a, [u8]>> {
     match stored.split_first() {
         Some((0, rest)) => Ok(Cow::Borrowed(rest)),
         Some((1, rest)) => {
@@ -2387,6 +2392,17 @@ fn unpack(stored: &[u8]) -> Result<Cow<'_, [u8]>> {
             match zstd::zstd_safe::get_frame_content_size(rest) {
                 Ok(Some(n)) if n <= 64 << 20 => DCTX.with_borrow_mut(|d| {
                     let d = match d { Some(d) => d, None => d.insert(zstd::bulk::Decompressor::new()?) };
+                    // Keep large events short lived. Preserve the exact output limit and multi-frame errors.
+                    if let Some(buf) = scratch && n <= 64 << 10
+                        && zstd::zstd_safe::find_frame_compressed_size(rest) == Ok(rest.len()) {
+                        let size = n as usize;
+                        if size > buf.len() {
+                            buf.try_reserve_exact(size - buf.len()).map_err(|_| std::io::Error::from(ErrorKind::OutOfMemory))?;
+                            buf.resize(size, 0);
+                        }
+                        let written = d.decompress_to_buffer(rest, &mut buf[..size])?;
+                        return Ok(Cow::Borrowed(&buf[..written]))
+                    }
                     Ok(Cow::Owned(d.decompress(rest, n as usize)?))
                 }),
                 _ => Ok(Cow::Owned(zstd::stream::decode_all(rest)?)),

@@ -1047,8 +1047,9 @@ impl Store {
 
     /// The dense file and its record count when its generation and length match the table, else None.
     fn vec_open(&self) -> Result<Option<(fs::File, usize)>> {
-        let (rows, generation): (Option<i64>, Option<i64>) = self.conn.query_row(
-            "SELECT (SELECT v FROM vector_state WHERE k = 'rows'), (SELECT v FROM vector_state WHERE k = 'gen')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (rows, generation): (Option<i64>, Option<i64>) = self.conn.prepare_cached(
+            "SELECT (SELECT v FROM vector_state WHERE k = 'rows'), (SELECT v FROM vector_state WHERE k = 'gen')")?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let (Some(rows), Some(generation)) = (rows, generation) else { return Ok(None) };
         let Ok(mut f) = fs::File::open(self.vec_path()) else { return Ok(None) };
         let mut head = [0u8; VEC_HEAD];
@@ -1071,8 +1072,12 @@ impl Store {
     /// Safe to call any time; it only touches the cache.
     pub fn sync_vectors(&mut self, full: bool, limit: usize) -> Result<usize> {
         if limit == 0 { return Ok(0) }
-        let head = self.max_seq()?;
-        let done: i64 = if full { 0 } else { self.conn.query_row("SELECT v FROM vector_state WHERE k = 'seq'", [], |r| r.get(0)).optional()?.unwrap_or(0) };
+        let (done, head): (i64, i64) = if full {
+            (0, self.max_seq()?)
+        } else {
+            self.conn.prepare_cached("SELECT coalesce((SELECT v FROM vector_state WHERE k = 'seq'), 0) AS v, coalesce(max(seq), 0) FROM events")?
+                .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        };
         if done >= head { return Ok(0) }
         if full {
             // Vectors of memories that ended go, and vectors earlier versions stored as four byte floats take the

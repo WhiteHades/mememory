@@ -1736,10 +1736,12 @@ impl Store {
         Ok(n)
     }
 
-    pub fn stats(&self) -> Result<Vec<String>> { Ok(self.stats_with_days()?.0) }
+    pub fn stats(&self) -> Result<Vec<String>> { Ok(self.stats_inner(false)?.0) }
 
     /// `stats`, plus lifetime use per day from the same read, so the two always agree.
-    pub fn stats_with_days(&self) -> Result<(Vec<String>, DayCounts)> {
+    pub fn stats_with_days(&self) -> Result<(Vec<String>, DayCounts)> { self.stats_inner(true) }
+
+    fn stats_inner(&self, with_days: bool) -> Result<(Vec<String>, DayCounts)> {
         let mut stmt = self.conn.prepare("SELECT kind, sum(valid_to IS NULL), count(*) FROM memories GROUP BY kind ORDER BY kind")?;
         let mut out: Vec<String> = stmt.query_map([], |r| Ok(format!("{:<10} {:>7} current {:>9} total", r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -1748,7 +1750,7 @@ impl Store {
         out.push(format!("events {events}, links {links}, {} KB, {}", bytes / 1024, self.path.display()));
         let mut days = Vec::new();
         match self.usage_totals() {
-            Ok(t) => { out.extend(t.lines()); days = t.per_day()? }
+            Ok(t) => { out.extend(t.lines()); days = t.per_day(with_days)? }
             Err(e) => out.push(format!("usage unreadable: {e}")),
         }
         Ok((out, days))
@@ -1996,9 +1998,11 @@ impl Usage {
 
     /// Use per day up to today, oldest first, at least the last 30 days, idle days as zero: (day, times any
     /// action ran). Empty before the first use.
-    fn per_day(&self) -> Result<DayCounts> {
+    fn per_day(&self, with_days: bool) -> Result<DayCounts> {
         let Some(first) = self.days.keys().find_map(|(day, _)| parse_time(day).ok()) else { return Ok(Vec::new()) };
         let end = parse_time(&fmt_time(now())[..10])?;
+        // Summary callers still get the same date errors, but need no idle days.
+        if !with_days { return Ok(Vec::new()) }
         let mut at = first.min(end - 29 * 86_400);
         let mut out = Vec::with_capacity(((end - at) / 86_400 + 1) as usize);
         let idle = |from, to| (from..to).step_by(86_400).map(|t| (fmt_time(t)[..10].to_string(), 0));

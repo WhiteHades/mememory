@@ -542,12 +542,12 @@ pub fn from_blob(b: &[u8]) -> Vec<f32> {
     b[4..].iter().map(|&y| f32::from(y as i8) * s).collect()
 }
 
-/// Integer dot product in sixteen running sums; pairs of 16 bit products map to pmaddwd.
+/// Integer dot product in 32 running sums; pairs of 16 bit products map to pmaddwd.
 fn dot_i16(a: &[i16], b: &[i16]) -> i32 {
-    let mut acc = [0i32; 16];
-    let (a, _) = a.as_chunks::<16>();
-    let (b, _) = b.as_chunks::<16>();
-    for (x, y) in a.iter().zip(b) { for i in 0..16 { acc[i] += i32::from(x[i]) * i32::from(y[i]) } }
+    let mut acc = [0i32; 32];
+    let (a, _) = a.as_chunks::<32>();
+    let (b, _) = b.as_chunks::<32>();
+    for (x, y) in a.iter().zip(b) { for i in 0..32 { acc[i] += i32::from(x[i]) * i32::from(y[i]) } }
     acc.iter().sum()
 }
 

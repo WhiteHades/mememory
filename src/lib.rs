@@ -1475,6 +1475,38 @@ impl Store {
         Ok(out)
     }
 
+    /// Count operations before a UTC day without reading or unpacking signed bodies.
+    pub fn daily_log(&self, before: &str, limit: usize) -> Result<String> {
+        use std::fmt::Write as _;
+        ensure!(before.len() == 10, "expected a UTC date in YYYY-MM-DD format");
+        let cutoff = parse_time(before)?;
+        if limit == 0 { return Ok(String::new()) }
+        const OPS: [&str; 6] = ["add", "supersede", "retire", "tag", "link", "unlink"];
+        let mut days = std::collections::BTreeMap::new();
+        let mut stmt = self.conn.prepare("SELECT at, op FROM events WHERE at < ?1")?;
+        let mut rows = stmt.query([cutoff])?;
+        // Queued events can arrive out of order. Keep only the newest requested days.
+        while let Some(row) = rows.next()? {
+            let at: i64 = row.get(0)?;
+            ensure!(at >= -62167219200, "log timestamp outside calendar range");
+            let day = at.div_euclid(86_400);
+            if days.len() == limit && day < *days.first_key_value().unwrap().0 { continue }
+            let op = row.get_ref(1)?.as_str()?;
+            let index = OPS.iter().position(|&name| name == op).context("unknown log operation")?;
+            days.entry(day).or_insert([0u64; OPS.len()])[index] += 1;
+            if days.len() > limit { days.pop_first(); }
+        }
+        let mut out = String::new();
+        for (day, counts) in days.into_iter().rev() {
+            out.push_str(&fmt_time(day * 86_400)[..10]);
+            for (op, count) in OPS.into_iter().zip(counts) {
+                if count > 0 { write!(out, "  {op} {count}")? }
+            }
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
     pub fn log(&self, limit: usize) -> Result<Vec<String>> {
         use rusqlite::{Error, types::ValueRef};
         use std::fmt::Write as _;

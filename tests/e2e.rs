@@ -33,6 +33,8 @@ fn end_to_end() {
 
     let a = ok(&dir, &["add", "--kind", "reference", "--name", "deploy-notes", "--title", "Deploy checklist", "--body", "run migrations, then restart the api", "--tag", "ops", "--valid-from", "2026-11-01"]);
     let a = a.trim().to_string();
+    assert!(ok(&dir, &["log", "--daily-before", "9999-12-31"]).ends_with("  add 1\n"));
+    assert!(ok(&dir, &["log", "--daily-before", "1970-01-01"]).is_empty());
     let invalid = dir.join("invalid-body");
     std::fs::write(&invalid, b"partial\xff").unwrap();
     let failed = command(&dir).args(["update", "deploy-notes", "--body", "-"])

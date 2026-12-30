@@ -546,15 +546,13 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     // once never both show it.
     // On unless turned off: recall costs about 10 ms per prompt with the built in encoder.
     if mememory::setting("MEM_RECALL").is_none_or(|_| mememory::flag("MEM_RECALL")) {
-        let mut seen = session_file(session).with_extension("seen");
+        let seen = session_file(session).with_extension("seen");
         // An earlier build kept the marker as a file of shown ids, one per line; they move into the folder.
         if let Ok(old) = std::fs::read_to_string(&seen) {
             let _ = std::fs::remove_file(&seen);
             let _ = std::fs::create_dir_all(&seen);
             for id in old.lines().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit())) {
-                seen.push(id);
-                let _ = std::fs::write(&seen, "");
-                seen.pop();
+                let _ = std::fs::File::create_new(seen.join(id));
             }
         }
         let _ = std::fs::create_dir_all(&seen);

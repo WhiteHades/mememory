@@ -541,9 +541,8 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
     if more { lines.push("more changed than shown here: mememory brief".into()) }
     if !retired.is_empty() { lines.push(format!("no longer current: {}", esc(&retired.join(", ")))) }
     if !lines.is_empty() { lines.insert(0, "Changed since your last turn:".into()) }
-    // Recall: up to three memories clearly about this prompt, each shown once per session, so the agent
-    // needs no search call for them. A memory is claimed by creating its marker file, so two prompts at
-    // once never both show it.
+    // The session lock spans selection and delivery. A failed write must leave suggestions eligible.
+    let mut offered = None;
     // On unless turned off: recall costs about 10 ms per prompt with the built in encoder.
     if mememory::setting("MEM_RECALL").is_none_or(|_| mememory::flag("MEM_RECALL")) {
         let seen = session_file(session).with_extension("seen");
@@ -560,18 +559,28 @@ fn prompt_delta(session: &str, cwd: &str, prompt: &str) -> Result<()> {
         let query = if prompt.len() <= RECALL_CHARS { prompt } else {
             prompt.char_indices().nth(RECALL_CHARS).map_or(prompt, |(end, _)| &prompt[..end])
         };
-        let fresh: Vec<_> = store.recall_peak(query, 6, gap).unwrap_or_default().into_iter()
-            .filter(|(h, _)| std::fs::OpenOptions::new().write(true).create_new(true).open(seen.join(hex_id(h.id))).is_ok()).take(3).collect();
-        if !fresh.is_empty() {
-            store.note_use("recall", &fresh.iter().map(|(h, _)| h.id).collect::<Vec<_>>());
-            lines.push("Related to this prompt:".into());
-            lines.extend(fresh.into_iter().map(|(h, _)| format!("{} {}: {}", h.kind, label(h.name, h.id), esc(&mememory::clip(&h.title, 100)))));
+        let mut ids = Vec::new();
+        for (h, _) in store.recall_peak(query, 6, gap).unwrap_or_default() {
+            if std::fs::File::create_new(seen.join(hex_id(h.id))).is_err() { continue }
+            if ids.is_empty() { lines.push("Related to this prompt:".into()) }
+            ids.push(h.id);
+            lines.push(format!("{} {}: {}", h.kind, label(h.name, h.id), esc(&mememory::clip(&h.title, 100))));
+            if ids.len() == 3 { break }
         }
+        if !ids.is_empty() { offered = Some((seen, ids)) }
+    }
+    if !lines.is_empty() {
+        if let Err(err) = hook_context("UserPromptSubmit", fence(&lines)) {
+            if let Some((seen, ids)) = offered {
+                for id in ids { let _ = std::fs::remove_file(seen.join(hex_id(id))); }
+            }
+            return Err(err)
+        }
+        if let Some((_, ids)) = offered { store.note_use("recall", &ids); }
     }
     // The process ends right after this: leave closing the database and freeing the model to the OS, so a
     // read only hook skips the checkpoint SQLite runs when its last connection closes.
     std::mem::forget(store);
-    if !lines.is_empty() { hook_context("UserPromptSubmit", fence(&lines))? }
     if seq == last {
         let _ = marker.set_modified(std::time::SystemTime::now());
     } else {

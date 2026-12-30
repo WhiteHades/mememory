@@ -162,7 +162,7 @@ impl Embedder {
         let share = |rows: usize, p: usize| { let part = rows.div_ceil(threads); (p * part).min(rows)..((p + 1) * part).min(rows) };
         std::thread::scope(|s| {
             let (done_tx, done) = mpsc::channel::<(usize, Vec<Vec<f32>>)>();
-            let workers: Vec<_> = (0..threads).map(|p| {
+            let workers: Vec<_> = (1..threads).map(|p| {
                 let (tx, rx) = mpsc::channel::<Arc<(&[Linear], Quant)>>();
                 let done = done_tx.clone();
                 s.spawn(move || for job in rx {
@@ -175,7 +175,8 @@ impl Embedder {
                 let job = Arc::new((ls, quantize(x, t)));
                 for w in &workers { let _ = w.send(job.clone()); }
                 let mut parts = vec![Vec::new(); threads];
-                for _ in 0..threads { if let Ok((p, out)) = done.recv() { parts[p] = out } }
+                parts[0] = ls.iter().map(|l| self.rows(l, &job.1, share(l.bias.len(), 0))).collect();
+                for _ in &workers { if let Ok((p, out)) = done.recv() { parts[p] = out } }
                 ls.iter().enumerate().map(|(i, l)| {
                     let rows = l.bias.len();
                     let mut y = vec![0f32; t * rows];

@@ -45,6 +45,7 @@ mememory doctor --fix
 | `mememory search <words> --as-of 2026-11-15` | What was true on that date. |
 | `mememory search --since 2026-11-01 --until 2026-12-01` | List versions that started in November, newest first. |
 | `mememory search --kind event --offset 10 -n 10` | Get the next ten visible events. |
+| `mememory log --daily-before 2026-12-01 -n 7` | Count operations across the whole store for the seven most recent active UTC days before December. The signed log stays intact. |
 | `mememory recall <words>` | Memories close in meaning, with their scores. |
 | `mememory show <name>` | Body, source, valid dates, tags, links and earlier versions. |
 | `mememory add --kind feedback --name <name> --title <line> --body <text>` | Store a memory. The same memory twice does nothing. |

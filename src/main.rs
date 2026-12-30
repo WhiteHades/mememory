@@ -57,7 +57,12 @@ enum Cmd {
     /// Show one memory with its tags, links and version history
     Show { target: String, #[arg(long)] json: bool },
     /// Latest events
-    Log { #[arg(short = 'n', long, default_value_t = 20)] limit: usize },
+    Log {
+        /// Maximum events, or active days for a daily summary
+        #[arg(short = 'n', long, default_value_t = 20)] limit: usize,
+        /// Count operations across the store before this UTC date, one line per day
+        #[arg(long, value_name = "YYYY-MM-DD")] daily_before: Option<String>,
+    },
     /// Check the hash chain, signatures and derived tables
     Verify,
     /// Write current memories as Markdown files plus a MEMORY.md index
@@ -134,6 +139,14 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Hook => { let _ = hook(&actor); return Ok(()) }
         Cmd::CodexNotify { payload } => { let _ = codex_notify(&payload); return Ok(()) }
         Cmd::Serve => return serve(&actor, cli.everywhere),
+        Cmd::Log { limit, daily_before } => {
+            if let Some(day) = daily_before {
+                print!("{}", Store::open_read(mememory::db_path())?.daily_log(&day, limit)?);
+            } else {
+                println!("{}", Store::open()?.log(limit)?.join("\n"));
+            }
+            return Ok(())
+        }
         Cmd::Doctor { fix } => { if !doctor(fix, false, true)? { std::process::exit(1) } return Ok(()) }
         _ => {}
     }
@@ -161,7 +174,6 @@ fn run(cli: Cli) -> Result<()> {
             let v = show_and_note(&store, &target)?;
             if json { println!("{v}") } else { print!("{}", show_text(&v)) }
         }
-        Cmd::Log { limit } => println!("{}", store.log(limit)?.join("\n")),
         Cmd::Verify => println!("{}", store.verify()?),
         Cmd::Export { dir } => println!("{} files", store.export(&dir)?),
         Cmd::ImportMd { dir } => println!("{} imported", store.import_md(&actor, &dir)?),
@@ -174,7 +186,7 @@ fn run(cli: Cli) -> Result<()> {
             anyhow::ensure!(lines.iter().all(|l| l.0), "a memory folder did not sync; run sync again");
             return Ok(())
         }
-        Cmd::Hook | Cmd::CodexNotify { .. } | Cmd::Serve | Cmd::Doctor { .. } => unreachable!(),
+        Cmd::Hook | Cmd::CodexNotify { .. } | Cmd::Serve | Cmd::Doctor { .. } | Cmd::Log { .. } => unreachable!(),
     }
     if wrote { for (good, line) in sync_all(&mut store, &actor) { if !good { eprintln!("mem: {line}") } } }
     Ok(())

@@ -52,8 +52,7 @@ struct Linear { w: Vec<u8>, wide: Vec<i16>, cols: usize, scale: Vec<f32>, bias: 
 
 struct Layer { qkv: [Linear; 3], out: Linear, ln1: [Vec<f32>; 2], up: Linear, down: Linear, ln2: [Vec<f32>; 2] }
 
-#[derive(Default)]
-struct Query { key: Option<[u8; 32]>, vector: Vec<f32> }
+struct Query { key: [u8; 32], vector: Vec<f32> }
 
 /// `voc` holds the vocabulary sorted by bytes: `count + 1` offsets, `count` ids, then the text, searched in place.
 pub struct Embedder {
@@ -108,7 +107,7 @@ impl Embedder {
             qkv: [next()?, next()?, next()?], out: next()?, ln1: [nf()?, nf()?],
             up: Linear { gelu: true, ..next()? }, down: next()?, ln2: [nf()?, nf()?],
         })).collect::<Result<Vec<_>>>()?;
-        Ok(Some(Embedder { voc, count, file, words, pos, kind, ln, layers, queries: Default::default() }))
+        Ok(Some(Embedder { voc, count, file, words, pos, kind, ln, layers, queries: Vec::new() }))
     }
 
     /// Embed documents, one thread per core.
@@ -140,17 +139,16 @@ impl Embedder {
     pub fn query(&mut self, q: &str) -> Result<Vec<f32>> {
         // Widened models keep eight query digests and vectors, most recent first. Search still reads the current store.
         let key = (!self.layers[0].out.wide.is_empty()).then(|| Sha256::digest(q).into());
-        if key.is_some() && let Some(i) = self.queries.iter().position(|entry| entry.key == key) {
+        if let Some(key) = key && let Some(i) = self.queries.iter().position(|entry| entry.key == key) {
             self.queries[..=i].rotate_right(1);
             return Ok(self.queries[0].vector.clone())
         }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
         let vector = self.embed(&format!("{QUERY_PREFIX}{q}"), threads)?;
-        if key.is_some() {
-            if self.queries.len() < 8 { self.queries.push(Query::default()) }
-            self.queries.rotate_right(1);
-            self.queries[0].key = key;
-            self.queries[0].vector.clone_from(&vector);
+        if let Some(key) = key {
+            let mut saved = if self.queries.len() == 8 { self.queries.pop().unwrap().vector } else { Vec::new() };
+            saved.clone_from(&vector);
+            self.queries.insert(0, Query { key, vector: saved });
         }
         Ok(vector)
     }

@@ -1408,8 +1408,8 @@ impl Store {
 
     /// Recall over the vectors already made, embedding nothing: what a prompt hook can afford.
     fn recall_made(&mut self, query: &str, limit: usize, min: f32) -> Result<Vec<(Hit, f32)>> {
-        if query.trim().is_empty() || flag("MEM_NO_VECTORS") || self.embedder().is_none() { return Ok(Vec::new()) }
-        let q = self.embedder().context("model unloaded")?.query(query)?;
+        let Some(model) = self.embedder() else { return Ok(Vec::new()) };
+        let q = model.query(query)?;
         self.nearest(&q, None, None, limit, min)
     }
 

@@ -2742,6 +2742,9 @@ impl Store {
     /// Recall only when one memory clearly stands out: the best score must beat the mean of the next nine by
     /// `gap`, so fewer than ten memories never recall. Small talk scores flat, a real question peaks. Returns the best match and any within 0.03 of it.
     pub fn recall_peak(&mut self, query: &str, limit: usize, gap: f32) -> Result<Vec<(Hit, f32)>> {
+        if query.trim().is_empty() || flag("MEM_NO_VECTORS") { return Ok(Vec::new()) }
+        // Scope and retirement can only reduce the number of eligible vectors.
+        if let Ok(None) = self.conn.query_row("SELECT 1 FROM vectors LIMIT 1 OFFSET 9", [], |_| Ok(())).optional() { return Ok(Vec::new()) }
         let hits = self.recall_made(query, 10, f32::MIN)?;
         let Some(top) = hits.first().map(|h| h.1) else { return Ok(hits) };
         let rest = &hits[1..];

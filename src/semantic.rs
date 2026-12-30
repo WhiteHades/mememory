@@ -58,7 +58,7 @@ struct Query { key: Option<[u8; 32]>, vector: Vec<f32> }
 /// `voc` holds the vocabulary sorted by bytes: `count + 1` offsets, `count` ids, then the text, searched in place.
 pub struct Embedder {
     voc: Vec<u8>, count: usize, file: File, words: u64, pos: Linear, kind: Vec<f32>, ln: [Vec<f32>; 2], layers: Vec<Layer>,
-    queries: [Query; 2],
+    queries: Vec<Query>,
 }
 
 impl Embedder {
@@ -138,16 +138,17 @@ impl Embedder {
     }
 
     pub fn query(&mut self, q: &str) -> Result<Vec<f32>> {
-        // Widened models keep two query digests and vectors, most recent first. Search still reads the current store.
+        // Widened models keep eight query digests and vectors, most recent first. Search still reads the current store.
         let key = (!self.layers[0].out.wide.is_empty()).then(|| Sha256::digest(q).into());
         if key.is_some() && let Some(i) = self.queries.iter().position(|entry| entry.key == key) {
-            self.queries.swap(0, i);
+            self.queries[..=i].rotate_right(1);
             return Ok(self.queries[0].vector.clone())
         }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
         let vector = self.embed(&format!("{QUERY_PREFIX}{q}"), threads)?;
         if key.is_some() {
-            self.queries.swap(0, 1);
+            if self.queries.len() < 8 { self.queries.push(Query::default()) }
+            self.queries.rotate_right(1);
             self.queries[0].key = key;
             self.queries[0].vector.clone_from(&vector);
         }
